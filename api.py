@@ -3,10 +3,11 @@ import json
 import logging
 import math
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from urllib.request import Request, urlopen
 
 import duckdb
@@ -14,7 +15,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from hotspot_optimizer import date_range_to_days_of_year, load_probability_matrix, optimize_hotspots
+from hotspot_optimizer import (
+    DEFAULT_CONFIDENCE,
+    date_range_to_days_of_year,
+    load_probability_matrix,
+    optimize_hotspots,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +30,26 @@ DB_PATH = str(BASE_DIR / "data" / "combined.duckdb")
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
 app = FastAPI(title="Fledgling")
+
+# Must match hotspot_optimizer.CONFIDENCE_LEVELS (asserted in tests).
+Confidence = Literal[90, 75, 60]
+
+# One read-only database instance for the life of the process, so DuckDB's
+# buffer pool (decompressed column segments, catalog) stays warm across
+# requests. Each request gets its own cursor - a lightweight connection to the
+# same instance - which is safe to use from FastAPI's worker threads.
+# Swapping in a new database file therefore requires a process restart.
+_db: duckdb.DuckDBPyConnection | None = None
+_db_lock = threading.Lock()
+
+
+def get_cursor() -> duckdb.DuckDBPyConnection:
+    global _db
+    with _db_lock:
+        if _db is None:
+            _db = duckdb.connect(DB_PATH, read_only=True)
+        return _db.cursor()
+
 
 class StateCounty(BaseModel):
     state: str
@@ -43,6 +69,7 @@ class OptimizeRequest(BaseModel):
     max_driving_minutes: int | None = None
     target_species: list[str] | None = None
     exclude_locality_ids: list[int] | None = None
+    confidence: Confidence = DEFAULT_CONFIDENCE
 
 
 def fetch_recent_species(locality_id: int) -> set[str]:
@@ -94,7 +121,7 @@ def get_region_names():
 @app.get("/api/search-areas")
 def get_search_areas():
     """Return nested country/state/county hierarchy from the hotspots table."""
-    con = duckdb.connect(DB_PATH, read_only=True)
+    con = get_cursor()
     try:
         rows = con.execute(
             "SELECT DISTINCT country, state, county FROM hotspots ORDER BY country, state, county"
@@ -115,7 +142,7 @@ def get_species():
     """Return bird species from the species table."""
     global _taxonomy_cache
     if _taxonomy_cache is None:
-        con = duckdb.connect(DB_PATH, read_only=True)
+        con = get_cursor()
         try:
             rows = con.execute(
                 "SELECT species_code, common_name, scientific_name, category, "
@@ -136,6 +163,26 @@ def get_species():
             for row in rows
         ]
     return _taxonomy_cache
+
+
+_dataset_info_cache: dict[str, str] | None = None
+
+
+@app.get("/api/dataset-info")
+def get_dataset_info():
+    """Return metadata recorded by the pipeline (e.g. the EBD release), used
+    for the data citation in the frontend."""
+    global _dataset_info_cache
+    if _dataset_info_cache is None:
+        con = get_cursor()
+        try:
+            rows = con.execute("SELECT key, value FROM dataset_info").fetchall()
+        except duckdb.CatalogException:
+            rows = []
+        finally:
+            con.close()
+        _dataset_info_cache = dict(rows)
+    return _dataset_info_cache
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -162,7 +209,7 @@ def osrm_filter_hotspots(
     3. Call OSRM table API in batches to get actual driving times
     4. Return locality_ids within max_minutes
     """
-    con = duckdb.connect(DB_PATH, read_only=True)
+    con = get_cursor()
     try:
         rows = con.execute(
             "SELECT locality_id, latitude, longitude FROM hotspots"
@@ -240,9 +287,10 @@ def run_optimization(req: OptimizeRequest):
                 "species_combined_probs": [],
             }
 
+    con = get_cursor()
     try:
         result = optimize_hotspots(
-            db_path=DB_PATH,
+            con,
             life_list_names=req.life_list,
             start_date=req.start_date,
             end_date=req.end_date,
@@ -255,12 +303,15 @@ def run_optimization(req: OptimizeRequest):
             locality_ids=locality_ids,
             target_species=req.target_species,
             exclude_locality_ids=req.exclude_locality_ids,
+            confidence=req.confidence,
         )
     except Exception as e:
         logger.exception("Optimization failed")
         raise HTTPException(
             status_code=500, detail="Search failed. Try a smaller area or date range."
         ) from e
+    finally:
+        con.close()
 
     hotspots = [
         {
@@ -336,7 +387,7 @@ def search_hotspots(
         geo_filter = "country = ?"
         params.append(country)
 
-    con = duckdb.connect(DB_PATH, read_only=True)
+    con = get_cursor()
     try:
         rows = con.execute(
             f"SELECT locality_id, locality, latitude, longitude, county, state "
@@ -366,6 +417,7 @@ class HotspotDetailRequest(BaseModel):
     end_date: date
     life_list: list[str] = []
     target_species: list[str] | None = None
+    confidence: Confidence = DEFAULT_CONFIDENCE
 
 
 @app.post("/api/hotspot-details")
@@ -373,26 +425,26 @@ def get_hotspot_details(req: HotspotDetailRequest):
     """Fetch full species probability data for a single hotspot."""
     days_of_year = date_range_to_days_of_year(req.start_date, req.end_date)
 
-    con = duckdb.connect(DB_PATH, read_only=True)
+    con = get_cursor()
     try:
         hotspot_info, prob_matrix, species_list = load_probability_matrix(
             con, days_of_year, req.life_list,
             locality_ids=[req.locality_id],
             target_species=req.target_species,
+            confidence=req.confidence,
         )
+        basic_row = None
+        if prob_matrix.size == 0:
+            basic_row = con.execute(
+                "SELECT locality_id, locality, latitude, longitude, county, state "
+                "FROM hotspots WHERE locality_id = ?",
+                [req.locality_id],
+            ).fetchone()
     finally:
         con.close()
 
     if prob_matrix.size == 0:
         # No species data — return basic hotspot info
-        con = duckdb.connect(DB_PATH, read_only=True)
-        try:
-            basic_row = con.execute(
-                f"SELECT locality_id, locality, latitude, longitude, county, state "
-                f"FROM hotspots WHERE locality_id = {req.locality_id}"
-            ).fetchone()
-        finally:
-            con.close()
         if not basic_row:
             raise HTTPException(status_code=404, detail="Hotspot not found")
         return {

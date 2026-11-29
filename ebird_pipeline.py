@@ -1,25 +1,29 @@
 """Automated eBird world data pipeline.
 
-Downloads the eBird world dataset, extracts and processes each country's data,
-and builds a new combined.duckdb. The live database is untouched until a final
-atomic swap at the end.
+Downloads the eBird world dataset, splits it by country into pre-filtered
+Parquet, processes each region into a staging database, then writes a
+compact, query-optimized combined_new.duckdb. The live database is untouched
+until a final swap at the end.
 
 Usage:
-    python ebird_pipeline.py                    # full run
-    python ebird_pipeline.py --skip-download    # skip download, extract tar + process
-    python ebird_pipeline.py --skip-extract     # skip download + extract, process from data/raw/
-    python ebird_pipeline.py --swap-only        # just swap combined_new -> combined
+    python ebird_pipeline.py --release relOct-2026                  # full run
+    python ebird_pipeline.py --release relOct-2026 --skip-download  # extract tar + process
+    python ebird_pipeline.py --release relOct-2026 --skip-extract   # process from data/raw/
+    python ebird_pipeline.py --release relOct-2026 --finalize-only  # rebuild combined_new
+    python ebird_pipeline.py --swap-only                            # combined_new -> combined
+
+Every stage is resumable: re-running with --skip-extract picks up after the
+last completed region.
 """
 
 import argparse
-import gzip
 import logging
 import os
+import re
 import shutil
 import sys
 import tarfile
 import time
-from contextlib import ExitStack
 from datetime import datetime
 from getpass import getpass
 from pathlib import Path
@@ -29,17 +33,19 @@ import httpx
 from playwright.sync_api import sync_playwright
 
 import frequency_data_pipeline as fdp
+from fetch_taxonomy import fetch_taxonomy, load_api_key
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-RELEASE = "relJan-2026"
-WORLD_DOWNLOAD_URL = f"https://download.ebird.org/ebd/prepackaged/ebd_{RELEASE}.tar"
+RELEASE_PATTERN = re.compile(r"^rel[A-Z][a-z]{2}-\d{4}$")
 
 DATA_DIR = Path("data")
 RAW_DIR = DATA_DIR / "raw"
-SAMPLING_DIR = DATA_DIR / "sampling"
+SPLIT_DIR = RAW_DIR / "split"
+SPLIT_DONE_MARKER = SPLIT_DIR / "_SUCCESS"
 TEMP_DIR = DATA_DIR / "tmp"
+COMBINED_STAGING = DATA_DIR / "combined_staging.duckdb"
 COMBINED_NEW = DATA_DIR / "combined_new.duckdb"
 COMBINED_LIVE = DATA_DIR / "combined.duckdb"
 COMBINED_OLD = DATA_DIR / "combined_old.duckdb"
@@ -47,9 +53,17 @@ FAILED_LOG = DATA_DIR / "failed_regions.txt"
 PIPELINE_LOG = DATA_DIR / "pipeline.log"
 
 DEFAULT_MEMORY_LIMIT = "2GB"
-LARGE_COUNTRY_THRESHOLD = 7 * 1024 * 1024 * 1024  # 7 GB
+# Regions with more (pre-filtered) observation rows than this are subdivided
+# by state, then county, so each DuckDB run stays comfortably within the
+# memory limit. Roughly matches the old 7 GB-of-raw-TSV threshold.
+DEFAULT_MAX_REGION_ROWS = 10_000_000
 
 log = logging.getLogger("ebird_pipeline")
+
+
+def world_download_url(release: str) -> str:
+    return f"https://download.ebird.org/ebd/prepackaged/ebd_{release}.tar"
+
 
 # ---------------------------------------------------------------------------
 # Login + download
@@ -86,21 +100,22 @@ def get_session_cookies(username, password):
     return cookies
 
 
-def download_world_dataset(cookies, dest_path):
+def download_world_dataset(cookies, dest_path, release):
     """Stream-download the world dataset tar using session cookies."""
+    url = world_download_url(release)
     cookie_header = "; ".join(f"{k}={v}" for k, v in cookies.items())
     headers = {"Cookie": cookie_header}
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-    log.info(f"Downloading {WORLD_DOWNLOAD_URL}...")
+    log.info(f"Downloading {url}...")
     log.info(f"  Destination: {dest_path}")
     start = time.time()
     size = 0
 
     with (
         httpx.Client(follow_redirects=True, timeout=httpx.Timeout(600.0)) as client,
-        client.stream("GET", WORLD_DOWNLOAD_URL, headers=headers) as resp,
+        client.stream("GET", url, headers=headers) as resp,
     ):
         if resp.status_code == 302 or resp.status_code == 401:
             raise RuntimeError(
@@ -137,162 +152,124 @@ def extract_tar(archive_path, extract_dir):
         for member in members:
             if member.isfile():
                 member.name = os.path.basename(member.name)
-                tf.extract(member, extract_dir)
+                tf.extract(member, extract_dir, filter="data")
                 log.info(f"  Extracted: {member.name}")
 
     archive_path.unlink()
     log.info("Deleted tar to reclaim disk space")
 
 
-def decompress_gz_files(directory):
-    """Decompress any .gz files in directory. Deletes .gz files when done."""
-    directory = Path(directory)
-    gz_files = sorted(directory.glob("*.gz"))
-    if not gz_files:
-        return
-
-    log.info(f"Decompressing {len(gz_files)} .gz files...")
-    for gz_file in gz_files:
-        out_path = directory / gz_file.stem  # strips .gz
-        # Skip if already decompressed
-        if out_path.exists():
-            log.info(f"  {out_path.name} already exists, skipping")
-            continue
-        log.info(f"  Decompressing {gz_file.name} (this may take a while)...")
-        with gzip.open(gz_file, "rb") as src, open(out_path, "wb") as dst:
-            shutil.copyfileobj(src, dst, length=1024 * 1024)
-        gz_file.unlink()
-        size_gb = out_path.stat().st_size / (1024 ** 3)
-        log.info(f"  Decompressed: {out_path.name} ({size_gb:.1f} GB)")
-
-    extracted = sorted(directory.iterdir())
-    log.info(f"{len(extracted)} files in {directory}:")
-    for f in extracted:
-        size_mb = f.stat().st_size / (1024 ** 2)
-        log.info(f"  {f.name} ({size_mb:,.0f} MB)")
 
 
-def split_world_file(world_file, split_dir=None):
-    """Split a world TSV into per-country gzip-compressed files.
+# ---------------------------------------------------------------------------
+# Splitting
+# ---------------------------------------------------------------------------
 
-    Writes compressed .txt.gz files so that the split output (~110 GB) fits
-    alongside the world file (~765 GB) on a 1 TB volume. DuckDB can read
-    .gz files natively via read_csv_auto.
+def find_world_file(release):
+    """The extracted world observations file: prefer an already-decompressed
+    .txt (DuckDB parses it in parallel), else read the .gz directly - which
+    avoids writing ~800 GB of decompressed text to disk."""
+    for suffix in (".txt", ".txt.gz"):
+        path = RAW_DIR / f"ebd_{release}{suffix}"
+        if path.exists():
+            return path
+    return None
 
-    Tracks uncompressed bytes per country so the caller can decide which
-    countries need subnational subdivision.
-    """
-    world_file = Path(world_file)
-    if split_dir is None:
-        split_dir = RAW_DIR / "split"
-    split_dir = Path(split_dir)
-    split_dir.mkdir(parents=True, exist_ok=True)
 
-    log.info(f"Splitting {world_file.name} by country (streaming, gzip)...")
-    file_handles = {}
-    country_bytes = {}  # uncompressed bytes per country
-    line_count = 0
-    file_size = world_file.stat().st_size
-    bytes_read = 0
-    last_progress = 0
+def _duckdb_scratch(memory_limit):
+    con = duckdb.connect()
+    fdp.configure(con, memory_limit, str(TEMP_DIR))
+    con.execute("PRAGMA enable_print_progress_bar;")
+    return con
 
-    with ExitStack() as stack, open(world_file, encoding="utf-8") as f:
-        header = f.readline()
-        bytes_read += len(header.encode("utf-8"))
-        columns = header.strip().split("\t")
-        try:
-            country_idx = columns.index("COUNTRY CODE")
-        except ValueError as e:
-            raise RuntimeError(
-                f"COUNTRY CODE column not found. Columns: {columns[:10]}..."
-            ) from e
 
-        header_bytes = header.encode("utf-8")
+def partition_to_parquet(con, source_sql, column, out_dir):
+    """Write `source_sql` to out_dir as Parquet, hive-partitioned by `column`."""
+    out_dir = Path(out_dir)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    con.execute(f"""
+        COPY ({source_sql}) TO '{out_dir}' (
+            FORMAT parquet,
+            COMPRESSION zstd,
+            PARTITION_BY ({column}),
+            WRITE_PARTITION_COLUMNS true
+        )
+    """)
 
-        for line in f:
-            line_bytes = line.encode("utf-8")
-            bytes_read += len(line_bytes)
-            line_count += 1
-            fields = line.split("\t")
-            if len(fields) <= country_idx:
-                continue
-            country = fields[country_idx]
 
-            if country not in file_handles:
-                out_path = split_dir / f"{country}.txt.gz"
-                file_handles[country] = stack.enter_context(gzip.open(out_path, "wb"))
-                file_handles[country].write(header_bytes)
-                country_bytes[country] = len(header_bytes)
-                log.info(f"  New country: {country}")
-
-            file_handles[country].write(line_bytes)
-            country_bytes[country] += len(line_bytes)
-
-            # Log progress every 5%
-            pct = int(bytes_read / file_size * 100)
-            if pct >= last_progress + 5:
-                last_progress = pct
-                log.info(
-                    f"  {pct}% ({line_count:,} lines, "
-                    f"{len(file_handles)} countries)"
-                )
-
-    log.info(f"Split complete: {line_count:,} lines into {len(file_handles)} countries")
-
-    # Delete the world file to reclaim disk space
-    world_file.unlink()
-    log.info("Deleted world file to reclaim disk space")
-
-    # Collect per-country files with their uncompressed sizes
+def list_partitions(con, parent_dir, column, parent_code=None):
+    """[(region_code, partition_dir, row_count)] for a hive-partitioned dir."""
     regions = []
-    for gz_file in sorted(split_dir.glob("*.txt.gz")):
-        code = gz_file.name.replace(".txt.gz", "")
-        regions.append((code, gz_file, country_bytes.get(code, 0)))
+    for part in sorted(Path(parent_dir).glob(f"{column}=*")):
+        code = part.name.split("=", 1)[1]
+        if code in ("", "NULL", "__HIVE_DEFAULT_PARTITION__"):
+            # Keep codes unique across parents in processed_regions
+            code = f"{parent_code or 'XX'}-unknown"
+        rows = con.execute(
+            f"SELECT COALESCE(SUM(num_rows), 0) FROM parquet_file_metadata('{part}/*.parquet')"
+        ).fetchone()[0]
+        regions.append((code, part, rows))
+    return regions
 
+
+def split_world_file(world_file, memory_limit):
+    """Split the world file into per-country Parquet partitions under SPLIT_DIR.
+
+    Observation filters and column projection (see fdp.ebd_source_sql) are
+    applied here, so the split is a small fraction of the raw file and later
+    stages read only what they need. A marker file records completion so an
+    interrupted split is redone rather than mistaken for a finished one.
+    """
+    log.info(f"Splitting {world_file.name} by country into Parquet...")
+    start = time.time()
+    con = _duckdb_scratch(memory_limit)
+    try:
+        partition_to_parquet(con, fdp.ebd_source_sql(world_file), "country_code", SPLIT_DIR)
+        SPLIT_DONE_MARKER.touch()
+        regions = list_partitions(con, SPLIT_DIR, "country_code")
+    finally:
+        con.close()
+    total = sum(rows for _, _, rows in regions)
+    log.info(
+        f"Split complete in {(time.time() - start) / 60:.0f} minutes: "
+        f"{total:,} observations across {len(regions)} countries"
+    )
     return regions
 
 
 # ---------------------------------------------------------------------------
-# Combined DB management
+# Staging DB management
 # ---------------------------------------------------------------------------
 
-def init_combined_db(db_path):
-    """Create tables in the new combined database if they don't exist."""
+def init_staging_db(db_path, release):
+    """Create staging tables if needed; refuse to resume a different release."""
     con = duckdb.connect(str(db_path))
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS hotspots (
-            locality_id BIGINT,
-            locality VARCHAR,
-            latitude FLOAT,
-            longitude FLOAT,
-            country VARCHAR,
-            county VARCHAR,
-            state VARCHAR,
-            state_code VARCHAR,
-            total_checklists BIGINT
-        )
-    """)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS rolling_wilson_score (
-            locality_id BIGINT,
-            day_of_year INTEGER,
-            common_name VARCHAR,
-            wilson_lower_bound DOUBLE
-        )
-    """)
-    con.execute("""
-        CREATE TABLE IF NOT EXISTS processed_regions (
-            region_code TEXT PRIMARY KEY,
-            processed_at TIMESTAMP,
-            hotspot_count BIGINT,
-            wilson_row_count BIGINT
-        )
-    """)
-    con.close()
+    try:
+        con.execute(fdp.STAGING_SCHEMA.format(prefix=""))
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS processed_regions (
+                region_code TEXT PRIMARY KEY,
+                processed_at TIMESTAMP,
+                hotspot_count BIGINT,
+                wilson_row_count BIGINT
+            );
+            CREATE TABLE IF NOT EXISTS staging_info (release VARCHAR);
+        """)
+        row = con.execute("SELECT release FROM staging_info").fetchone()
+        if row is None:
+            con.execute("INSERT INTO staging_info VALUES (?)", [release])
+        elif row[0] != release:
+            raise SystemExit(
+                f"{db_path} holds partial results for {row[0]}, not {release}. "
+                "Delete it to start over."
+            )
+    finally:
+        con.close()
 
 
 def get_processed_regions(db_path):
-    """Return set of region codes already processed in the new combined DB."""
+    """Return set of region codes already processed in the staging DB."""
     if not os.path.exists(db_path):
         return set()
     con = duckdb.connect(str(db_path), read_only=True)
@@ -329,7 +306,7 @@ def process_region(region_code, data_path, memory_limit):
         stats = fdp.run_pipeline(
             region_code=region_code,
             input_path=str(data_path),
-            combined_db_path=str(COMBINED_NEW),
+            combined_db_path=str(COMBINED_STAGING),
             memory_limit=memory_limit,
             temp_dir=str(TEMP_DIR),
         )
@@ -345,196 +322,120 @@ def log_failure(region_code, reason):
         f.write(f"{region_code}\t{datetime.now().isoformat()}\t{reason}\n")
 
 
-def _split_by_column(data_path, column_name, split_dir):
-    """Split a data file by a column using line-by-line streaming.
+# Subdivision order for regions too large to process in one go.
+SUBDIVISION_COLUMNS = ("state_code", "county_code")
 
-    Works with both plain .txt and .gz compressed files.
-    Returns list of (code, path, uncompressed_bytes) tuples.
+
+def process_regions(regions, memory_limit, max_rows, depth=0):
+    """Process [(code, partition_dir, rows)], subdividing oversized regions.
+
+    Records each processed leaf region, skips ones already recorded (resume),
+    and deletes each partition once handled. Returns (stats, failed_codes).
     """
-    split_dir = Path(split_dir)
-    split_dir.mkdir(parents=True, exist_ok=True)
+    already_done = get_processed_regions(COMBINED_STAGING)
+    totals = {"hotspots": 0, "wilson_rows": 0}
+    failed = []
+    indent = "  " * (depth + 1)
 
-    data_path = Path(data_path)
-
-    def _open_data_file():
-        if data_path.suffix == ".gz":
-            return gzip.open(data_path, mode="rt", encoding="utf-8")
-        return open(data_path, encoding="utf-8")
-
-    file_handles = {}
-    region_bytes = {}
-    with ExitStack() as stack, _open_data_file() as f:
-        header = f.readline()
-        header_bytes = len(header.encode("utf-8"))
-        columns = header.strip().split("\t")
-        try:
-            col_idx = columns.index(column_name)
-        except ValueError as e:
-            raise RuntimeError(
-                f"{column_name} column not found. Columns: {columns[:10]}..."
-            ) from e
-
-        for line in f:
-            fields = line.split("\t")
-            if len(fields) <= col_idx:
-                continue
-            value = fields[col_idx]
-
-            if value not in file_handles:
-                out_path = split_dir / f"{value}.txt"
-                file_handles[value] = stack.enter_context(open(out_path, "w", encoding="utf-8"))
-                file_handles[value].write(header)
-                region_bytes[value] = header_bytes
-
-            file_handles[value].write(line)
-            region_bytes[value] += len(line.encode("utf-8"))
-
-    regions = []
-    for txt_file in sorted(split_dir.glob("*.txt")):
-        code = txt_file.stem
-        regions.append((code, txt_file, region_bytes.get(code, 0)))
-
-    return regions
-
-
-def _process_subregions(sub_regions, memory_limit, split_column=None):
-    """Process a list of (code, path, size) sub-regions. If any sub-region
-    exceeds LARGE_COUNTRY_THRESHOLD and a split_column is provided, split it
-    further before processing. Skips already-processed regions for resume.
-    """
-    already_done = get_processed_regions(COMBINED_NEW)
-    all_stats = {"hotspots": 0, "wilson_rows": 0}
-    all_ok = True
-
-    for sub_code, sub_path, sub_size in sub_regions:
-        if sub_code in already_done:
-            log.info(f"    {sub_code}: already processed, skipping")
-            Path(sub_path).unlink(missing_ok=True)
+    for i, (code, path, rows) in enumerate(regions, 1):
+        prefix = f"{indent}[{i}/{len(regions)}] {code} ({rows:,} rows)"
+        if code in already_done:
+            log.info(f"{prefix}: already processed, skipping")
+            shutil.rmtree(path, ignore_errors=True)
             continue
 
-        if sub_size > LARGE_COUNTRY_THRESHOLD and split_column:
-            log.info(f"    {sub_code} exceeds "
-                     f"{LARGE_COUNTRY_THRESHOLD / (1024**3):.0f} GB, "
-                     f"splitting by {split_column}...")
+        start = time.time()
+        if rows > max_rows and depth < len(SUBDIVISION_COLUMNS):
+            column = SUBDIVISION_COLUMNS[depth]
+            log.info(f"{prefix}: exceeds {max_rows:,} rows, splitting by {column}...")
+            sub_dir = TEMP_DIR / f"{code}_by_{column}"
             try:
-                subsub_dir = TEMP_DIR / f"{sub_code}_sub"
-                subsub_regions = _split_by_column(sub_path, split_column,
-                                                  subsub_dir)
+                con = _duckdb_scratch(memory_limit)
+                try:
+                    partition_to_parquet(
+                        con, f"SELECT * FROM read_parquet('{path}/*.parquet')", column, sub_dir
+                    )
+                    sub_regions = list_partitions(con, sub_dir, column, parent_code=code)
+                finally:
+                    con.close()
             except Exception as e:
-                log.error(f"    Failed to split {sub_code}: {e}")
-                all_ok = False
-                log_failure(sub_code, f"split_by_{split_column}_failed")
+                log.error(f"{indent}Failed to split {code}: {e}")
+                log_failure(code, f"split_by_{column}_failed")
+                failed.append(code)
                 continue
+            shutil.rmtree(path, ignore_errors=True)
+            sub_stats, sub_failed = process_regions(sub_regions, memory_limit, max_rows, depth + 1)
+            shutil.rmtree(sub_dir, ignore_errors=True)
+            totals["hotspots"] += sub_stats["hotspots"]
+            totals["wilson_rows"] += sub_stats["wilson_rows"]
+            failed.extend(sub_failed)
+            continue
 
-            Path(sub_path).unlink(missing_ok=True)
-            # Recurse with no further splitting
-            child_stats = _process_subregions(
-                subsub_regions, memory_limit, split_column=None,
-            )
-            if subsub_dir.exists():
-                shutil.rmtree(subsub_dir)
-            if child_stats:
-                all_stats["hotspots"] += child_stats["hotspots"]
-                all_stats["wilson_rows"] += child_stats["wilson_rows"]
-            else:
-                all_ok = False
+        log.info(f"{prefix}: processing...")
+        stats = process_region(code, path, memory_limit)
+        elapsed = time.time() - start
+        if stats:
+            record_success(COMBINED_STAGING, code, stats)
+            totals["hotspots"] += stats["hotspots"]
+            totals["wilson_rows"] += stats["wilson_rows"]
+            log.info(f"{indent}  {code}: {stats['hotspots']} hotspots, "
+                     f"{stats['wilson_rows']:,} count rows ({elapsed:.0f}s)")
+            shutil.rmtree(path, ignore_errors=True)
         else:
-            log.info(f"    Processing: {sub_code} "
-                     f"({sub_size / (1024**3):.1f} GB)")
-            stats = process_region(sub_code, sub_path, memory_limit)
-            if stats:
-                record_success(COMBINED_NEW, sub_code, stats)
-                all_stats["hotspots"] += stats["hotspots"]
-                all_stats["wilson_rows"] += stats["wilson_rows"]
-                log.info(f"      {sub_code}: {stats['hotspots']} hotspots, "
-                         f"{stats['wilson_rows']:,} wilson rows")
-            else:
-                all_ok = False
-                log_failure(sub_code, "pipeline_failed")
-            Path(sub_path).unlink(missing_ok=True)
+            log_failure(code, "pipeline_failed")
+            failed.append(code)
+            log.error(f"{indent}  {code}: FAILED ({elapsed:.0f}s)")
 
-    return all_stats if all_ok else None
+    return totals, failed
 
 
-def process_large_country(code, data_path, memory_limit):
-    """Split a large country by STATE CODE, then further by COUNTY CODE
-    if any state still exceeds the size threshold."""
-    log.info(f"  {code} exceeds {LARGE_COUNTRY_THRESHOLD / (1024**3):.0f} GB, "
-             f"splitting by STATE CODE...")
-    split_dir = TEMP_DIR / f"{code}_sub"
+# ---------------------------------------------------------------------------
+# Finalize + swap
+# ---------------------------------------------------------------------------
+
+def check_taxonomy_coverage(db_path):
+    """Warn about observed names missing from the taxonomy - a sign the EBD
+    release and the eBird API taxonomy are on different versions."""
+    con = duckdb.connect(str(db_path), read_only=True)
     try:
-        sub_regions = _split_by_column(data_path, "STATE CODE", split_dir)
-    except Exception as e:
-        log.error(f"  Failed to split {code}: {e}")
-        return None
+        missing = con.execute("""
+            SELECT common_name FROM taxa
+            WHERE common_name NOT IN (SELECT common_name FROM species)
+            ORDER BY common_name
+        """).fetchall()
+    finally:
+        con.close()
+    if missing:
+        names = ", ".join(r[0] for r in missing[:20])
+        log.warning(f"{len(missing)} observed taxa are not in the eBird taxonomy: {names}"
+                    + (" ..." if len(missing) > 20 else ""))
+        log.warning("If this is more than a handful, check that the EBD release and "
+                    "the eBird API taxonomy are the same version.")
+    else:
+        log.info("All observed taxa found in the eBird taxonomy.")
 
-    result = _process_subregions(
-        sub_regions, memory_limit, split_column="COUNTY CODE",
+
+def finalize(release, memory_limit):
+    """Build combined_new.duckdb from staging, then add the current taxonomy."""
+    if not COMBINED_STAGING.exists():
+        log.error(f"{COMBINED_STAGING} does not exist; nothing to finalize.")
+        sys.exit(1)
+    log.info(f"Finalizing {COMBINED_STAGING} -> {COMBINED_NEW}...")
+    start = time.time()
+    fdp.finalize_database(
+        COMBINED_STAGING, COMBINED_NEW, memory_limit=memory_limit, temp_dir=str(TEMP_DIR),
+        dataset_info={"release": release},
     )
+    log.info(f"Finalize took {(time.time() - start) / 60:.0f} minutes")
 
-    if split_dir.exists():
-        shutil.rmtree(split_dir)
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Final sort + swap
-# ---------------------------------------------------------------------------
-
-def count_rows(con, table: str) -> int:
-    """Row count for `table`. COUNT(*) always returns exactly one row."""
-    row = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
-    assert row is not None
-    return row[0]
-
-
-def final_sort(memory_limit):
-    """Sort rolling_wilson_score by (day_of_year, locality_id) for query performance."""
-    log.info("Sorting rolling_wilson_score (this may take a while)...")
-    con = duckdb.connect(str(COMBINED_NEW))
-    con.execute(f"SET temp_directory = '{TEMP_DIR}';")
-    con.execute(f"SET memory_limit = '{memory_limit}';")
-    con.execute("PRAGMA enable_print_progress_bar;")
-    con.execute("PRAGMA progress_bar_time=500;")
-    con.execute("""
-        CREATE TABLE rolling_wilson_score_sorted AS
-            SELECT * FROM rolling_wilson_score
-            ORDER BY day_of_year, locality_id;
-        DROP TABLE rolling_wilson_score;
-        ALTER TABLE rolling_wilson_score_sorted RENAME TO rolling_wilson_score;
-    """)
-
-    hotspots = count_rows(con, "hotspots")
-    wilson = count_rows(con, "rolling_wilson_score")
-    regions = count_rows(con, "processed_regions")
-    log.info(f"Final database: {hotspots:,} hotspots, {wilson:,} wilson rows, {regions} regions")
-    con.close()
-
-
-def copy_species_table():
-    """Copy the species table from the live DB to the new DB if it exists."""
-    if not COMBINED_LIVE.exists():
-        return
-    live = duckdb.connect(str(COMBINED_LIVE), read_only=True)
-    tables = {r[0] for r in live.execute(
-        "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
-    ).fetchall()}
-    if "species" not in tables:
-        live.close()
-        return
-
-    log.info("Copying species table from live DB...")
-    live.close()
-
-    con = duckdb.connect(str(COMBINED_NEW))
-    con.execute(f"ATTACH '{COMBINED_LIVE}' AS live (READ_ONLY)")
-    con.execute("DROP TABLE IF EXISTS species")
-    con.execute("CREATE TABLE species AS SELECT * FROM live.species")
-    con.execute("DETACH live")
-    cnt = count_rows(con, "species")
-    con.close()
-    log.info(f"  Copied {cnt:,} species")
+    # The taxonomy is fetched fresh rather than copied from the live DB:
+    # in a taxonomy-update year the old species table no longer matches.
+    try:
+        fetch_taxonomy(COMBINED_NEW, load_api_key())
+        check_taxonomy_coverage(COMBINED_NEW)
+    except Exception as e:
+        log.error(f"Taxonomy fetch failed: {e}")
+        log.error(f"Run `python fetch_taxonomy.py {COMBINED_NEW}` before swapping.")
 
 
 def swap_databases():
@@ -552,6 +453,9 @@ def swap_databases():
 
     COMBINED_NEW.rename(COMBINED_LIVE)
     log.info(f"  {COMBINED_NEW.name} -> {COMBINED_LIVE.name}")
+    # Staging is only needed to re-run finalize; once swapped, drop it so the
+    # next release starts clean.
+    COMBINED_STAGING.unlink(missing_ok=True)
     log.info("Swap complete. Restart the Docker container to pick up the new DB.")
     log.info(f"Once verified, delete {COMBINED_OLD} to reclaim disk space.")
 
@@ -562,22 +466,36 @@ def swap_databases():
 
 def main():
     parser = argparse.ArgumentParser(description="Automated eBird world data pipeline")
+    parser.add_argument("--release",
+                        help="EBD release to build, e.g. relOct-2026 (required unless "
+                             "--swap-only)")
     parser.add_argument("--skip-download", action="store_true",
                         help="Skip download, but still extract and process")
     parser.add_argument("--skip-extract", action="store_true",
                         help="Skip download and extract, resume processing from data/raw/")
     parser.add_argument("--swap-only", action="store_true",
                         help="Only swap combined_new.duckdb -> combined.duckdb")
-    parser.add_argument("--sort-only", action="store_true",
-                        help="Only run the final sort on combined_new.duckdb")
+    parser.add_argument("--finalize-only", "--sort-only", action="store_true",
+                        help="Only rebuild combined_new.duckdb from the staging DB")
     parser.add_argument("--dry-run", action="store_true",
                         help="Show what regions would be processed, then exit")
     parser.add_argument("--memory", default=DEFAULT_MEMORY_LIMIT,
                         help=f"DuckDB memory limit (default: {DEFAULT_MEMORY_LIMIT})")
+    parser.add_argument("--max-region-rows", type=int, default=DEFAULT_MAX_REGION_ROWS,
+                        help="Subdivide regions with more observations than this "
+                             f"(default: {DEFAULT_MAX_REGION_ROWS:,})")
     args = parser.parse_args()
 
-    memory_limit = args.memory
+    if not args.swap_only:
+        if not args.release:
+            parser.error("--release is required (e.g. --release relOct-2026)")
+        if not RELEASE_PATTERN.match(args.release):
+            parser.error(f"--release should look like relOct-2026, got {args.release!r}")
 
+    memory_limit = args.memory
+    release = args.release
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
@@ -591,117 +509,71 @@ def main():
         swap_databases()
         return
 
-    if args.sort_only:
-        final_sort(memory_limit)
-        copy_species_table()
+    if args.finalize_only:
+        finalize(release, memory_limit)
         return
 
     # Setup directories
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    SAMPLING_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
+    archive_path = RAW_DIR / f"ebd_{release}.tar"
     if not args.skip_download and not args.skip_extract:
         print("eBird credentials (not stored):")
         username = input("  Username: ").strip()
         password = getpass("  Password: ")
 
         cookies = get_session_cookies(username, password)
-
-        archive_path = RAW_DIR / f"ebd_{RELEASE}.tar"
-        download_world_dataset(cookies, archive_path)
+        download_world_dataset(cookies, archive_path, release)
         extract_tar(archive_path, RAW_DIR)
-        decompress_gz_files(RAW_DIR)
-    elif args.skip_download and not args.skip_extract:
-        archive_path = RAW_DIR / f"ebd_{RELEASE}.tar"
-        if archive_path.exists():
-            extract_tar(archive_path, RAW_DIR)
-        decompress_gz_files(RAW_DIR)
+    elif args.skip_download and not args.skip_extract and archive_path.exists():
+        extract_tar(archive_path, RAW_DIR)
 
-    # Use existing split files if available, otherwise split the world file
-    split_dir = RAW_DIR / "split"
-    world_file = RAW_DIR / f"ebd_{RELEASE}.txt"
-    existing_splits = sorted(split_dir.glob("*.txt.gz")) if split_dir.exists() else []
-
-    if existing_splits:
-        log.info(f"Found {len(existing_splits)} existing split files in {split_dir}")
-        regions = []
-        for gz_file in existing_splits:
-            code = gz_file.name.replace(".txt.gz", "")
-            # Estimate uncompressed size from compressed size * 7
-            estimated_size = gz_file.stat().st_size * 7
-            regions.append((code, gz_file, estimated_size))
-    elif world_file.exists():
-        log.info("Splitting world file into per-country files...")
-        regions = split_world_file(world_file)
+    # Use a completed split if there is one, otherwise split the world file
+    if SPLIT_DONE_MARKER.exists():
+        con = duckdb.connect()
+        regions = list_partitions(con, SPLIT_DIR, "country_code")
+        con.close()
+        log.info(f"Found completed split with {len(regions)} remaining countries in {SPLIT_DIR}")
     else:
-        log.error(f"No world file ({world_file}) or split files ({split_dir}) found.")
-        log.error("Run without --skip-extract to download and extract first.")
-        sys.exit(1)
+        world_file = find_world_file(release)
+        if world_file is None:
+            log.error(f"No world file (ebd_{release}.txt[.gz]) in {RAW_DIR} "
+                      f"and no completed split in {SPLIT_DIR}.")
+            log.error("Run without --skip-extract to download and extract first.")
+            sys.exit(1)
+        regions = split_world_file(world_file, memory_limit)
+        log.info(f"{world_file} is no longer needed; delete it to reclaim disk space.")
 
-    # Initialize the new combined DB
-    init_combined_db(COMBINED_NEW)
-    already_done = get_processed_regions(COMBINED_NEW)
-    to_process = [(code, path, size) for code, path, size in regions
-                  if code not in already_done]
-
+    init_staging_db(COMBINED_STAGING, release)
+    already_done = get_processed_regions(COMBINED_STAGING)
+    to_process = [r for r in regions if r[0] not in already_done]
     log.info(f"Already processed: {len(already_done)}")
     log.info(f"Remaining: {len(to_process)}")
 
     if args.dry_run:
-        for code, _path, size in to_process:
-            label = "SPLIT" if size > LARGE_COUNTRY_THRESHOLD else "process"
-            log.info(f"  [{label}] {code} ({size / (1024**3):.1f} GB)")
+        for code, _path, rows in to_process:
+            label = "SPLIT" if rows > args.max_region_rows else "process"
+            log.info(f"  [{label}] {code} ({rows:,} rows)")
         log.info(f"\n{len(to_process)} regions would be processed.")
         return
 
     if to_process:
-        succeeded = []
-        failed_set = set()
         total_start = time.time()
-
-        for i, (code, data_path, uncompressed_size) in enumerate(to_process, 1):
-            log.info(f"\n[{i}/{len(to_process)}] Processing {code} "
-                     f"({uncompressed_size / (1024**3):.1f} GB uncompressed)...")
-            start = time.time()
-
-            if uncompressed_size > LARGE_COUNTRY_THRESHOLD:
-                stats = process_large_country(code, data_path, memory_limit)
-            else:
-                stats = process_region(code, data_path, memory_limit)
-
-            elapsed = time.time() - start
-            minutes = int(elapsed // 60)
-            seconds = int(elapsed % 60)
-
-            if stats:
-                if uncompressed_size <= LARGE_COUNTRY_THRESHOLD:
-                    record_success(COMBINED_NEW, code, stats)
-                succeeded.append(code)
-                log.info(
-                    f"  {code}: {stats['hotspots']} hotspots, "
-                    f"{stats['wilson_rows']:,} wilson rows ({minutes}m {seconds}s)"
-                )
-                # Delete raw data file after successful processing
-                Path(data_path).unlink(missing_ok=True)
-            else:
-                failed_set.add(code)
-                log_failure(code, "pipeline_failed")
-                log.error(f"  {code}: FAILED ({minutes}m {seconds}s)")
-
+        totals, failed = process_regions(to_process, memory_limit, args.max_region_rows)
         total_elapsed = time.time() - total_start
-        log.info(f"\nProcessing complete in {int(total_elapsed // 60)}m {int(total_elapsed % 60)}s")
-        log.info(f"  Succeeded: {len(succeeded)}")
-        log.info(f"  Failed: {len(failed_set)}")
-        if failed_set:
-            log.info(f"  Failed regions: {', '.join(sorted(failed_set))}")
-            log.info(f"  See {FAILED_LOG} for details")
+        log.info(f"\nProcessing complete in {int(total_elapsed // 60)}m "
+                 f"{int(total_elapsed % 60)}s: {totals['hotspots']:,} hotspots, "
+                 f"{totals['wilson_rows']:,} count rows")
+        if failed:
+            log.error(f"  Failed regions: {', '.join(sorted(failed))}")
+            log.error(f"  See {FAILED_LOG}. Fix and re-run with --skip-extract; "
+                      "finalize runs once every region has succeeded.")
+            sys.exit(1)
     else:
         log.info("All regions already processed.")
 
-    # Final sort and species table
-    final_sort(memory_limit)
-    copy_species_table()
+    finalize(release, memory_limit)
 
     log.info(f"\nNew database ready at {COMBINED_NEW}")
     log.info("To swap it in:")

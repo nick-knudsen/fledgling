@@ -8,11 +8,13 @@ detection probabilities.
 ## How it works
 
 - **Data pipeline** (`ebird_pipeline.py` and friends) processes the eBird Basic Dataset
-  (EBD) into a DuckDB database of hotspots and rolling Wilson-score detection probabilities
-  per species/hotspot/day-of-year.
+  (EBD) into a DuckDB database of hotspots and rolling 7-day detection counts (k detections
+  out of n checklists) per species/hotspot/day-of-year.
 - **Optimizer** (`hotspot_optimizer.py`) loads the relevant slice of that probability matrix
   for a query (date range + geographic filter) and greedily selects hotspots that maximize
   expected new species, down-weighting species already picked up by earlier selections.
+  Detection probabilities are Wilson score lower bounds computed from the counts at query
+  time, at a user-selected confidence level (90/75/60%).
 - **API** (`api.py`) is a FastAPI app exposing search/optimize endpoints over the DuckDB
   database, serving a static frontend (`static/`, Leaflet-based) with no separate frontend
   build step.
@@ -33,13 +35,27 @@ Building it from scratch requires an [eBird Basic Dataset](https://ebird.org/dat
 account.
 
 ```bash
-uv run python ebird_pipeline.py          # full world dataset: download, split, process
-uv run python fetch_taxonomy.py          # species taxonomy table
-uv run python frequency_data_pipeline.py <region_code> <update_month-year>  # incremental region update
+uv run python ebird_pipeline.py --release relOct-2026   # full world build -> data/combined_new.duckdb
+uv run python ebird_pipeline.py --swap-only             # combined_new -> combined (keeps combined_old)
+uv run python frequency_data_pipeline.py <ebd_region.txt> [out.duckdb]  # small DB from one region
+uv run python fetch_taxonomy.py [db_path]               # (re)fetch the species taxonomy table
 ```
 
-`ebird_pipeline.py --help` lists resume/dry-run flags for re-running partial pipeline
-progress without starting over.
+The world build downloads the EBD tar, splits the observations by country into pre-filtered
+Parquet (reading the `.gz` directly), processes each region into
+`data/combined_staging.duckdb`, then writes the serving database and fetches the current
+taxonomy into it. `ebird_pipeline.py --help` lists resume/dry-run flags; re-running with
+`--skip-extract` resumes after the last completed region.
+
+Serving schema (`combined.duckdb`):
+
+| table | contents |
+|---|---|
+| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order |
+| `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
+| `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n)`, sorted by `(day_of_year, hotspot_idx)` |
+| `species` | eBird taxonomy from the API (species picker, codes) |
+| `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
 
 ### Secrets
 

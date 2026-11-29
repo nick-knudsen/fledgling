@@ -6,6 +6,21 @@ entries are grouped as `Added`, `Changed`, `Fixed`, or `Removed`.
 Fledgling deploys continuously rather than cutting versioned releases, so entries below are grouped by date instead of a version number.
 
 
+## Unreleased
+
+### Added
+- User-selectable confidence level (90% / 75% / 60%) for detection probabilities.
+- Data citation shows the EBD release of the database actually being served.
+
+### Changed
+- Database stores rolling detection counts instead of precomputed Wilson bounds, with integer
+  hotspot/species keys in geographic order; regional searches scan far less data.
+- API keeps one read-only database instance open across requests.
+- Pipeline: world split runs in DuckDB straight from the `.gz` into pre-filtered Parquet;
+  taxonomy is fetched fresh for each build; group checklists count once toward checklist
+  totals.
+
+
 ## 2026-08-30
 
 ### Added

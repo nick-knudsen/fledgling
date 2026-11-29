@@ -1,13 +1,19 @@
+from typing import get_args
+
 import pytest
+from conftest import expected_prob
 from fastapi.testclient import TestClient
 
 import api
+from hotspot_optimizer import CONFIDENCE_LEVELS
 
 
 @pytest.fixture
 def client(monkeypatch, sample_db_path):
     monkeypatch.setattr(api, "DB_PATH", sample_db_path)
+    monkeypatch.setattr(api, "_db", None)
     monkeypatch.setattr(api, "_taxonomy_cache", None)
+    monkeypatch.setattr(api, "_dataset_info_cache", None)
     # Never make real calls to the eBird API from tests.
     monkeypatch.setattr(api, "fetch_recent_species", lambda locality_id: set())
     return TestClient(api.app)
@@ -15,7 +21,7 @@ def client(monkeypatch, sample_db_path):
 
 # --- /api/optimize --------------------------------------------------------
 # Same fixture data as test_hotspot_optimizer.py: hotspots 1-3, day_of_year=100,
-# greedy order [1, 2, 3] with gains [1.4, 0.83, 0.34].
+# greedy order [1, 2, 3].
 
 
 def test_optimize_happy_path(client):
@@ -26,7 +32,8 @@ def test_optimize_happy_path(client):
     assert resp.status_code == 200
     body = resp.json()
     assert [h["locality_id"] for h in body["hotspots"]] == [1, 2, 3]
-    assert body["hotspots"][0]["marginal_gain"] == pytest.approx(1.4)
+    expected_gain = expected_prob(1, "American Robin") + expected_prob(1, "Blue Jay")
+    assert body["hotspots"][0]["marginal_gain"] == pytest.approx(expected_gain, abs=0.01)
     assert body["num_candidate_hotspots"] == 3
     assert body["geographic_filter"] == "All areas"
 
@@ -188,7 +195,7 @@ def test_hotspot_details_happy_path(client):
     assert resp.status_code == 200
     body = resp.json()
     assert body["locality_id"] == 1
-    # Sorted descending by probability: American Robin (0.9) before Blue Jay (0.5).
+    # Sorted descending by probability: American Robin (9/10) before Blue Jay (5/10).
     assert [s["common_name"] for s in body["target_species"]] == ["American Robin", "Blue Jay"]
 
 
@@ -267,3 +274,61 @@ def test_species_is_cached_across_calls(client):
     second = client.get("/api/species").json()
     assert first == second
     assert api._taxonomy_cache is not None
+
+
+# --- confidence levels -----------------------------------------------------
+
+
+def test_confidence_literal_matches_optimizer_levels():
+    assert set(get_args(api.Confidence)) == set(CONFIDENCE_LEVELS)
+
+
+def test_optimize_lower_confidence_raises_expected_lifers(client):
+    totals = []
+    for confidence in sorted(CONFIDENCE_LEVELS, reverse=True):
+        resp = client.post(
+            "/api/optimize",
+            json={
+                "life_list": [], "start_date": "2023-04-10", "end_date": "2023-04-10",
+                "k": 3, "confidence": confidence,
+            },
+        )
+        assert resp.status_code == 200
+        totals.append(resp.json()["total_expected_lifers"])
+    assert totals == sorted(totals)
+    assert totals[0] < totals[-1]
+
+
+def test_optimize_rejects_unsupported_confidence(client):
+    resp = client.post(
+        "/api/optimize",
+        json={
+            "life_list": [], "start_date": "2023-04-10", "end_date": "2023-04-10",
+            "confidence": 80,
+        },
+    )
+    assert resp.status_code == 422
+
+
+def test_hotspot_details_applies_confidence(client):
+    probs = {}
+    for confidence in (90, 60):
+        resp = client.post(
+            "/api/hotspot-details",
+            json={
+                "locality_id": 1, "start_date": "2023-04-10", "end_date": "2023-04-10",
+                "confidence": confidence,
+            },
+        )
+        robin = next(s for s in resp.json()["target_species"]
+                     if s["common_name"] == "American Robin")
+        probs[confidence] = robin["probability"]
+    assert probs[90] == pytest.approx(expected_prob(1, "American Robin", 90), abs=1e-4)
+    assert probs[60] == pytest.approx(expected_prob(1, "American Robin", 60), abs=1e-4)
+
+
+# --- /api/dataset-info -----------------------------------------------------
+
+
+def test_dataset_info_missing_table_returns_empty(client):
+    assert client.get("/api/dataset-info").json() == {}
