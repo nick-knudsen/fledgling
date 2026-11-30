@@ -6,6 +6,18 @@ entries are grouped as `Added`, `Changed`, `Fixed`, or `Removed`.
 Fledgling deploys continuously rather than cutting versioned releases, so entries below are grouped by date instead of a version number.
 
 
+## 2026-11-30
+
+### Changed
+- Driving-time filtering now searches a precomputed North America road graph in-process instead of querying OSRM. A 1-2 hour search takes 10-500ms (a few seconds at the 8-hour maximum), and the data is 4GB instead of ~61GB.
+- Ferry crossings now include a 20-minute wait, so a ferry no longer counts as a bridge.
+
+### Fixed
+- `max_driving_minutes` outside 1–480 now returns a 422.
+
+### Removed
+- The `osrm` container.
+
 ## 2026-09-02
 
 ### Changed

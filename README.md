@@ -41,21 +41,25 @@ uv run python frequency_data_pipeline.py <region_code> <update_month-year>  # in
 `ebird_pipeline.py --help` lists resume/dry-run flags for re-running partial pipeline
 progress without starting over.
 
-### OSRM (driving-distance filtering)
+### Drive-time graph (driving-time filtering)
 
-The driving-time filter on `/api/optimize` calls a self-hosted OSRM instance rather than
-the public OSRM demo API, scoped to North America. Locally, point it at the small Vermont
-extract already in `data/osrm/` (built via `osrm-extract`/`osrm-partition`/`osrm-customize`,
-same layout as production's full North America graph):
+The driving-time filter on `/api/optimize` runs a time-bounded Dijkstra search over a
+precomputed North America road graph in `data/drivegraph/` (memory-mapped numpy arrays,
+built from OpenStreetMap by `scripts/build_drive_graph.py`) - no routing server involved.
+See [`docs/drive-time-graph.md`](docs/drive-time-graph.md) for how it works and how to
+rebuild it.
+
+For local development a small regional graph is enough, e.g. Vermont:
 
 ```bash
-docker run --rm -p 5000:5000 -v "$(pwd)/data/osrm:/data" \
-  ghcr.io/project-osrm/osrm-backend osrm-routed --algorithm mld /data/vermont-latest.osrm
+curl -LO https://download.geofabrik.de/north-america/us/vermont-latest.osm.pbf
+uv run --group graph-build python scripts/build_drive_graph.py --with-locations \
+  vermont-latest.osm.pbf data/combined.duckdb data/drivegraph
 ```
 
-The app reads the OSRM base URL from `OSRM_BASE_URL`, defaulting to `http://localhost:5000`
-so this just works locally with no `.env` entry needed. Without it running, everything else
-in the app still works — the driving filter degrades gracefully rather than blocking startup.
+Without a graph present, driving-time searches return a 503; everything else in the app
+works normally. Set `DRIVE_GRAPH_DIR` to load a graph from somewhere other than
+`data/drivegraph/`.
 
 ### Secrets
 
