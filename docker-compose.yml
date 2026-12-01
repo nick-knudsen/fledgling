@@ -5,7 +5,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      # Includes data/drivegraph/ (the drive-time road graph, ~GBs, memory-mapped
+      # Includes data/drivegraph*/ (the drive-time road graphs, ~GBs, memory-mapped
       # read-only at runtime - see docs/drive-time-graph.md).
       - ./data:/app/data:ro
     environment:

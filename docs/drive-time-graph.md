@@ -11,7 +11,11 @@ point?* That's a single-source search with a time limit, so instead of a routing
 answering many point-to-point queries, the app runs one Dijkstra search over a road graph
 and stops at the limit.
 
-- **Graph** (`data/drivegraph/`): every drivable OSM way, cut into
+- **Regions**: one graph per region, chosen by which region's bounding boxes contain the
+  search center (`DRIVE_REGIONS` in `api.py`): North America in `data/drivegraph/`, New
+  Zealand in `data/drivegraph-nz/`. Origins outside every region get a 422; a region whose
+  graph isn't installed gets a 503. Each region loads lazily on its first search.
+- **Graph**: every drivable OSM way, cut into
   intersection-to-intersection edges weighted by travel seconds. Stored as CSR numpy
   arrays (`indptr`, `indices`, `weights`) and memory-mapped, so a query only pages in the
   region it explores. Nodes are stored in Morton (Z-order) so that region is mostly
@@ -57,7 +61,8 @@ uv run --group graph-build python scripts/reweight_drive_graph.py \
 with `calibrate_drive_speeds.py sample` (needs `GOOGLE_MAPS_API_KEY` with the Routes API
 enabled; 200 routes fit in the free monthly allowance), fit with
 `calibrate_drive_speeds.py fit`, apply with `reweight_drive_graph.py`, then copy the fitted
-values into the builder's `SPEEDS` / `MAXSPEED_FACTOR`. Keep the sampled routes local - they
+values into the builder's `SPEEDS` / `MAXSPEED_FACTOR` (North America) or the region's
+`scripts/drive_models/<region>.json` (built with `--model`). Keep the sampled routes local - they
 contain Google results.
 
 ## Rebuilding (North America)
@@ -120,6 +125,31 @@ much faster.
 
 5. **Smoke test:** an in-region `/api/optimize` request with `center_lat`/`center_lon`/
    `max_driving_minutes` returns candidates; an out-of-region one returns 422.
+
+## Rebuilding New Zealand
+
+Small enough to build in one step on a laptop (~4 min, ~7GB RAM peak; the graph is ~50MB):
+
+```bash
+curl -LO https://download.geofabrik.de/australia-oceania/new-zealand-latest.osm.pbf
+uv run --group graph-build python scripts/build_drive_graph.py --with-locations \
+  --model scripts/drive_models/new-zealand.json \
+  new-zealand-latest.osm.pbf data/combined.duckdb data/drivegraph-nz
+rsync -av --delete data/drivegraph-nz/ <vps>:/opt/fledgling/data/drivegraph-nz/
+ssh <vps> 'cd /opt/fledgling && docker compose restart fledgling'
+```
+
+NZ has its own speed model (`scripts/drive_models/new-zealand.json`), calibrated on 120 NZ
+routes: posted limits x0.81-0.84 on state highways and main roads (they're winding and
+mostly single-lane). The North America model ran ~6% fast there; the NZ model is within ~5%
+on trips of 90+ minutes, ~8% at 45 minutes and ~13% at 20 (held-out error 10.3% -> 8.1%).
+~2,970 of NZ's ~3,220 mainland and Chatham hotspots get a road position; the rest are on
+offshore islands or tramping tracks.
+
+To add another region: build its graph into `data/drivegraph-<region>/` (with
+`calibrate_drive_speeds.py sample --country ...` and `fit` for its own model if the North
+America one doesn't fit, saved under `scripts/drive_models/`) and add a `DriveRegion` with
+non-overlapping bounding boxes to `DRIVE_REGIONS`.
 
 ## Rebuilding for local development
 

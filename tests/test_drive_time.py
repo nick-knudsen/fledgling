@@ -263,3 +263,21 @@ def test_reweight_applies_a_new_speed_model(graph, tmp_path):
     assert t2[0] == pytest.approx(t1[0] / 2, rel=1e-3)  # all on residential A-C
     c_d = _km(C, D) / PRIMARY_50_KMH * 3600  # primary with maxspeed: unchanged
     assert t2[1] - c_d == pytest.approx((t1[1] - c_d) / 2, rel=1e-3)
+
+
+def test_build_with_a_custom_model_matches_reweighting(graph, tmp_path):
+    import reweight_drive_graph
+
+    model = build_drive_graph.default_model()
+    model["speeds_kmh"]["residential"] = 2 * RESIDENTIAL_KMH
+    model["maxspeed_factor"] = {"default": 0.6}
+    reweight_drive_graph.reweight(graph.graph_dir, model, tmp_path / "reweighted")
+    src = graph.graph_dir.parent
+    build_drive_graph.build(str(src / "net.osm"), str(src / "hotspots.duckdb"),
+                            str(tmp_path / "built"), with_locations=True,
+                            min_component_nodes=1, model=model)
+    for name in ("weights", "rev_weights"):
+        np.testing.assert_allclose(np.load(tmp_path / "built" / f"{name}.npy"),
+                                   np.load(tmp_path / "reweighted" / f"{name}.npy"), rtol=1e-5)
+    meta = (tmp_path / "built" / "meta.json").read_text()
+    assert '"default": 0.6' in meta

@@ -5,7 +5,8 @@ Two steps, both against a graph built with its ``-build-artifacts`` directory:
     # 1. Sample origin -> hotspot routes and fetch Google's traffic-free time
     #    (Routes API computeRoutes; needs GOOGLE_MAPS_API_KEY). Only hotspot and
     #    road coordinates are sent. Keep the output local - it holds Google data.
-    python scripts/calibrate_drive_speeds.py sample <graph_dir> <pairs.json> --n 200
+    python scripts/calibrate_drive_speeds.py sample <graph_dir> <pairs.json> --n 200 \
+        [--country 'New Zealand']
 
     # 2. Fit the speed model to those routes and print a model.json to stdout
     #    (apply it with reweight_drive_graph.py, or copy it into the
@@ -62,7 +63,8 @@ def google_route_s(key: str, o, d) -> float | None:
     return float(routes[0]["duration"].rstrip("s")) if routes else None
 
 
-def sample(graph_dir: Path, db: Path, out: Path, n: int, seed: int) -> None:
+def sample(graph_dir: Path, db: Path, out: Path, n: int, seed: int,
+           countries: list[str]) -> None:
     import duckdb
 
     key = os.environ["GOOGLE_MAPS_API_KEY"]
@@ -70,7 +72,7 @@ def sample(graph_dir: Path, db: Path, out: Path, n: int, seed: int) -> None:
     con = duckdb.connect(str(db), read_only=True)
     rows = con.execute(
         "select locality_id, latitude, longitude, coalesce(total_checklists, 0) from hotspots "
-        "where country in ('United States', 'Canada', 'Mexico')").fetchall()
+        f"where country in ({', '.join('?' * len(countries))})", countries).fetchall()
     ids, lats, lons, cnt = (np.array(c) for c in zip(*rows, strict=True))
     lats, lons = lats.astype(float), lons.astype(float)
     pos = g.hotspot_positions(ids, lats, lons)
@@ -296,13 +298,16 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--db", type=Path, default=Path("data/combined.duckdb"))
     s.add_argument("--n", type=int, default=200)
     s.add_argument("--seed", type=int, default=2026)
+    s.add_argument("--country", action="append", dest="countries",
+                   help="hotspot country to sample (repeatable; default: US, Canada, Mexico)")
     f = sub.add_parser("fit")
     f.add_argument("graph_dir", type=Path)
     f.add_argument("pairs_json", type=Path)
     f.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
     if a.cmd == "sample":
-        sample(a.graph_dir, a.db, a.pairs_json, a.n, a.seed)
+        sample(a.graph_dir, a.db, a.pairs_json, a.n, a.seed,
+               a.countries or ["United States", "Canada", "Mexico"])
     else:
         print(json.dumps(fit(a.graph_dir, a.pairs_json, a.seed), indent=1))
 

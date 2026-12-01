@@ -385,7 +385,11 @@ def _morton(qy, qx):
 
 
 def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
-          min_component_nodes: int = MIN_COMPONENT_NODES) -> dict:
+          min_component_nodes: int = MIN_COMPONENT_NODES, model: dict | None = None) -> dict:
+    """``model`` overrides the default speed model (same shape as ``default_model()``)."""
+    global _TABLES
+    model = model or default_model()
+    _TABLES = _model_tables(model)
     t0 = time.time()
 
     def log(msg: str) -> None:
@@ -593,7 +597,7 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
         "n_hotspots": int(has.sum()),
         "snap_grid": {"lat0": lat0, "lon0": lon0, "cell_deg": SNAP_CELL_DEG,
                       "n_rows": n_rows, "n_cols": n_cols},
-        "model": {**default_model(), "ferry_wait_s": FERRY_WAIT_S,
+        "model": {**model, "ferry_wait_s": FERRY_WAIT_S,
                   "min_component_nodes": min_component_nodes},
     }
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -627,8 +631,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("out", help="output directory (replaced atomically)")
     ap.add_argument("--with-locations", action="store_true",
                     help="resolve node locations in-process (small extracts/tests only)")
+    ap.add_argument("--model", help="speed model JSON for this region (default: the built-in "
+                                    "North America calibration), e.g. scripts/drive_models/*.json")
     args = ap.parse_args(argv)
-    build(args.pbf, args.db, args.out, with_locations=args.with_locations)
+    model = json.loads(Path(args.model).read_text()) if args.model else None
+    build(args.pbf, args.db, args.out, with_locations=args.with_locations, model=model)
 
 
 if __name__ == "__main__":

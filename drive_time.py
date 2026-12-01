@@ -285,18 +285,20 @@ class DriveTimeGraph:
         return t
 
 
-_graph: DriveTimeGraph | None = None
+_graphs: dict[Path, DriveTimeGraph] = {}
 _graph_lock = threading.Lock()
 
 
 def get_graph(graph_dir: str | Path) -> DriveTimeGraph | None:
-    """Lazily load the graph once per process; None if it isn't present."""
-    global _graph
-    if _graph is None:
+    """Lazily load a graph once per process; None if it isn't present."""
+    d = Path(graph_dir)
+    graph = _graphs.get(d)
+    if graph is None:
         with _graph_lock:
-            if _graph is None:
-                if not (Path(graph_dir) / "meta.json").exists():
-                    logger.warning("Drive-time graph not found at %s", graph_dir)
+            graph = _graphs.get(d)
+            if graph is None:
+                if not (d / "meta.json").exists():
+                    logger.warning("Drive-time graph not found at %s", d)
                     return None
-                _graph = DriveTimeGraph(graph_dir)
-    return _graph
+                graph = _graphs[d] = DriveTimeGraph(d)
+    return graph

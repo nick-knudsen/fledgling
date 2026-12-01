@@ -154,9 +154,8 @@ def test_optimize_out_of_region_center_is_422(client, monkeypatch):
     assert not called
 
 
-def test_optimize_driving_filter_graph_missing_is_503(client, monkeypatch, tmp_path):
-    monkeypatch.setattr(api, "DRIVE_GRAPH_DIR", tmp_path / "no-graph-here")
-    monkeypatch.setattr(api, "_hotspot_positions", None)
+def test_optimize_driving_filter_graph_missing_is_503(client, monkeypatch):
+    monkeypatch.setattr(api, "_hotspot_positions", {})
     monkeypatch.setattr(api, "get_graph", lambda d: None)
     resp = client.post(
         "/api/optimize",
@@ -166,6 +165,21 @@ def test_optimize_driving_filter_graph_missing_is_503(client, monkeypatch, tmp_p
         },
     )
     assert resp.status_code == 503
+
+
+def test_driving_filter_uses_the_graph_of_the_centers_region(monkeypatch):
+    requested = []
+
+    def no_graph(graph_dir):
+        requested.append(graph_dir)
+        return None
+
+    monkeypatch.setattr(api, "_hotspot_positions", {})
+    monkeypatch.setattr(api, "get_graph", no_graph)
+    for lat, lon in [(41.0, -71.0), (-43.5, 172.6)]:  # Rhode Island, Christchurch
+        with pytest.raises(api.DriveTimeUnavailable):
+            api.drive_time_filter_hotspots(lat, lon, 30)
+    assert [d.name for d in requested] == ["drivegraph", "drivegraph-nz"]
 
 
 @pytest.mark.parametrize("minutes", [0, -5, 481])
@@ -208,8 +222,30 @@ def test_region_check_accepts_mexico():
     assert api.is_in_supported_driving_region(19.4, -99.1)  # Mexico City
 
 
-def test_region_check_rejects_outside_north_america():
+def test_region_check_rejects_unsupported_regions():
     assert not api.is_in_supported_driving_region(40.4, -3.7)  # Madrid
+    assert not api.is_in_supported_driving_region(-33.9, 151.2)  # Sydney
+
+
+@pytest.mark.parametrize("lat,lon", [
+    (-36.85, 174.76),   # Auckland
+    (-41.29, 174.78),   # Wellington
+    (-45.87, 170.50),   # Dunedin
+    (-46.90, 168.13),   # Stewart Island
+    (-43.95, -176.56),  # Chatham Islands (east of the antimeridian)
+])
+def test_region_check_accepts_new_zealand(lat, lon):
+    region = api.driving_region(lat, lon)
+    assert region is not None and region.name == "New Zealand"
+
+
+def test_drive_regions_do_not_overlap():
+    # Check each region's box corners and centers against the other regions.
+    for r in api.DRIVE_REGIONS:
+        for min_lat, max_lat, min_lon, max_lon in r.boxes:
+            for lat in (min_lat, (min_lat + max_lat) / 2, max_lat):
+                for lon in (min_lon, (min_lon + max_lon) / 2, max_lon):
+                    assert [o.name for o in api.DRIVE_REGIONS if o.contains(lat, lon)] == [r.name]
 
 
 def test_region_check_rejects_western_aleutians():

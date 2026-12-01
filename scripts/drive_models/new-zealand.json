@@ -1,0 +1,40 @@
+{
+  "_comment": "New Zealand speed model, calibrated 2026-12-01 against Google Maps traffic-free times on 120 NZ routes (scripts/calibrate_drive_speeds.py). Use with build_drive_graph.py --model or reweight_drive_graph.py.",
+  "speeds_kmh": {
+    "motorway": 90,
+    "motorway_link": 80,
+    "trunk": 85,
+    "trunk_link": 71,
+    "primary": 80,
+    "primary_link": 54,
+    "secondary": 68,
+    "secondary_link": 44,
+    "tertiary": 50,
+    "tertiary_link": 36,
+    "unclassified": 44,
+    "residential": 44,
+    "living_street": 17,
+    "service": 27
+  },
+  "maxspeed_factor": {
+    "default": 0.76,
+    "motorway": 0.84,
+    "trunk": 0.81,
+    "primary": 0.83,
+    "secondary": 0.83,
+    "tertiary": 0.83
+  },
+  "surface_caps_kmh": {
+    "gravel": 40,
+    "fine_gravel": 40,
+    "compacted": 40,
+    "pebblestone": 40,
+    "unpaved": 30,
+    "dirt": 30,
+    "earth": 30,
+    "ground": 30,
+    "grass": 10,
+    "mud": 10,
+    "sand": 15
+  }
+}
