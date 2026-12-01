@@ -27,18 +27,38 @@ and stops at the limit.
 
 ### Speed model
 
-Approximates OSRM's car profile: per-highway-class default speeds; OSM `maxspeed` (where
-tagged) x0.8; caps for gravel/dirt surfaces; `access=private/no/...` roads excluded;
-one-ways respected; ferries use their `duration` tag plus a fixed 20-minute wait. All
-constants are at the top of `scripts/build_drive_graph.py` and recorded in `meta.json`.
+Per-highway-class default speeds where a road has no `maxspeed` tag, and the posted limit
+times a per-class factor where it does (motorway 0.97, trunk 0.93, primary/secondary/tertiary
+0.87, everything else 0.73); caps for gravel/dirt surfaces; `access=private/no/...` roads
+excluded; one-ways respected; ferries use their `duration` tag plus a fixed 20-minute wait.
+All constants are at the top of `scripts/build_drive_graph.py` and recorded in `meta.json`.
 
-Not modelled: turn restrictions and turn/traffic-light delays (results run ~1 minute
-optimistic versus OSRM on an hour's drive), traffic, ferry schedules.
+Not modelled: turn restrictions, turn/traffic-light delays, traffic, ferry schedules.
 
-Validated against OSRM on the same Vermont extract (1,146 hotspots, 4 origins, 30/60/120
-min): hotspot sets agree apart from a handful within a minute of the limit; median
-difference -0.1 to -1.1 min; ~1% of hotspots differ by more than 5 minutes, all far from a
-road or on logging roads where the two snap to different roads.
+The speeds are calibrated against Google Maps traffic-free times on 200 sampled North
+American origin -> hotspot routes (`scripts/calibrate_drive_speeds.py`; 50 held out). Our
+times are within ~5-10% of Google's on trips of 90 minutes or more and ~13% at 45 minutes;
+20-minute trips are noisier (~30% mean error, running ~10% fast) because the unmodelled
+intersection delays and where each side places the hotspot dominate short trips. Before
+calibration the OSRM-style model ran ~20-25% slower than Google on trips of 45 minutes or more.
+
+### Changing the speed model
+
+The build also writes per-piece road attributes (class, tagged `maxspeed`, surface cap,
+length) to `<graph>-build-artifacts/`, so a new speed model can be applied in minutes
+without re-reading the OSM file:
+
+```bash
+uv run --group graph-build python scripts/reweight_drive_graph.py \
+  data/drivegraph model.json data/drivegraph-new
+```
+
+`model.json` has the shape of `meta.json`'s `"model"` entry. To recalibrate, sample routes
+with `calibrate_drive_speeds.py sample` (needs `GOOGLE_MAPS_API_KEY` with the Routes API
+enabled; 200 routes fit in the free monthly allowance), fit with
+`calibrate_drive_speeds.py fit`, apply with `reweight_drive_graph.py`, then copy the fitted
+values into the builder's `SPEEDS` / `MAXSPEED_FACTOR`. Keep the sampled routes local - they
+contain Google results.
 
 ## Rebuilding (North America)
 
@@ -86,9 +106,10 @@ much faster.
    ```
 
    Writes to `data/drivegraph.tmp/` and swaps it in at the end. Also writes
-   `data/drivegraph-build-artifacts/node_osm_ids.npy` (graph node -> OSM node id), which
-   lets new hotspots be snapped onto this graph later without a rebuild. Keep it with the
-   build's `roads-loc` pbf; it isn't needed at runtime, so don't copy it to the VPS.
+   `data/drivegraph-build-artifacts/` (~2.5GB): `node_osm_ids.npy` (graph node -> OSM node
+   id), which lets new hotspots be snapped onto this graph later without a rebuild, and the
+   per-piece road attributes used by `reweight_drive_graph.py`. It isn't needed at runtime,
+   so don't copy it to the VPS.
 
 4. **Copy to the VPS** and restart the app (it loads the graph once per process):
 

@@ -18,9 +18,9 @@ import build_drive_graph  # noqa: E402
 
 # Tiny network at ~44N:
 #
-#   A ----- B ----- C        A-B-C: one residential way (25 km/h), B is a shape
-#   |               |               point, not an intersection
-#   |  (private)    v (oneway primary, maxspeed 50 -> 40 km/h)
+#   A ----- B ----- C        A-B-C: one residential way (default speed), B is a
+#   |               |               shape point, not an intersection
+#   |  (private)    v (oneway primary, maxspeed 50 x primary factor)
 #   +-------------- D
 #
 # D-A is access=private and must be excluded, so D is a dead end you can
@@ -28,6 +28,8 @@ import build_drive_graph  # noqa: E402
 A = (44.00, -73.00)
 B = (44.00, -72.99)
 C = (44.00, -72.98)
+RESIDENTIAL_KMH = build_drive_graph.SPEEDS["residential"]
+PRIMARY_50_KMH = 50 * build_drive_graph.MAXSPEED_FACTOR["primary"]
 D = (44.01, -72.98)
 
 OSM_XML = f"""<?xml version='1.0' encoding='UTF-8'?>
@@ -119,9 +121,9 @@ def test_reversed_graph_is_the_transpose(graph):
 def test_drive_times_from_a(graph):
     pos = _positions(graph)
     t = graph.reachable(A[0], A[1], 3600, *pos)
-    a_c = _km(A, C) / 25 * 3600
-    c_d = _km(C, D) / 40 * 3600
-    assert t[0] == pytest.approx(_km(A, B) / 25 * 3600, rel=0.02)  # half-way along A-C
+    a_c = _km(A, C) / RESIDENTIAL_KMH * 3600
+    c_d = _km(C, D) / PRIMARY_50_KMH * 3600
+    assert t[0] == pytest.approx(_km(A, B) / RESIDENTIAL_KMH * 3600, rel=0.02)  # half-way along A-C
     assert t[1] == pytest.approx(a_c + c_d, rel=0.02)
     assert math.isinf(t[2])  # too far from any road to have a position
 
@@ -232,3 +234,32 @@ def test_hotspot_beside_an_isolated_fragment_snaps_to_the_main_network(tmp_path)
     hs = np.load(tmp_path / "graph" / "hotspots.npz")
     assert hs["locality_id"].tolist() == [201]
     assert hs["snap_m"][0] == pytest.approx(611, abs=10)
+
+
+def test_reweight_with_the_build_model_reproduces_the_graph(graph, tmp_path):
+    import reweight_drive_graph
+
+    out = tmp_path / "same"
+    reweight_drive_graph.reweight(graph.graph_dir, build_drive_graph.default_model(), out)
+    np.testing.assert_allclose(np.load(out / "weights.npy"), graph.weights, rtol=1e-5)
+    np.testing.assert_allclose(np.load(out / "rev_weights.npy"),
+                               np.load(graph.graph_dir / "rev_weights.npy"), rtol=1e-5)
+    a, b = np.load(out / "hotspots.npz"), np.load(graph.graph_dir / "hotspots.npz")
+    for k in ("tu", "tv"):
+        np.testing.assert_allclose(a[k], b[k], rtol=1e-4, atol=1e-3)
+
+
+def test_reweight_applies_a_new_speed_model(graph, tmp_path):
+    import reweight_drive_graph
+
+    model = build_drive_graph.default_model()
+    model["speeds_kmh"]["residential"] = 2 * RESIDENTIAL_KMH
+    out = tmp_path / "faster"
+    reweight_drive_graph.reweight(graph.graph_dir, model, out)
+    g2 = drive_time.DriveTimeGraph(out)
+    t1 = graph.reachable(A[0], A[1], 3600, *_positions(graph))
+    t2 = g2.reachable(A[0], A[1], 3600, *_positions(g2))
+    assert t1 is not None and t2 is not None
+    assert t2[0] == pytest.approx(t1[0] / 2, rel=1e-3)  # all on residential A-C
+    c_d = _km(C, D) / PRIMARY_50_KMH * 3600  # primary with maxspeed: unchanged
+    assert t2[1] - c_d == pytest.approx((t1[1] - c_d) / 2, rel=1e-3)

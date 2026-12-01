@@ -36,15 +36,21 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 # --- Routing model ----------------------------------------------------------
-# Default speeds (km/h) by highway class, approximating OSRM's car profile.
+# Speed model, calibrated against Google Maps traffic-free driving times on 200
+# sampled North American routes (scripts/calibrate_drive_speeds.py).
+# Default speeds (km/h) by highway class, used when a way has no maxspeed tag.
 SPEEDS = {
-    "motorway": 90, "motorway_link": 45, "trunk": 85, "trunk_link": 40,
-    "primary": 65, "primary_link": 30, "secondary": 55, "secondary_link": 25,
-    "tertiary": 40, "tertiary_link": 20, "unclassified": 25, "residential": 25,
-    "living_street": 10, "service": 15,
+    "motorway": 90, "motorway_link": 65, "trunk": 85, "trunk_link": 58,
+    "primary": 86, "primary_link": 44, "secondary": 73, "secondary_link": 36,
+    "tertiary": 53, "tertiary_link": 29, "unclassified": 36, "residential": 36,
+    "living_street": 14, "service": 22,
 }
-# Posted limits are scaled down to approximate real average speeds (as OSRM does).
-MAXSPEED_FACTOR = 0.8
+# Tagged posted limits are scaled down to typical average speeds, per class.
+_MINOR_FACTOR = 0.73
+MAXSPEED_FACTOR: dict[str, float] = {
+    "motorway": 0.97, "trunk": 0.93, "primary": 0.87, "secondary": 0.87, "tertiary": 0.87,
+    "default": _MINOR_FACTOR,  # links, local streets, service roads
+}
 # Speed caps (km/h) by surface, roughly OSRM car.lua's surface_speeds.
 SURFACE_CAPS = {
     "gravel": 40, "fine_gravel": 40, "compacted": 40, "pebblestone": 40,
@@ -52,6 +58,10 @@ SURFACE_CAPS = {
     "grass": 10, "mud": 10, "sand": 15,
 }
 BAD_ACCESS = {"no", "private", "agricultural", "forestry", "delivery"}
+# Per-piece road class ids recorded in the build artifacts (index into this
+# list). "service_slow" = parking aisles/driveways (half the service speed).
+CLASSES = [*SPEEDS, "service_slow", "ferry"]
+CLASS_ID = {c: i for i, c in enumerate(CLASSES)}
 FERRY_DEFAULT_KMH = 5.0
 # Ferries have schedules we don't model; add a fixed boarding/wait time per
 # crossing so a ferry doesn't look like a bridge.
@@ -93,8 +103,49 @@ def parse_duration_s(v: str | None) -> float | None:
     return None
 
 
-def classify(tags) -> tuple[float, int, float] | None:
-    """(speed km/h, oneway -1/0/1, ferry duration s or -1 if not a ferry/no tag) or None."""
+def default_model() -> dict:
+    return {"speeds_kmh": dict(SPEEDS), "maxspeed_factor": dict(MAXSPEED_FACTOR),
+            "surface_caps_kmh": dict(SURFACE_CAPS)}
+
+
+def _model_tables(model: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Per-class-id (default speed, maxspeed factor). ``maxspeed_factor`` is a
+    number or a {class: factor} dict with an optional "default" entry."""
+    speeds = model["speeds_kmh"]
+    f = model["maxspeed_factor"]
+    default = np.ones(len(CLASSES))
+    factor = np.ones(len(CLASSES))
+    for i, c in enumerate(CLASSES):
+        base = "service" if c == "service_slow" else c
+        default[i] = speeds.get(base, 1.0)
+        factor[i] = f.get(base, f.get("default", 1.0)) if isinstance(f, dict) else f
+    return default, factor
+
+
+def _speed(cls: int, maxspeed: float, cap: float, tables) -> float:
+    default, factor = tables
+    v = maxspeed * factor[cls] if maxspeed > 0 else default[cls]
+    if cls == CLASS_ID["service_slow"]:
+        v *= 0.5
+    if cap > 0:
+        v = min(v, cap)
+    return max(float(v), 1.0)
+
+
+def piece_speeds(cls: np.ndarray, maxspeed: np.ndarray, cap: np.ndarray, model: dict) -> np.ndarray:
+    """Vectorised ``_speed``: km/h for each road piece from its class id, tagged
+    maxspeed (0 if none) and surface cap (0 if none). Used to reweight a built
+    graph under a different speed model."""
+    default, factor = _model_tables(model)
+    v = np.where(maxspeed > 0, maxspeed * factor[cls], default[cls])
+    v = np.where(cls == CLASS_ID["service_slow"], v * 0.5, v)
+    v = np.where(cap > 0, np.minimum(v, cap), v)
+    return np.maximum(v, 1.0)
+
+
+def classify(tags) -> tuple[float, int, float, int, float, float] | None:
+    """(speed km/h, oneway -1/0/1, ferry duration s or -1 if not a ferry/no tag,
+    class id, tagged maxspeed km/h or 0, surface cap km/h or 0) or None."""
     access = tags.get("motor_vehicle") or tags.get("motorcar") or tags.get("access")
     if access in BAD_ACCESS:
         return None
@@ -102,21 +153,18 @@ def classify(tags) -> tuple[float, int, float] | None:
         if tags.get("motor_vehicle") == "no" or tags.get("motorcar") == "no":
             return None
         dur = parse_duration_s(tags.get("duration"))
-        return (FERRY_DEFAULT_KMH, 0, dur if dur is not None else 0.0)
+        return (FERRY_DEFAULT_KMH, 0, dur if dur is not None else 0.0, CLASS_ID["ferry"], 0.0, 0.0)
     hw = tags.get("highway")
     if hw not in SPEEDS or tags.get("area") == "yes":
         return None
     if hw == "service" and tags.get("service") == "emergency_access":
         return None
-    speed = float(SPEEDS[hw])
-    ms = parse_maxspeed(tags.get("maxspeed"))
-    if ms:
-        speed = ms * MAXSPEED_FACTOR
+    cls = CLASS_ID[hw]
     if hw == "service" and tags.get("service") in {"parking_aisle", "driveway"}:
-        speed *= 0.5
-    cap = SURFACE_CAPS.get(tags.get("surface", ""))
-    if cap:
-        speed = min(speed, cap)
+        cls = CLASS_ID["service_slow"]
+    ms = parse_maxspeed(tags.get("maxspeed")) or 0.0
+    cap = float(SURFACE_CAPS.get(tags.get("surface", ""), 0))
+    speed = _speed(cls, ms, cap, _TABLES)
     ow = tags.get("oneway")
     if ow in {"yes", "1", "true"}:
         oneway = 1
@@ -128,14 +176,18 @@ def classify(tags) -> tuple[float, int, float] | None:
         oneway = 1
     else:
         oneway = 0
-    return (max(speed, 1.0), oneway, -1.0)
+    return (speed, oneway, -1.0, cls, ms, cap)
+
+
+_TABLES = _model_tables(default_model())
 
 
 def iter_way_batches(pbf: str, with_locations: bool):
     """Yield batches of classified ways as flat arrays.
 
     Each batch: (ids int64, lat f64, lon f64, offsets int64, speed f64,
-    oneway int8, ferry_dur f64) where way i spans ids[offsets[i]:offsets[i+1]].
+    oneway int8, ferry_dur f64, class u8, maxspeed f32, cap f32) where way i
+    spans ids[offsets[i]:offsets[i+1]].
     Nodes with no location are dropped; ways left with < 2 nodes are skipped.
     """
     if with_locations:
@@ -150,6 +202,9 @@ def iter_way_batches(pbf: str, with_locations: bool):
     speed: list[float] = []
     oneway: list[int] = []
     ferry: list[float] = []
+    cls: list[int] = []
+    maxsp: list[float] = []
+    cap: list[float] = []
     for w in fp:
         if not isinstance(w, osmium.osm.Way):
             continue
@@ -170,18 +225,23 @@ def iter_way_batches(pbf: str, with_locations: bool):
         speed.append(c[0])
         oneway.append(c[1])
         ferry.append(c[2])
+        cls.append(c[3])
+        maxsp.append(c[4])
+        cap.append(c[5])
         if len(speed) >= BATCH_WAYS:
-            yield _batch(ids, lats, lons, offsets, speed, oneway, ferry)
-            ids, lats, lons, offsets, speed, oneway, ferry = [], [], [], [0], [], [], []
+            yield _batch(ids, lats, lons, offsets, speed, oneway, ferry, cls, maxsp, cap)
+            ids, lats, lons, offsets = [], [], [], [0]
+            speed, oneway, ferry, cls, maxsp, cap = [], [], [], [], [], []
     if speed:
-        yield _batch(ids, lats, lons, offsets, speed, oneway, ferry)
+        yield _batch(ids, lats, lons, offsets, speed, oneway, ferry, cls, maxsp, cap)
 
 
-def _batch(ids, lats, lons, offsets, speed, oneway, ferry):
+def _batch(ids, lats, lons, offsets, speed, oneway, ferry, cls, maxsp, cap):
     return (
         np.array(ids, np.int64), np.array(lats, np.float64), np.array(lons, np.float64),
         np.array(offsets, np.int64), np.array(speed, np.float64),
         np.array(oneway, np.int8), np.array(ferry, np.float64),
+        np.array(cls, np.uint8), np.array(maxsp, np.float32), np.array(cap, np.float32),
     )
 
 
@@ -229,8 +289,9 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
     """Split ways at intersections.
 
     Returns per-piece arrays (u_osm, v_osm, seconds, oneway, is_ferry,
-    u_lat, u_lon, v_lat, v_lon) and per-point arrays (piece index, seconds
-    from piece start) for every shape point on non-ferry pieces. Ways tagged
+    u_lat, u_lon, v_lat, v_lon), per-point arrays (piece index, seconds from
+    piece start, lat, lon) for every shape point on non-ferry pieces, and each
+    piece's way index within the batch. Ways tagged
     oneway=-1 are reversed so every piece permits travel u -> v.
     """
     n_ways = offsets.shape[0] - 1
@@ -241,6 +302,7 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
     p_ow = np.empty(n_pts, np.int8)
     p_ferry = np.empty(n_pts, np.bool_)
     p_coords = np.empty((n_pts, 4), np.float64)
+    p_way = np.empty(n_pts, np.int32)
     # Intersection points are emitted once per adjacent piece, so output
     # points <= n_pts + n_pieces <= 2 * n_pts.
     pt_piece = np.full(2 * n_pts, -1, np.int64)
@@ -282,6 +344,7 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
             p_t[n_pieces] = max(cum[j] - cum[start], 0.01)
             p_ow[n_pieces] = 1 if oneway[w] != 0 else 0
             p_ferry[n_pieces] = is_ferry
+            p_way[n_pieces] = w
             p_coords[n_pieces, 0] = wlat[start]
             p_coords[n_pieces, 1] = wlon[start]
             p_coords[n_pieces, 2] = wlat[j]
@@ -297,7 +360,8 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
             start = j
     return (p_u[:n_pieces], p_v[:n_pieces], p_t[:n_pieces], p_ow[:n_pieces],
             p_ferry[:n_pieces], p_coords[:n_pieces],
-            pt_piece[:n_out_pts], pt_t[:n_out_pts], pt_lat[:n_out_pts], pt_lon[:n_out_pts])
+            pt_piece[:n_out_pts], pt_t[:n_out_pts], pt_lat[:n_out_pts], pt_lon[:n_out_pts],
+            p_way[:n_pieces])
 
 
 def _xyz(lat, lon):
@@ -350,7 +414,7 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     # Pass 2
     chunks: list[tuple] = []
     piece_base = 0
-    for ids, lat, lon, offsets, speed, oneway, ferry in iter_way_batches(pbf, with_locations):
+    for ids, lat, lon, offsets, speed, oneway, ferry, *_ in iter_way_batches(pbf, with_locations):
         multi = _ensure_size(multi, int(ids.max()))
         p_u, p_v, p_t, p_ow, p_ferry, p_coords, *_ = _cut_ways(
             ids, lat, lon, offsets, speed, oneway, ferry, multi)
@@ -470,12 +534,25 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     best_d = np.full(len(hs_id), np.inf)
     best_piece = np.full(len(hs_id), -1, np.int64)
     best_t = np.zeros(len(hs_id))
+    # Per-piece attributes for the build artifacts (lets a different speed
+    # model be applied later without re-reading the OSM file).
+    n_pieces = len(pu)
+    a_cls = np.zeros(n_pieces, np.uint8)
+    a_maxspeed = np.zeros(n_pieces, np.float32)
+    a_cap = np.zeros(n_pieces, np.float32)
+    a_len = np.zeros(n_pieces, np.float32)
     multi = np.load(tmp / "_multi.npy")
     piece_base = 0
-    for ids, lat, lon, offsets, speed, oneway, ferry in iter_way_batches(pbf, with_locations):
+    for (ids, lat, lon, offsets, speed, oneway, ferry,
+         w_cls, w_maxspeed, w_cap) in iter_way_batches(pbf, with_locations):
         cut = _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry, multi)
         n_batch_pieces = len(cut[0])
-        pt_piece, pt_t, pt_lat, pt_lon = cut[6:]
+        pt_piece, pt_t, pt_lat, pt_lon, p_way = cut[6:]
+        sl = slice(piece_base, piece_base + n_batch_pieces)
+        a_cls[sl] = w_cls[p_way]
+        a_maxspeed[sl] = w_maxspeed[p_way]
+        a_cap[sl] = w_cap[p_way]
+        a_len[sl] = np.where(cut[4], 0.0, cut[2] * speed[p_way] / 3.6)
         del cut
         keep = piece_ok[pt_piece + piece_base]
         if keep.any():
@@ -516,8 +593,7 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
         "n_hotspots": int(has.sum()),
         "snap_grid": {"lat0": lat0, "lon0": lon0, "cell_deg": SNAP_CELL_DEG,
                       "n_rows": n_rows, "n_cols": n_cols},
-        "model": {"speeds_kmh": SPEEDS, "maxspeed_factor": MAXSPEED_FACTOR,
-                  "surface_caps_kmh": SURFACE_CAPS, "ferry_wait_s": FERRY_WAIT_S,
+        "model": {**default_model(), "ferry_wait_s": FERRY_WAIT_S,
                   "min_component_nodes": min_component_nodes},
     }
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -531,8 +607,15 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     artifacts = out.with_name(out.name + "-build-artifacts")
     artifacts.mkdir(parents=True, exist_ok=True)
     np.save(artifacts / "node_osm_ids.npy", node_osm)
+    for name, arr in {"piece_u": pu, "piece_v": pv, "piece_oneway": p_ow, "piece_ferry": p_ferry,
+                      "piece_t": p_t, "piece_len_m": a_len, "piece_class": a_cls,
+                      "piece_maxspeed": a_maxspeed, "piece_cap": a_cap}.items():
+        np.save(artifacts / f"{name}.npy", arr)
+    np.savez(artifacts / "hotspot_pieces.npz", locality_id=hs_id[has], piece=bp,
+             frac=(best_t[has] / np.maximum(p_t[bp], 1e-6)).astype(np.float32))
     (artifacts / "meta.json").write_text(json.dumps(
-        {"graph_built_at": meta["built_at"], "source_pbf": meta["source_pbf"]}, indent=2))
+        {"graph_built_at": meta["built_at"], "source_pbf": meta["source_pbf"],
+         "classes": CLASSES}, indent=2))
     log(f"wrote {out}")
     return meta
 
