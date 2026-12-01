@@ -41,6 +41,26 @@ uv run python frequency_data_pipeline.py <region_code> <update_month-year>  # in
 `ebird_pipeline.py --help` lists resume/dry-run flags for re-running partial pipeline
 progress without starting over.
 
+### Drive-time graph (driving-time filtering)
+
+The driving-time filter on `/api/optimize` runs a time-bounded Dijkstra search over a
+precomputed North America road graph in `data/drivegraph/` (memory-mapped numpy arrays,
+built from OpenStreetMap by `scripts/build_drive_graph.py`) - no routing server involved.
+See [`docs/drive-time-graph.md`](docs/drive-time-graph.md) for how it works and how to
+rebuild it.
+
+For local development a small regional graph is enough, e.g. Vermont:
+
+```bash
+curl -LO https://download.geofabrik.de/north-america/us/vermont-latest.osm.pbf
+uv run --group graph-build python scripts/build_drive_graph.py --with-locations \
+  vermont-latest.osm.pbf data/combined.duckdb data/drivegraph
+```
+
+Without a graph present, driving-time searches return a 503; everything else in the app
+works normally. Set `DRIVE_GRAPH_DIR` to load a graph from somewhere other than
+`data/drivegraph/`.
+
 ### Secrets
 
 - `fetch_taxonomy.py` reads an eBird API key from a gitignored `secrets.toml`:
