@@ -11,10 +11,13 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev
 
-COPY api.py hotspot_optimizer.py ./
+COPY api.py drive_time.py hotspot_optimizer.py ./
 COPY static/ static/
 
 ENV PATH="/app/.venv/bin:${PATH}"
+# numba caches compiled kernels next to the source by default; /app is fine to
+# write in the image, but keep the cache somewhere explicitly writable.
+ENV NUMBA_CACHE_DIR=/tmp/numba-cache
 
 # Data directory should be mounted as a volume at runtime:
 #   docker run -v /path/to/data:/app/data ...

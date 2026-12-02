@@ -20,6 +20,24 @@ Fledgling deploys continuously rather than cutting versioned releases, so entrie
   taxonomy is fetched fresh for each build; group checklists count once toward checklist
   totals.
 
+## 2026-11-30
+
+### Changed
+- Driving-time filtering now searches a precomputed North America road graph in-process instead of querying OSRM. A 1-2 hour search takes 10-500ms (a few seconds at the 8-hour maximum), and the data is 4GB instead of ~61GB.
+- Ferry crossings now include a 20-minute wait, so a ferry no longer counts as a bridge.
+- Driving speeds are calibrated against Google Maps traffic-free times. Drive times were ~21% longer than Google's; they're now within ~5-13% on trips of 45 minutes or more.
+
+### Fixed
+- `max_driving_minutes` outside 1–480 now returns a 422.
+
+### Removed
+- The `osrm` container.
+
+## 2026-09-02
+
+### Changed
+- Driving-time filtering now uses a self-hosted OSRM instance scoped to North America, instead of the public OSRM demo API.
+- A search center outside that coverage now returns a 422 instead of silently degrading to zero results.
 
 ## 2026-08-30
 

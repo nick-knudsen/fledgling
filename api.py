@@ -1,7 +1,6 @@
 import csv
 import json
 import logging
-import math
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -11,10 +10,12 @@ from typing import Literal, cast
 from urllib.request import Request, urlopen
 
 import duckdb
+import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from drive_time import DriveTimeGraph, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
     date_range_to_days_of_year,
@@ -28,6 +29,8 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = str(BASE_DIR / "data" / "combined.duckdb")
 
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
+# Precomputed road graph for driving-time search (scripts/build_drive_graph.py).
+DRIVE_GRAPH_DIR = Path(os.environ.get("DRIVE_GRAPH_DIR", str(BASE_DIR / "data" / "drivegraph")))
 
 app = FastAPI(title="Fledgling")
 
@@ -66,7 +69,8 @@ class OptimizeRequest(BaseModel):
     country: str | None = None
     center_lat: float | None = None
     center_lon: float | None = None
-    max_driving_minutes: int | None = None
+    # Same range the UI allows (static/index.html #max-driving-minutes).
+    max_driving_minutes: int | None = Field(default=None, ge=1, le=480)
     target_species: list[str] | None = None
     exclude_locality_ids: list[int] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
@@ -185,81 +189,79 @@ def get_dataset_info():
     return _dataset_info_cache
 
 
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Great-circle distance in km between two points."""
-    R = 6371.0
-    dlat = math.radians(lat2 - lat1)
-    dlon = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dlat / 2) ** 2
-        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+# North America bounding boxes for the drive-time graph's coverage,
+# derived from the Geofabrik north-america-latest .poly extent (fetched
+# 2026-09-02). Covers CONUS, Alaska (mainland), Hawaii, Puerto Rico, Canada,
+# and Mexico. Known gaps, not solved here: the western Aleutian islands cross
+# the antimeridian (positive longitude past 180°) and aren't representable by
+# a plain (min_lon, max_lon) box; Greenland is present in the underlying OSM
+# extract but isn't worth a dedicated box given near-zero relevance - both
+# will 422 as out-of-region even though the graph could theoretically answer
+# them.
+_NORTH_AMERICA_BOXES = [
+    (24.5, 49.5, -125.0, -66.9),    # CONUS
+    (51.0, 71.5, -180.0, -129.0),   # Alaska (mainland)
+    (18.5, 22.5, -161.0, -154.5),   # Hawaii
+    (17.8, 18.6, -67.5, -65.2),     # Puerto Rico
+    (41.6, 83.5, -141.0, -52.6),    # Canada
+    (14.5, 32.7, -118.4, -86.7),    # Mexico
+]
+
+
+def is_in_supported_driving_region(lat: float, lon: float) -> bool:
+    """Whether (lat, lon) falls within the drive-time graph's coverage."""
+    return any(
+        min_lat <= lat <= max_lat and min_lon <= lon <= max_lon
+        for min_lat, max_lat, min_lon, max_lon in _NORTH_AMERICA_BOXES
     )
-    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def osrm_filter_hotspots(
+class DriveTimeUnavailable(Exception):
+    """The drive-time graph isn't installed on this server."""
+
+
+# Hotspot road positions, computed once per process: (graph, ids, positions).
+_hotspot_positions: tuple[DriveTimeGraph, np.ndarray, tuple] | None = None
+_hotspot_positions_lock = threading.Lock()
+
+
+def _get_hotspot_positions() -> tuple[DriveTimeGraph, np.ndarray, tuple]:
+    global _hotspot_positions
+    if _hotspot_positions is None:
+        with _hotspot_positions_lock:
+            if _hotspot_positions is None:
+                graph = get_graph(DRIVE_GRAPH_DIR)
+                if graph is None:
+                    raise DriveTimeUnavailable
+                con = get_cursor()
+                try:
+                    rows = con.execute(
+                        "SELECT locality_id, latitude, longitude FROM hotspots"
+                    ).fetchall()
+                finally:
+                    con.close()
+                ids = np.array([r[0] for r in rows], np.int64)
+                lats = np.array([r[1] for r in rows], np.float64)
+                lons = np.array([r[2] for r in rows], np.float64)
+                _hotspot_positions = (graph, ids, graph.hotspot_positions(ids, lats, lons))
+    return _hotspot_positions
+
+
+def drive_time_filter_hotspots(
     center_lat: float,
     center_lon: float,
     max_minutes: int,
 ) -> list[int]:
-    """Filter hotspots by driving time using the public OSRM API.
+    """locality_ids of hotspots within ``max_minutes`` drive of the center.
 
-    1. Load all hotspot coords from DB
-    2. Pre-filter by crow-flies radius (max_minutes * 2 km)
-    3. Call OSRM table API in batches to get actual driving times
-    4. Return locality_ids within max_minutes
+    One time-bounded Dijkstra search over the precomputed road graph (see
+    drive_time.py); returns [] if the center isn't near a routable road.
     """
-    con = get_cursor()
-    try:
-        rows = con.execute(
-            "SELECT locality_id, latitude, longitude FROM hotspots"
-        ).fetchall()
-    finally:
-        con.close()
-
-    # Pre-filter by crow-flies distance
-    radius_km = max_minutes * 2.0
-    candidates = []
-    for lid, lat, lon in rows:
-        if haversine_km(center_lat, center_lon, lat, lon) <= radius_km:
-            candidates.append((lid, lat, lon))
-
-    if not candidates:
+    graph, ids, positions = _get_hotspot_positions()
+    times = graph.reachable(center_lat, center_lon, max_minutes * 60, *positions)
+    if times is None:
         return []
-
-    # Call OSRM table API in batches of 100
-    BATCH_SIZE = 100
-    result_ids = []
-
-    for i in range(0, len(candidates), BATCH_SIZE):
-        batch = candidates[i:i + BATCH_SIZE]
-        coords_str = f"{center_lon},{center_lat}"
-        for _, lat, lon in batch:
-            coords_str += f";{lon},{lat}"
-
-        url = (
-            f"https://router.project-osrm.org/table/v1/driving/{coords_str}"
-            f"?sources=0&annotations=duration"
-        )
-        req = Request(url, headers={"User-Agent": "Fledgling/1.0"})
-        try:
-            with urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read())
-        except Exception as e:
-            logger.warning(f"OSRM API error for batch {i}: {e}")
-            continue
-
-        if data.get("code") != "Ok":
-            logger.warning(f"OSRM returned non-Ok: {data.get('code')}")
-            continue
-
-        durations = data["durations"][0]  # single source row
-        max_seconds = max_minutes * 60
-        for j, dur in enumerate(durations[1:]):  # skip source-to-source (index 0)
-            if dur is not None and dur <= max_seconds:
-                result_ids.append(batch[j][0])
-
-    return result_ids
+    return ids[np.isfinite(times)].tolist()
 
 
 @app.post("/api/optimize")
@@ -275,7 +277,21 @@ def run_optimization(req: OptimizeRequest):
         and req.center_lon is not None
         and req.max_driving_minutes is not None
     ):
-        locality_ids = osrm_filter_hotspots(req.center_lat, req.center_lon, req.max_driving_minutes)
+        if not is_in_supported_driving_region(req.center_lat, req.center_lon):
+            raise HTTPException(
+                status_code=422,
+                detail="Driving-time filtering isn't supported for this location yet "
+                       "(currently limited to North America).",
+            )
+        try:
+            locality_ids = drive_time_filter_hotspots(
+                req.center_lat, req.center_lon, req.max_driving_minutes
+            )
+        except DriveTimeUnavailable:
+            raise HTTPException(
+                status_code=503,
+                detail="Driving-time search is temporarily unavailable.",
+            ) from None
         if not locality_ids:
             return {
                 "total_expected_lifers": 0,
