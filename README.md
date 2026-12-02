@@ -41,11 +41,49 @@ uv run python frequency_data_pipeline.py <ebd_region.txt> [out.duckdb]  # small 
 uv run python fetch_taxonomy.py [db_path]               # (re)fetch the species taxonomy table
 ```
 
-The world build downloads the EBD tar, splits the observations by country into pre-filtered
-Parquet (reading the `.gz` directly), processes each region into
+Download the world tar yourself before the world build. Log into eBird in a browser, start
+the world EBD download, copy its link from the browser's downloads list, cancel it, then:
+
+```bash
+wget -c -O data/raw/ebd_relOct-2026.tar '<copied link>'   # re-run to resume if it drops
+```
+
+If that saves an HTML login page instead of the tar, add `--header='Cookie: ...'` with the
+`Cookie` header your browser sends to `download.ebird.org`. That header is your logged-in
+session: don't share it.
+
+The world build extracts the tar (then deletes it), splits the observations by country into
+pre-filtered Parquet (reading the `.gz` directly), processes each region into
 `data/combined_staging.duckdb`, then writes the serving database and fetches the current
-taxonomy into it. `ebird_pipeline.py --help` lists resume/dry-run flags; re-running with
-`--skip-extract` resumes after the last completed region.
+taxonomy into it. Every stage resumes: re-run the same command after a failure.
+`ebird_pipeline.py --help` lists the other flags.
+
+#### Rebuilding on the VPS
+
+The VPS root disk is too small for a world build. At its peak (during extraction, while the
+tar and the extracted `.txt.gz` both exist) the build needs about 2× the tar size, so attach
+a volume of roughly 2.2× the tar plus 50 GB. Run the pipeline from a separate worktree so
+CD's `git pull` in `/opt/fledgling` isn't affected, with its `data/` on the volume:
+
+```bash
+git -C /opt/fledgling worktree add /opt/fledgling-pipeline origin/<branch>
+mkdir -p /mnt/ebd/data && ln -s /mnt/ebd/data /opt/fledgling-pipeline/data
+cd /opt/fledgling-pipeline && uv sync
+set -a; . /opt/fledgling/.env; set +a        # EBIRD_API_KEY for the taxonomy fetch
+wget -c -O data/raw/ebd_relOct-2026.tar '<copied link>'
+uv run python ebird_pipeline.py --release relOct-2026   # inside tmux; takes hours
+```
+
+To swap the result in, stop the app, move the new DB into the served `data/`, and restart:
+
+```bash
+docker compose -f /opt/fledgling/docker-compose.yml stop
+uv run python ebird_pipeline.py --swap-only --live-dir /opt/fledgling/data
+docker compose -f /opt/fledgling/docker-compose.yml start
+```
+
+`--live-dir` copies across filesystems, so the root disk needs room for the old and new
+DBs at once until you delete `combined_old.duckdb`. Delete the volume afterwards.
 
 Serving schema (`combined.duckdb`):
 

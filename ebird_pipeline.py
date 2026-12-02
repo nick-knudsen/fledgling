@@ -1,19 +1,23 @@
 """Automated eBird world data pipeline.
 
-Downloads the eBird world dataset, splits it by country into pre-filtered
+Extracts the eBird world dataset, splits it by country into pre-filtered
 Parquet, processes each region into a staging database, then writes a
 compact, query-optimized combined_new.duckdb. The live database is untouched
 until a final swap at the end.
 
-Usage:
-    python ebird_pipeline.py --release relOct-2026                  # full run
-    python ebird_pipeline.py --release relOct-2026 --skip-download  # extract tar + process
-    python ebird_pipeline.py --release relOct-2026 --skip-extract   # process from data/raw/
-    python ebird_pipeline.py --release relOct-2026 --finalize-only  # rebuild combined_new
-    python ebird_pipeline.py --swap-only                            # combined_new -> combined
+Download the world tar yourself first (eBird's login can't be scripted
+reliably, and wget -c resumes a ~200 GB download that drops):
 
-Every stage is resumable: re-running with --skip-extract picks up after the
-last completed region.
+    wget -c -O data/raw/ebd_relOct-2026.tar '<link copied from your browser>'
+
+Usage:
+    python ebird_pipeline.py --release relOct-2026                  # extract + process
+    python ebird_pipeline.py --release relOct-2026 --dry-run        # show region sizes
+    python ebird_pipeline.py --release relOct-2026 --finalize-only  # rebuild combined_new
+    python ebird_pipeline.py --swap-only [--live-dir DIR]           # combined_new -> combined
+
+Every stage is resumable: re-running the same command picks up after the last
+completed stage or region.
 """
 
 import argparse
@@ -25,12 +29,9 @@ import sys
 import tarfile
 import time
 from datetime import datetime
-from getpass import getpass
 from pathlib import Path
 
 import duckdb
-import httpx
-from playwright.sync_api import sync_playwright
 
 import frequency_data_pipeline as fdp
 from fetch_taxonomy import fetch_taxonomy, load_api_key
@@ -65,74 +66,17 @@ def world_download_url(release: str) -> str:
     return f"https://download.ebird.org/ebd/prepackaged/ebd_{release}.tar"
 
 
-# ---------------------------------------------------------------------------
-# Login + download
-# ---------------------------------------------------------------------------
-
-def get_session_cookies(username, password):
-    """Log into eBird via Playwright and return session cookies."""
-    log.info("Launching browser for eBird login...")
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
-        context = browser.new_context()
-        page = context.new_page()
-
-        page.goto("https://ebird.org/home?forceLogin=true")
-        page.wait_for_selector("#input-user-name", timeout=15_000)
-        page.fill("#input-user-name", username)
-        page.fill("#input-password", password)
-        page.click("#form-submit")
-        # Wait for navigation after login — may redirect through several URLs
-        page.wait_for_load_state("networkidle", timeout=30_000)
-
-        # Check if login succeeded by looking for the session cookie
-        cookies = {c["name"]: c["value"] for c in context.cookies()}
-        # Login may have failed — check if we're still on the login page
-        if "EBIRD_SESSIONID" not in cookies and ("cassso" in page.url or "forceLogin" in page.url):
-            raise RuntimeError(
-                "Login failed. Check your credentials. "
-                f"Current URL: {page.url}"
-            )
-        log.info(f"Login successful. Current URL: {page.url}")
-        browser.close()
-
-    return cookies
-
-
-def download_world_dataset(cookies, dest_path, release):
-    """Stream-download the world dataset tar using session cookies."""
-    url = world_download_url(release)
-    cookie_header = "; ".join(f"{k}={v}" for k, v in cookies.items())
-    headers = {"Cookie": cookie_header}
-    dest_path = Path(dest_path)
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-
-    log.info(f"Downloading {url}...")
-    log.info(f"  Destination: {dest_path}")
-    start = time.time()
-    size = 0
-
-    with (
-        httpx.Client(follow_redirects=True, timeout=httpx.Timeout(600.0)) as client,
-        client.stream("GET", url, headers=headers) as resp,
-    ):
-        if resp.status_code == 302 or resp.status_code == 401:
-            raise RuntimeError(
-                f"Authentication failed (HTTP {resp.status_code}). "
-                "Session cookies may be invalid."
-            )
-        resp.raise_for_status()
-        with open(dest_path, "wb") as f:
-            for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
-                f.write(chunk)
-                size += len(chunk)
-                # Log progress every 1 GB
-                if size % (1024 ** 3) < 1024 * 1024:
-                    log.info(f"  {size / (1024 ** 3):.1f} GB downloaded...")
-
-    elapsed = time.time() - start
-    log.info(f"Download complete: {size / (1024 ** 3):.1f} GB in {elapsed / 60:.0f} minutes")
+def log_download_instructions(release, archive_path):
+    log.error(f"No {archive_path.name}, extracted world file, or completed split "
+              f"in {RAW_DIR}. Download the world tar first:")
+    log.error("  1. Log into eBird in your browser and start downloading the world "
+              "EBD file from your download page.")
+    log.error("  2. Copy the download's link (Chrome: Ctrl+J, right-click, Copy link "
+              "address), then cancel it.")
+    log.error(f"  3. wget -c -O {archive_path} '<copied link>'")
+    log.error(f"     If that saves a login page, add --header='Cookie: <your browser's "
+              f"cookie>' and use {world_download_url(release)}")
+    log.error("     Re-run the same wget command to resume if it drops.")
 
 
 # ---------------------------------------------------------------------------
@@ -438,26 +382,34 @@ def finalize(release, memory_limit):
         log.error(f"Run `python fetch_taxonomy.py {COMBINED_NEW}` before swapping.")
 
 
-def swap_databases():
-    """Swap combined_new.duckdb -> combined.duckdb, keeping the old as backup."""
+def swap_databases(live_dir=None):
+    """Move combined_new.duckdb to <live_dir>/combined.duckdb, keeping the old
+    one as <live_dir>/combined_old.duckdb.
+
+    live_dir may be on another filesystem than data/ (e.g. the pipeline runs on
+    an attached volume while the app serves from the root disk); the new DB is
+    then copied across, which needs its size free in live_dir.
+    """
+    live_dir = Path(live_dir) if live_dir else DATA_DIR
+    live, old = live_dir / COMBINED_LIVE.name, live_dir / COMBINED_OLD.name
     if not COMBINED_NEW.exists():
         log.error(f"{COMBINED_NEW} does not exist, nothing to swap.")
         sys.exit(1)
 
     log.info("Swapping databases...")
-    if COMBINED_LIVE.exists():
-        if COMBINED_OLD.exists():
-            COMBINED_OLD.unlink()
-        COMBINED_LIVE.rename(COMBINED_OLD)
-        log.info(f"  {COMBINED_LIVE.name} -> {COMBINED_OLD.name}")
+    if live.exists():
+        if old.exists():
+            old.unlink()
+        live.rename(old)
+        log.info(f"  {live} -> {old}")
 
-    COMBINED_NEW.rename(COMBINED_LIVE)
-    log.info(f"  {COMBINED_NEW.name} -> {COMBINED_LIVE.name}")
+    shutil.move(COMBINED_NEW, live)
+    log.info(f"  {COMBINED_NEW} -> {live}")
     # Staging is only needed to re-run finalize; once swapped, drop it so the
     # next release starts clean.
     COMBINED_STAGING.unlink(missing_ok=True)
     log.info("Swap complete. Restart the Docker container to pick up the new DB.")
-    log.info(f"Once verified, delete {COMBINED_OLD} to reclaim disk space.")
+    log.info(f"Once verified, delete {old} to reclaim disk space.")
 
 
 # ---------------------------------------------------------------------------
@@ -469,12 +421,15 @@ def main():
     parser.add_argument("--release",
                         help="EBD release to build, e.g. relOct-2026 (required unless "
                              "--swap-only)")
-    parser.add_argument("--skip-download", action="store_true",
-                        help="Skip download, but still extract and process")
-    parser.add_argument("--skip-extract", action="store_true",
-                        help="Skip download and extract, resume processing from data/raw/")
+    # Kept so old commands still parse: there's no download step any more,
+    # and extraction runs only if the tar is present.
+    parser.add_argument("--skip-download", "--skip-extract", action="store_true",
+                        help=argparse.SUPPRESS)
     parser.add_argument("--swap-only", action="store_true",
                         help="Only swap combined_new.duckdb -> combined.duckdb")
+    parser.add_argument("--live-dir",
+                        help="Directory holding the served combined.duckdb, for "
+                             f"--swap-only (default: {DATA_DIR})")
     parser.add_argument("--finalize-only", "--sort-only", action="store_true",
                         help="Only rebuild combined_new.duckdb from the staging DB")
     parser.add_argument("--dry-run", action="store_true",
@@ -506,7 +461,7 @@ def main():
     )
 
     if args.swap_only:
-        swap_databases()
+        swap_databases(args.live_dir)
         return
 
     if args.finalize_only:
@@ -517,16 +472,10 @@ def main():
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
+    # The tar is deleted once extracted, so if it's still here, extraction
+    # hasn't finished (re-extracting overwrites any partial output).
     archive_path = RAW_DIR / f"ebd_{release}.tar"
-    if not args.skip_download and not args.skip_extract:
-        print("eBird credentials (not stored):")
-        username = input("  Username: ").strip()
-        password = getpass("  Password: ")
-
-        cookies = get_session_cookies(username, password)
-        download_world_dataset(cookies, archive_path, release)
-        extract_tar(archive_path, RAW_DIR)
-    elif args.skip_download and not args.skip_extract and archive_path.exists():
+    if archive_path.exists():
         extract_tar(archive_path, RAW_DIR)
 
     # Use a completed split if there is one, otherwise split the world file
@@ -538,9 +487,7 @@ def main():
     else:
         world_file = find_world_file(release)
         if world_file is None:
-            log.error(f"No world file (ebd_{release}.txt[.gz]) in {RAW_DIR} "
-                      f"and no completed split in {SPLIT_DIR}.")
-            log.error("Run without --skip-extract to download and extract first.")
+            log_download_instructions(release, archive_path)
             sys.exit(1)
         regions = split_world_file(world_file, memory_limit)
         log.info(f"{world_file} is no longer needed; delete it to reclaim disk space.")
@@ -567,7 +514,7 @@ def main():
                  f"{totals['wilson_rows']:,} count rows")
         if failed:
             log.error(f"  Failed regions: {', '.join(sorted(failed))}")
-            log.error(f"  See {FAILED_LOG}. Fix and re-run with --skip-extract; "
+            log.error(f"  See {FAILED_LOG}. Fix and re-run the same command; "
                       "finalize runs once every region has succeeded.")
             sys.exit(1)
     else:
@@ -578,7 +525,7 @@ def main():
     log.info(f"\nNew database ready at {COMBINED_NEW}")
     log.info("To swap it in:")
     log.info("  1. docker compose stop")
-    log.info("  2. python ebird_pipeline.py --swap-only")
+    log.info("  2. python ebird_pipeline.py --swap-only [--live-dir <app's data dir>]")
     log.info("  3. docker compose start")
     log.info(f"  4. Once verified, delete {COMBINED_OLD}")
 

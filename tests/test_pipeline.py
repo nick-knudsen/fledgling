@@ -248,3 +248,20 @@ def test_split_writes_country_partitions_and_marker(pipeline_env):
     assert paths["SPLIT_DONE_MARKER"].exists()
     countries = sorted(p.name for p in paths["SPLIT_DIR"].glob("country_code=*"))
     assert countries == ["country_code=CA", "country_code=US"]
+
+
+@pytest.mark.parametrize("separate_live_dir", [False, True], ids=["data-dir", "live-dir"])
+def test_swap_keeps_old_db(pipeline_env, tmp_path, separate_live_dir):
+    paths, _, _ = pipeline_env
+    live_dir = tmp_path / "app_data" if separate_live_dir else paths["DATA_DIR"]
+    live_dir.mkdir(exist_ok=True)
+    (live_dir / "combined.duckdb").write_text("old")
+    paths["COMBINED_NEW"].write_text("new")
+    paths["COMBINED_STAGING"].write_text("staging")
+
+    ep.swap_databases(live_dir if separate_live_dir else None)
+
+    assert (live_dir / "combined.duckdb").read_text() == "new"
+    assert (live_dir / "combined_old.duckdb").read_text() == "old"
+    assert not paths["COMBINED_NEW"].exists()
+    assert not paths["COMBINED_STAGING"].exists()

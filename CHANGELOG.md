@@ -19,6 +19,12 @@ Fledgling deploys continuously rather than cutting versioned releases, so entrie
 - Pipeline: world split runs in DuckDB straight from the `.gz` into pre-filtered Parquet;
   taxonomy is fetched fresh for each build; group checklists count once toward checklist
   totals.
+- Pipeline: the world tar is downloaded by hand (resumable `wget -c`) instead of through a
+  scripted eBird login, which broke on the VPS. `--swap-only --live-dir` swaps into a served
+  `data/` on another filesystem.
+
+### Removed
+- Playwright dependency.
 
 ## 2026-11-30
 

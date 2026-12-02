@@ -13,7 +13,6 @@ dependencies = [
     "numba>=0.68,<0.69",
     "numpy>=2.3,<3",
     "pandas>=2.3,<3",
-    "playwright==1.58.0",
     "pydantic>=2.13,<2.14",
     "uvicorn>=0.40,<0.41",
 ]
