@@ -300,3 +300,18 @@ def test_split_resumes_after_crash_in_second_pass(pipeline_env, monkeypatch):
         "hive_partitioning=false) GROUP BY 1 ORDER BY 1"
     ).fetchall()
     assert got == expected
+
+
+def test_split_writes_large_partitions_separately(pipeline_env, monkeypatch):
+    paths, world, _ = pipeline_env
+    monkeypatch.setattr(ep, "LARGE_PARTITION_ROWS", 0)  # every country takes the large path
+    con = duckdb.connect()
+    expected = con.execute(
+        f"SELECT country_code, count(*) FROM ({fdp.ebd_source_sql(world)}) GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+
+    regions = ep.split_world_file(world, "1GB")
+
+    assert [(code, rows) for code, _, rows in regions] == expected
+    for _, part, _ in regions:
+        assert [f.name for f in part.iterdir()] == ["data_0.parquet"]

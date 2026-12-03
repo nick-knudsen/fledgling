@@ -63,6 +63,11 @@ DEFAULT_MAX_REGION_ROWS = 10_000_000
 # that memory isn't all under memory_limit, so ~250 countries at once ran a
 # 2 GB limit out of memory on the world file.
 PARTITION_BUCKETS = 8
+# Values with more rows than this skip the partitioned writer in the second
+# pass and get a plain single-file COPY, which streams in bounded memory. The
+# partitioned writer buffers and spills a huge partition: the US bucket (17 GB)
+# grew past 2.6 GB RSS on a 2 GB limit and was OOM-killed.
+LARGE_PARTITION_ROWS = 20_000_000
 
 log = logging.getLogger("ebird_pipeline")
 
@@ -132,6 +137,10 @@ def _duckdb_scratch(memory_limit):
     return con
 
 
+def _sql_str(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def _copy_partitioned(con, source_sql, column, out_dir):
     con.execute(f"""
         COPY ({source_sql}) TO '{out_dir}' (
@@ -181,10 +190,25 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False):
         scratch = bucket_dir / f"_writing_{bucket.name}"
         if scratch.exists():
             shutil.rmtree(scratch)
-        _copy_partitioned(
-            con, f"SELECT * EXCLUDE (_bucket) FROM read_parquet('{bucket}/*.parquet')",
-            column, scratch,
-        )
+        source = f"SELECT * EXCLUDE (_bucket) FROM read_parquet('{bucket}/*.parquet')"
+        large = [v for (v,) in con.execute(f"""
+            SELECT {column} FROM ({source}) WHERE {column} IS NOT NULL
+            GROUP BY 1 HAVING count(*) > {LARGE_PARTITION_ROWS} ORDER BY 1
+        """).fetchall()]
+        rest = source
+        if large:
+            in_list = ", ".join(_sql_str(v) for v in large)
+            rest = f"{source} WHERE {column} IS NULL OR {column} NOT IN ({in_list})"
+        _copy_partitioned(con, rest, column, scratch)
+        scratch.mkdir(parents=True, exist_ok=True)  # absent if `rest` was empty
+        for value in large:
+            log.info(f"    {column}={value}: large, written on its own")
+            part = scratch / f"{column}={value}"
+            part.mkdir()
+            con.execute(f"""
+                COPY ({source} WHERE {column} = {_sql_str(value)})
+                TO '{part / "data_0.parquet"}' (FORMAT parquet, COMPRESSION zstd)
+            """)
         # Buckets hold disjoint values, so anything already at the target came
         # from an earlier, interrupted attempt at this same bucket.
         for part in scratch.iterdir():
