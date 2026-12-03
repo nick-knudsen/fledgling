@@ -265,3 +265,38 @@ def test_swap_keeps_old_db(pipeline_env, tmp_path, separate_live_dir):
     assert (live_dir / "combined_old.duckdb").read_text() == "old"
     assert not paths["COMBINED_NEW"].exists()
     assert not paths["COMBINED_STAGING"].exists()
+
+
+def test_split_resumes_after_crash_in_second_pass(pipeline_env, monkeypatch):
+    paths, world, _ = pipeline_env
+    con = duckdb.connect()
+    expected = con.execute(
+        f"SELECT country_code, count(*) FROM ({fdp.ebd_source_sql(world)}) GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+
+    real_copy = ep._copy_partitioned
+    calls = []
+
+    def crash_after_first_bucket_write(*args):
+        real_copy(*args)
+        calls.append(args)
+        if len(calls) == 2:  # call 1 is the first pass; crash once a bucket is written
+            raise RuntimeError("simulated crash")
+
+    monkeypatch.setattr(ep, "_copy_partitioned", crash_after_first_bucket_write)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        ep.split_world_file(world, "1GB")
+    assert not paths["SPLIT_DONE_MARKER"].exists()
+
+    # Resuming must not re-read the world file.
+    world.rename(world.with_suffix(".moved"))
+    monkeypatch.setattr(ep, "_copy_partitioned", real_copy)
+    ep.split_world_file(world, "1GB")
+
+    assert paths["SPLIT_DONE_MARKER"].exists()
+    assert not (paths["RAW_DIR"] / "split_buckets").exists()
+    got = con.execute(
+        f"SELECT country_code, count(*) FROM read_parquet('{paths['SPLIT_DIR']}/*/*.parquet', "
+        "hive_partitioning=false) GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    assert got == expected

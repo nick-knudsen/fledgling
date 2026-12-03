@@ -58,6 +58,11 @@ DEFAULT_MEMORY_LIMIT = "2GB"
 # by state, then county, so each DuckDB run stays comfortably within the
 # memory limit. Roughly matches the old 7 GB-of-raw-TSV threshold.
 DEFAULT_MAX_REGION_ROWS = 10_000_000
+# Partitioned writes go through this many hash buckets first (see
+# partition_to_parquet): DuckDB buffers per open partition per thread, and
+# that memory isn't all under memory_limit, so ~250 countries at once ran a
+# 2 GB limit out of memory on the world file.
+PARTITION_BUCKETS = 8
 
 log = logging.getLogger("ebird_pipeline")
 
@@ -127,11 +132,7 @@ def _duckdb_scratch(memory_limit):
     return con
 
 
-def partition_to_parquet(con, source_sql, column, out_dir):
-    """Write `source_sql` to out_dir as Parquet, hive-partitioned by `column`."""
-    out_dir = Path(out_dir)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+def _copy_partitioned(con, source_sql, column, out_dir):
     con.execute(f"""
         COPY ({source_sql}) TO '{out_dir}' (
             FORMAT parquet,
@@ -140,6 +141,60 @@ def partition_to_parquet(con, source_sql, column, out_dir):
             WRITE_PARTITION_COLUMNS true
         )
     """)
+
+
+def partition_to_parquet(con, source_sql, column, out_dir, resume=False):
+    """Write `source_sql` to out_dir as Parquet, hive-partitioned by `column`.
+
+    Done in two passes so no write has more than a few dozen partitions open:
+    first into PARTITION_BUCKETS buckets by hash(column), then each bucket into
+    its own partitions. Each bucket is written to a scratch dir and moved into
+    out_dir only once complete, so a crash never leaves a partial partition.
+
+    resume=True keeps the buckets of a finished first pass across runs (the
+    world split's first pass reads the whole .gz and takes hours); only buckets
+    not yet moved into out_dir are redone. Use it only when the source is the
+    same on every run.
+    """
+    out_dir = Path(out_dir)
+    bucket_dir = out_dir.with_name(out_dir.name + "_buckets")
+    first_pass_done = bucket_dir / "_SUCCESS"
+
+    if resume and first_pass_done.exists():
+        log.info(f"  Resuming from first-pass buckets in {bucket_dir}")
+    else:
+        for d in (out_dir, bucket_dir):
+            if d.exists():
+                shutil.rmtree(d)
+        log.info(f"  Pass 1/2: {PARTITION_BUCKETS} buckets by hash({column})")
+        _copy_partitioned(
+            con, f"SELECT *, hash({column}) % {PARTITION_BUCKETS} AS _bucket FROM ({source_sql})",
+            "_bucket", bucket_dir,
+        )
+        bucket_dir.mkdir(parents=True, exist_ok=True)  # absent if the source was empty
+        first_pass_done.touch()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    buckets = sorted(bucket_dir.glob("_bucket=*"))
+    for i, bucket in enumerate(buckets, 1):
+        log.info(f"  Pass 2/2: bucket {i}/{len(buckets)}")
+        scratch = bucket_dir / f"_writing_{bucket.name}"
+        if scratch.exists():
+            shutil.rmtree(scratch)
+        _copy_partitioned(
+            con, f"SELECT * EXCLUDE (_bucket) FROM read_parquet('{bucket}/*.parquet')",
+            column, scratch,
+        )
+        # Buckets hold disjoint values, so anything already at the target came
+        # from an earlier, interrupted attempt at this same bucket.
+        for part in scratch.iterdir():
+            target = out_dir / part.name
+            if target.exists():
+                shutil.rmtree(target)
+            part.rename(target)
+        shutil.rmtree(scratch)
+        shutil.rmtree(bucket)
+    shutil.rmtree(bucket_dir)
 
 
 def list_partitions(con, parent_dir, column, parent_code=None):
@@ -169,7 +224,9 @@ def split_world_file(world_file, memory_limit):
     start = time.time()
     con = _duckdb_scratch(memory_limit)
     try:
-        partition_to_parquet(con, fdp.ebd_source_sql(world_file), "country_code", SPLIT_DIR)
+        partition_to_parquet(
+            con, fdp.ebd_source_sql(world_file), "country_code", SPLIT_DIR, resume=True
+        )
         SPLIT_DONE_MARKER.touch()
         regions = list_partitions(con, SPLIT_DIR, "country_code")
     finally:
