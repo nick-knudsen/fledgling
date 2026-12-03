@@ -4,6 +4,13 @@ from fastapi.testclient import TestClient
 import api
 
 
+@pytest.fixture(autouse=True)
+def no_world_graph(monkeypatch, tmp_path):
+    """Region tests assume the regional graphs, even where a world graph is installed."""
+    monkeypatch.setattr(api, "WORLD_REGION", api.DriveRegion(
+        "World", tmp_path / "no-world-graph", api.WORLD_REGION.boxes))
+
+
 @pytest.fixture
 def client(monkeypatch, sample_db_path):
     monkeypatch.setattr(api, "DB_PATH", sample_db_path)
@@ -83,7 +90,10 @@ def test_optimize_state_counties_filter(client):
 
 
 def test_optimize_driving_filter_restricts_to_returned_ids(client, monkeypatch):
-    monkeypatch.setattr(api, "drive_time_filter_hotspots", lambda lat, lon, mins: [2])
+    monkeypatch.setattr(api, "drive_time_filter_hotspots", lambda lat, lon, mins: {
+        2: api.DriveInfo(minutes=25, off_road_km=None, by_ferry=False),
+        3: api.DriveInfo(minutes=28, off_road_km=6.2, by_ferry=True, from_landing=True),
+    })
     resp = client.post(
         "/api/optimize",
         json={
@@ -92,11 +102,24 @@ def test_optimize_driving_filter_restricts_to_returned_ids(client, monkeypatch):
         },
     )
     assert resp.status_code == 200
-    assert [h["locality_id"] for h in resp.json()["hotspots"]] == [2]
+    hotspots = {h["locality_id"]: h for h in resp.json()["hotspots"]}
+    assert sorted(hotspots) == [2, 3]
+    assert (hotspots[2]["drive_minutes"], hotspots[2]["off_road_km"],
+            hotspots[2]["by_ferry"]) == (25, None, False)
+    assert (hotspots[3]["drive_minutes"], hotspots[3]["off_road_km"],
+            hotspots[3]["by_ferry"], hotspots[3]["from_landing"]) == (28, 6.2, True, True)
+
+
+def test_optimize_without_driving_filter_has_no_drive_fields(client):
+    resp = client.post(
+        "/api/optimize",
+        json={"life_list": [], "start_date": "2023-04-10", "end_date": "2023-04-10", "k": 3},
+    )
+    assert all("drive_minutes" not in h for h in resp.json()["hotspots"])
 
 
 def test_optimize_driving_filter_no_candidates_short_circuits(client, monkeypatch):
-    monkeypatch.setattr(api, "drive_time_filter_hotspots", lambda lat, lon, mins: [])
+    monkeypatch.setattr(api, "drive_time_filter_hotspots", lambda lat, lon, mins: {})
     resp = client.post(
         "/api/optimize",
         json={
@@ -119,7 +142,7 @@ def test_optimize_partial_driving_filter_fields_are_ignored(client, monkeypatch)
     def fail_if_called(*a, **kw):
         nonlocal called
         called = True
-        return []
+        return {}
 
     monkeypatch.setattr(api, "drive_time_filter_hotspots", fail_if_called)
     resp = client.post(
@@ -140,7 +163,7 @@ def test_optimize_out_of_region_center_is_422(client, monkeypatch):
     def fail_if_called(*a, **kw):
         nonlocal called
         called = True
-        return []
+        return {}
 
     monkeypatch.setattr(api, "drive_time_filter_hotspots", fail_if_called)
     resp = client.post(
@@ -184,7 +207,8 @@ def test_driving_filter_uses_the_graph_of_the_centers_region(monkeypatch):
 
 @pytest.mark.parametrize("minutes", [0, -5, 481])
 def test_optimize_driving_minutes_out_of_range_is_422(client, monkeypatch, minutes):
-    monkeypatch.setattr(api, "drive_time_filter_hotspots", lambda lat, lon, mins: [2])
+    monkeypatch.setattr(api, "drive_time_filter_hotspots", lambda lat, lon, mins: {
+        2: api.DriveInfo(minutes=25, off_road_km=None, by_ferry=False)})
     resp = client.post(
         "/api/optimize",
         json={
@@ -389,3 +413,14 @@ def test_species_is_cached_across_calls(client):
     second = client.get("/api/species").json()
     assert first == second
     assert api._taxonomy_cache is not None
+
+
+def test_installed_world_graph_serves_every_search(monkeypatch, tmp_path):
+    world = api.DriveRegion("World", tmp_path / "drivegraph-world", api.WORLD_REGION.boxes)
+    monkeypatch.setattr(api, "WORLD_REGION", world)
+    assert api.driving_region(51.5, -0.1) is None  # London: no regional graph
+    (world.graph_dir).mkdir()
+    (world.graph_dir / "meta.json").write_text("{}")
+    for lat, lon in [(51.5, -0.1), (41.0, -71.0), (-43.5, 172.6), (-17.7, 178.1)]:
+        assert api.driving_region(lat, lon) is world
+    assert api.is_in_supported_driving_region(51.5, -0.1)

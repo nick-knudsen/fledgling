@@ -6,14 +6,19 @@ at runtime so only the region a query actually explores is paged in.
 
 A query snaps the origin to the nearest road intersection, runs a single
 Dijkstra search bounded by the time limit, and reads drive times at each
-hotspot's precomputed road position. Cost scales with the road network area
-reachable within the limit, not with the number of hotspots.
+hotspot's access points: its nearest position on a public road and, for
+islands, the nearest ferry landing (for a passenger ferry, where the drive
+ends - it carries no car). Hotspots off the road network
+(trails, car-free parks and islands) count by the drive to their access point,
+with the remaining straight-line distance reported. Cost scales with the road
+network area reachable within the limit, not with the number of hotspots.
 """
 
 import json
 import logging
 import math
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -24,9 +29,45 @@ logger = logging.getLogger(__name__)
 EARTH_RADIUS_M = 6_371_000.0
 # Origins further than this from any routable road are treated as unroutable.
 MAX_ORIGIN_SNAP_M = 10_000.0
-# Hotspots with no precomputed road position (added after the last graph
-# build) are snapped to the nearest intersection, up to this distance.
-MAX_HOTSPOT_SNAP_M = 5_000.0
+# Hotspots up to this far (straight line) from a road or ferry landing still
+# count, by the drive to that access point. Hotspots with no precomputed
+# position (added after the last graph build) snap to the nearest
+# intersection, up to the same distance.
+MAX_HOTSPOT_SNAP_M = 20_000.0
+# A passenger-ferry landing stands in for a hotspot's unreachable road (a
+# car-free island's roads) only if it's at most this much further away.
+LANDING_FALLBACK_M = 5_000.0
+
+
+@dataclass
+class HotspotAccess:
+    """How each hotspot is reached: a road position and/or a ferry landing."""
+
+    u: np.ndarray  # road piece ends (graph nodes), -1 if no road position
+    v: np.ndarray
+    tu: np.ndarray  # seconds from u / v along the piece to the hotspot's road point
+    tv: np.ndarray
+    bwd: np.ndarray  # piece can be driven v -> u
+    road_m: np.ndarray  # straight-line metres from the hotspot to its road point
+    land: np.ndarray  # nearest ferry terminal (a road-network node), -1 if none
+    land_sink: np.ndarray  # its passenger-ferry landing node (reached off the boat), or -1
+    land_m: np.ndarray  # straight-line metres from the hotspot to the terminal
+    land_other: np.ndarray  # the terminal is on another landmass than the road
+    road_landmass: np.ndarray  # landmass of the road position, -1 if unknown
+
+    @property
+    def ok(self) -> np.ndarray:
+        return (self.u >= 0) | (self.land >= 0)
+
+
+@dataclass
+class Reach:
+    """Result of a search, per hotspot."""
+
+    seconds: np.ndarray  # travel time to the hotspot's access point; inf if beyond the limit
+    off_road_m: np.ndarray  # straight-line metres from that access point to the hotspot
+    by_ferry: np.ndarray  # the route crosses a ferry
+    via_landing: np.ndarray  # the access point is a ferry terminal, not a road
 
 
 # ---------------------------------------------------------------------------
@@ -78,38 +119,40 @@ def _heap_pop(keys, vals, size):
 
 
 @njit(cache=True, nogil=True)
-def bounded_dijkstra(indptr, indices, weights, source, limit, dist, touched):
+def bounded_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, ferry):
     """Single-source shortest times from ``source``, explored only up to ``limit``.
 
-    ``dist`` must be all-inf on entry; reached nodes get their time written in
-    place and are listed in ``touched`` so the caller can reset them cheaply.
-    Returns ``(touched, n_touched)`` - ``touched`` may be a grown copy.
+    ``dist`` must be all-zero on entry. Reached nodes get ``time + 1`` written
+    in place (0 = not reached), so a freshly allocated ``np.zeros`` array works:
+    the OS only backs the pages a search writes to, and memory use follows the
+    area explored rather than the size of the graph. ``edge_ferry`` is 1 for
+    ferry edges; ``ferry`` (all-zero on entry, one per node) gets 1 for nodes
+    whose best route crosses a ferry. Returns the number of nodes reached.
     """
     keys = np.empty(1024, np.float32)
     vals = np.empty(1024, np.int32)
     size = 0
-    dist[source] = 0.0
-    touched[0] = source
-    n_touched = 1
+    dist[source] = 1.0
+    n_reached = 1
     keys, vals, size = _heap_push(keys, vals, size, np.float32(0.0), np.int32(source))
     while size > 0:
         d, u, size = _heap_pop(keys, vals, size)
-        if d > dist[u]:
+        if d + np.float32(1.0) > dist[u]:
             continue  # stale heap entry
         for e in range(indptr[u], indptr[u + 1]):
             v = indices[e]
             nd = d + weights[e]
-            if nd <= limit and nd < dist[v]:
-                if dist[v] == np.inf:
-                    if n_touched == touched.shape[0]:
-                        grown = np.empty(n_touched * 2, touched.dtype)
-                        grown[:n_touched] = touched
-                        touched = grown
-                    touched[n_touched] = v
-                    n_touched += 1
-                dist[v] = nd
-                keys, vals, size = _heap_push(keys, vals, size, nd, v)
-    return touched, n_touched
+            if nd > limit:
+                continue
+            cur = dist[v]
+            if cur == 0.0:
+                n_reached += 1
+            elif nd + np.float32(1.0) >= cur:
+                continue
+            dist[v] = nd + np.float32(1.0)
+            ferry[v] = ferry[u] | edge_ferry[e]
+            keys, vals, size = _heap_push(keys, vals, size, nd, v)
+    return n_reached
 
 
 @njit(cache=True, nogil=True)
@@ -184,6 +227,11 @@ class DriveTimeGraph:
         self.indptr = load("indptr")
         self.indices = load("indices")
         self.weights = load("weights")
+        # 1 per ferry edge; older graphs have no flags (zeros cost nothing until read).
+        self.edge_ferry = (load("edge_ferry") if (d / "edge_ferry.npy").exists()
+                           else np.zeros(len(self.indices), np.uint8))
+        # Landmass of each node: connected by road, not by ferry (newer graphs).
+        self.landmass = load("landmass") if (d / "landmass.npy").exists() else None
         self.node_lat = load("node_lat")
         self.node_lon = load("node_lon")
         self.snap_nodes = load("snap_nodes")
@@ -196,16 +244,28 @@ class DriveTimeGraph:
         self._hs_ids = hs["locality_id"]
         order = np.argsort(self._hs_ids)
         self._hs_ids = self._hs_ids[order]
+        n_hs = len(order)
         self._hs_u = hs["u"][order]
         self._hs_v = hs["v"][order]
         self._hs_tu = hs["tu"][order]
         self._hs_tv = hs["tv"][order]
         self._hs_bwd = hs["bwd"][order]
+        # Older graphs have no ferry landings (and snap_m only for road positions).
+        files = set(hs.files)
+        self._hs_road_m = (hs["snap_m"][order] if "snap_m" in files
+                           else np.zeros(n_hs, np.float32))
+        self._hs_land = hs["land"][order] if "land" in files else np.full(n_hs, -1, np.int32)
+        self._hs_land_sink = (hs["land_sink"][order] if "land_sink" in files
+                              else np.full(n_hs, -1, np.int32))
+        self._hs_land_other = (hs["land_other_landmass"][order]
+                               if "land_other_landmass" in files else np.ones(n_hs, bool))
+        self._hs_road_landmass = (hs["road_landmass"][order] if "road_landmass" in files
+                                  else np.full(n_hs, -1, np.int32))
+        self._hs_land_m = (hs["land_m"][order] if "land_m" in files
+                           else np.full(n_hs, np.inf, np.float32))
 
-        # Per-query scratch: dist is all-inf between queries (touched entries
-        # are reset after each search), so only one search may run at a time.
-        self._dist: np.ndarray | None = None
-        self._touched = np.empty(1 << 16, np.int32)
+        # One search at a time per graph, so concurrent requests can't each
+        # hold a search's working memory at once.
         self._lock = threading.Lock()
 
     def snap(
@@ -220,39 +280,50 @@ class DriveTimeGraph:
             lat0, lon0, cell_deg, n_rows, n_cols, max_m, max_rings,
         )
 
-    def hotspot_positions(self, locality_ids: np.ndarray, lats: np.ndarray, lons: np.ndarray):
-        """Road position (u, v, tu, tv, bwd, ok) for each hotspot.
+    def hotspot_positions(self, locality_ids: np.ndarray, lats: np.ndarray,
+                          lons: np.ndarray) -> HotspotAccess:
+        """Access points for each hotspot.
 
-        Hotspots present at graph-build time use their precomputed position on
-        the nearest road; newer ones fall back to the nearest intersection.
+        Hotspots present at graph-build time use their precomputed road
+        position (nearest point along a road) and ferry landing; newer ones
+        fall back to the nearest intersection.
         """
         locality_ids = np.asarray(locality_ids, np.int64)
+        lats = np.asarray(lats, np.float64)
+        lons = np.asarray(lons, np.float64)
         pos = np.searchsorted(self._hs_ids, locality_ids)
-        pos_c = np.minimum(pos, len(self._hs_ids) - 1)
+        pos_c = np.minimum(pos, max(len(self._hs_ids) - 1, 0))
         known = (len(self._hs_ids) > 0) & (self._hs_ids[pos_c] == locality_ids)
 
         n = len(locality_ids)
-        u = np.full(n, -1, np.int32)
-        v = np.full(n, -1, np.int32)
-        tu = np.zeros(n, np.float32)
-        tv = np.zeros(n, np.float32)
-        bwd = np.zeros(n, bool)
+        acc = HotspotAccess(
+            u=np.full(n, -1, np.int32), v=np.full(n, -1, np.int32),
+            tu=np.zeros(n, np.float32), tv=np.zeros(n, np.float32), bwd=np.zeros(n, bool),
+            road_m=np.full(n, np.inf, np.float32),
+            land=np.full(n, -1, np.int32), land_sink=np.full(n, -1, np.int32),
+            land_m=np.full(n, np.inf, np.float32), land_other=np.ones(n, bool),
+            road_landmass=np.full(n, -1, np.int32),
+        )
         k = pos_c[known]
-        u[known], v[known] = self._hs_u[k], self._hs_v[k]
-        tu[known], tv[known], bwd[known] = self._hs_tu[k], self._hs_tv[k], self._hs_bwd[k]
+        acc.u[known], acc.v[known] = self._hs_u[k], self._hs_v[k]
+        acc.tu[known], acc.tv[known] = self._hs_tu[k], self._hs_tv[k]
+        acc.bwd[known], acc.road_m[known] = self._hs_bwd[k], self._hs_road_m[k]
+        acc.land[known], acc.land_m[known] = self._hs_land[k], self._hs_land_m[k]
+        acc.land_sink[known] = self._hs_land_sink[k]
+        acc.land_other[known] = self._hs_land_other[k]
+        acc.road_landmass[known] = self._hs_road_landmass[k]
 
         unknown = ~known
         if unknown.any():
-            node, _ = self.snap(lats[unknown], lons[unknown], MAX_HOTSPOT_SNAP_M)
-            u[unknown] = node
-            v[unknown] = node
-        ok = u >= 0
-        return u, v, tu, tv, bwd, ok
+            node, metres = self.snap(lats[unknown], lons[unknown], MAX_HOTSPOT_SNAP_M)
+            acc.u[unknown] = node
+            acc.v[unknown] = node
+            acc.road_m[unknown] = np.where(node >= 0, metres, np.inf)
+        return acc
 
     def reachable(self, origin_lat: float, origin_lon: float, max_seconds: float,
-                  u: np.ndarray, v: np.ndarray, tu: np.ndarray, tv: np.ndarray,
-                  bwd: np.ndarray, ok: np.ndarray) -> np.ndarray | None:
-        """Drive seconds to each hotspot position (inf if beyond the limit).
+                  access: HotspotAccess) -> Reach | None:
+        """Travel time to each hotspot's access point (see ``HotspotAccess``).
 
         Returns None if the origin isn't near any routable road.
         """
@@ -260,29 +331,64 @@ class DriveTimeGraph:
         source = int(node[0])
         if source < 0:
             return None
+        has_road = access.u >= 0
+        has_land = access.land >= 0
+        has_sink = access.land_sink >= 0
+
+        def at(nodes, valid, arr):
+            return np.where(valid, arr[np.where(valid, nodes, 0)], 0)
+
         with self._lock:
-            if self._dist is None:
-                self._dist = np.full(self.n_nodes, np.inf, np.float32)
-            dist = self._dist
-            touched, n_touched = bounded_dijkstra(
-                self.indptr, self.indices, self.weights, source,
-                np.float32(max_seconds), dist, self._touched,
-            )
-            self._touched = touched
-            try:
-                uu = np.where(ok, u, 0)
-                vv = np.where(ok, v, 0)
-                # Hotspot pieces always permit travel u -> v (reaching the
-                # hotspot from u); from v only if the road is two-way, or the
-                # hotspot sits right at v.
-                via_u = dist[uu] + tu
-                via_v = np.where(bwd | (tv < 1.0), dist[vv] + tv, np.inf)
-                t = np.minimum(via_u, via_v).astype(np.float64)
-            finally:
-                dist[touched[:n_touched]] = np.inf
-        t[~ok] = np.inf
+            # Allocated per search: np.zeros maps fresh zero pages that only
+            # become resident when written, and are returned to the OS when the
+            # arrays are freed, instead of whole-graph arrays held for good.
+            dist = np.zeros(self.n_nodes, np.float32)
+            ferry = np.zeros(self.n_nodes, np.uint8)
+            bounded_dijkstra(self.indptr, self.indices, self.weights, self.edge_ferry, source,
+                             np.float32(max_seconds), dist, ferry)
+            du, fu = at(access.u, has_road, dist), at(access.u, has_road, ferry)
+            dv, fv = at(access.v, has_road, dist), at(access.v, has_road, ferry)
+            dl, fl = at(access.land, has_land, dist), at(access.land, has_land, ferry)
+            ds = at(access.land_sink, has_sink, dist)
+            del dist, ferry
+        # dist holds time + 1 (0 = not reached). Hotspot pieces always permit
+        # travel u -> v (reaching the hotspot from u); from v only if the road
+        # is two-way, or the hotspot sits right at v.
+        du, dv, dl, ds = (x.astype(np.float64) for x in (du, dv, dl, ds))
+        via_u = np.where(du > 0, du - 1 + access.tu, np.inf)
+        via_v = np.where((dv > 0) & (access.bwd | (access.tv < 1.0)), dv - 1 + access.tv, np.inf)
+        by_road = np.minimum(via_u, via_v)
+        road_ferry = np.where(via_u <= via_v, fu, fv).astype(bool)
+        # A ferry terminal is reached either on the road network (the near
+        # side, or a car ferry's far side) or off a passenger ferry (its landing).
+        at_term = np.where(dl > 0, dl - 1, np.inf)
+        at_sink = np.where(ds > 0, ds - 1, np.inf)
+        by_land = np.minimum(at_term, at_sink)
+        land_ferry = (at_sink < at_term) | fl.astype(bool)
+        # Choose the access point by distance, not by time: a road a few km
+        # across the water from an island hotspot may be quicker to reach than
+        # the ferry, but you can't walk there from it. If a ferry terminal on
+        # another landmass is nearer than any road it's the only access point
+        # (a pier on the hotspot's own landmass is just part of its road
+        # network); otherwise the road is used. A nearby passenger-ferry
+        # landing is the fallback when the road isn't reached and is on
+        # another landmass than the search's start - a car-free island's own
+        # roads, seen from the mainland - not for a road that's merely beyond
+        # the time limit.
+        island = has_land & access.land_other & (access.land_m < access.road_m)
+        by_road = np.where(island, np.inf, by_road)
+        elsewhere = (access.road_landmass != self.landmass[source] if self.landmass is not None
+                     else np.ones(len(by_road), bool))
+        fallback = (has_sink & ~np.isfinite(by_road) & elsewhere
+                    & (access.land_m <= access.road_m + LANDING_FALLBACK_M))
+        via_landing = island | fallback
+        t = np.where(via_landing, by_land, by_road)
         t[t > max_seconds] = np.inf
-        return t
+        reached = np.isfinite(t)
+        off_road = np.where(via_landing, access.land_m, access.road_m).astype(np.float32)
+        by_ferry = np.where(via_landing, land_ferry, road_ferry) & reached
+        return Reach(seconds=t, off_road_m=off_road, by_ferry=by_ferry,
+                     via_landing=via_landing & reached)
 
 
 _graphs: dict[Path, DriveTimeGraph] = {}

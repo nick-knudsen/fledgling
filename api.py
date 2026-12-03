@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from drive_time import DriveTimeGraph, get_graph
+from drive_time import DriveTimeGraph, HotspotAccess, get_graph
 from hotspot_optimizer import date_range_to_days_of_year, load_probability_matrix, optimize_hotspots
 
 logger = logging.getLogger(__name__)
@@ -192,8 +192,17 @@ DRIVE_REGIONS: tuple[DriveRegion, ...] = (
 )
 
 
+# A planet graph (docs/world-graph-plan.md). When installed it serves every
+# search, and the regional graphs above are only a fallback.
+WORLD_REGION = DriveRegion(
+    "World", BASE_DIR / "data" / "drivegraph-world", ((-90.0, 90.0, -180.0, 180.0),)
+)
+
+
 def driving_region(lat: float, lon: float) -> DriveRegion | None:
     """The drive-time region covering (lat, lon), if any."""
+    if (WORLD_REGION.graph_dir / "meta.json").exists():
+        return WORLD_REGION
     return next((r for r in DRIVE_REGIONS if r.contains(lat, lon)), None)
 
 
@@ -210,12 +219,14 @@ class DriveTimeUnavailable(Exception):
 
 
 # Road positions of each region's hotspots, computed once per process:
-# region name -> (graph, ids, positions).
-_hotspot_positions: dict[str, tuple[DriveTimeGraph, np.ndarray, tuple]] = {}
+# region name -> (graph, ids, access points).
+_hotspot_positions: dict[str, tuple[DriveTimeGraph, np.ndarray, HotspotAccess]] = {}
 _hotspot_positions_lock = threading.Lock()
 
 
-def _get_hotspot_positions(region: DriveRegion) -> tuple[DriveTimeGraph, np.ndarray, tuple]:
+def _get_hotspot_positions(
+    region: DriveRegion,
+) -> tuple[DriveTimeGraph, np.ndarray, HotspotAccess]:
     cached = _hotspot_positions.get(region.name)
     if cached is None:
         with _hotspot_positions_lock:
@@ -240,26 +251,59 @@ def _get_hotspot_positions(region: DriveRegion) -> tuple[DriveTimeGraph, np.ndar
     return cached
 
 
+# Off-road distances shorter than this aren't worth showing (most hotspots are
+# a few hundred metres from their road point - a park's centroid, a trailhead).
+MIN_OFF_ROAD_KM_SHOWN = 1.0
+
+
+@dataclass(frozen=True)
+class DriveInfo:
+    """How a hotspot is reached from the search center."""
+
+    minutes: int  # travel time to the hotspot's access point (road, or ferry landing)
+    off_road_km: float | None  # straight-line km from there, if worth showing
+    by_ferry: bool  # the route crosses a ferry
+    from_landing: bool = False  # the access point is a ferry landing, not a road
+
+
 def drive_time_filter_hotspots(
     center_lat: float,
     center_lon: float,
     max_minutes: int,
-) -> list[int]:
-    """locality_ids of hotspots within ``max_minutes`` drive of the center.
+) -> dict[int, DriveInfo]:
+    """Hotspots within ``max_minutes`` drive of the center, by locality_id.
 
     One time-bounded Dijkstra search over the precomputed road graph (see
-    drive_time.py) on the graph of the region covering the center; returns []
+    drive_time.py) on the graph of the region covering the center; returns {}
     if the center isn't near a routable road. Raises DriveTimeUnavailable if
     that region's graph isn't installed.
     """
     region = driving_region(center_lat, center_lon)
     if region is None:
-        return []
-    graph, ids, positions = _get_hotspot_positions(region)
-    times = graph.reachable(center_lat, center_lon, max_minutes * 60, *positions)
-    if times is None:
-        return []
-    return ids[np.isfinite(times)].tolist()
+        return {}
+    graph, ids, access = _get_hotspot_positions(region)
+    reach = graph.reachable(center_lat, center_lon, max_minutes * 60, access)
+    if reach is None:
+        return {}
+    found = np.flatnonzero(np.isfinite(reach.seconds))
+    out = {}
+    for i in found:
+        km = float(reach.off_road_m[i]) / 1000
+        out[int(ids[i])] = DriveInfo(
+            minutes=max(1, round(float(reach.seconds[i]) / 60)),
+            off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
+            by_ferry=bool(reach.by_ferry[i]),
+            from_landing=bool(reach.via_landing[i]),
+        )
+    return out
+
+
+def _drive_fields(info: DriveInfo | None) -> dict:
+    """Per-hotspot drive details for a driving-time search's results."""
+    if info is None:
+        return {}
+    return {"drive_minutes": info.minutes, "off_road_km": info.off_road_km,
+            "by_ferry": info.by_ferry, "from_landing": info.from_landing}
 
 
 @app.post("/api/optimize")
@@ -270,6 +314,7 @@ def run_optimization(req: OptimizeRequest):
     the search parameters. No user data is stored on the server.
     """
     locality_ids = None
+    drive_info: dict[int, DriveInfo] = {}
     if (
         req.center_lat is not None
         and req.center_lon is not None
@@ -282,7 +327,7 @@ def run_optimization(req: OptimizeRequest):
                        f"(currently limited to {_SUPPORTED_REGIONS_TEXT}).",
             )
         try:
-            locality_ids = drive_time_filter_hotspots(
+            drive_info = drive_time_filter_hotspots(
                 req.center_lat, req.center_lon, req.max_driving_minutes
             )
         except DriveTimeUnavailable:
@@ -290,6 +335,7 @@ def run_optimization(req: OptimizeRequest):
                 status_code=503,
                 detail="Driving-time search is temporarily unavailable.",
             ) from None
+        locality_ids = list(drive_info)
         if not locality_ids:
             return {
                 "total_expected_lifers": 0,
@@ -338,6 +384,7 @@ def run_optimization(req: OptimizeRequest):
                 {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
                 for sp in h.target_species
             ],
+            **_drive_fields(drive_info.get(h.locality_id)),
         }
         for h in result.selected_hotspots
     ]

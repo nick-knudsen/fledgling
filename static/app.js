@@ -1278,6 +1278,24 @@ function parseObservations(csvText) {
     return observations;
 }
 
+function formatDriveMinutes(m) {
+    const h = Math.floor(m / 60), min = m % 60;
+    return h > 0 ? `${h}h ${String(min).padStart(2, "0")}m` : `${min} min`;
+}
+
+// One-line summary of how a driving-time result is reached, e.g.
+// "45 min drive", "1h 20m drive · 6 km from nearest road",
+// "1h 05m drive + ferry · 2 km from ferry landing". Empty for other searches.
+function driveSummary(h) {
+    if (h.drive_minutes == null) return "";
+    let text = `${formatDriveMinutes(h.drive_minutes)} drive`;
+    if (h.by_ferry) text += " + ferry";
+    if (h.off_road_km != null) {
+        text += ` · ${h.off_road_km} km from ${h.from_landing ? "ferry landing" : "nearest road"}`;
+    }
+    return `<span class="drive-info">${text}</span>`;
+}
+
 function regionName(code) {
     return regionNames[code] || code;
 }
@@ -1940,7 +1958,7 @@ function renderExploreView() {
             <div class="hotspot-card" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
                     <span class="rank">${letter}</span>
-                    <span class="name">${h.locality}</span>
+                    <span class="name">${h.locality}${driveSummary(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.target_species.reduce((sum, sp) => sum + sp.probability, 0).toFixed(2)} ${noun}</span>
                         <span class="gain-marginal">+${marginalGain.toFixed(2)} marginal</span>

@@ -6,12 +6,16 @@ Two steps, both against a graph built with its ``-build-artifacts`` directory:
     #    (Routes API computeRoutes; needs GOOGLE_MAPS_API_KEY). Only hotspot and
     #    road coordinates are sent. Keep the output local - it holds Google data.
     python scripts/calibrate_drive_speeds.py sample <graph_dir> <pairs.json> --n 200 \
-        [--country 'New Zealand']
+        [--country NZ ...]
 
     # 2. Fit the speed model to those routes and print a model.json to stdout
     #    (apply it with reweight_drive_graph.py, or copy it into the
     #    SPEEDS / MAXSPEED_FACTOR defaults in build_drive_graph.py).
     python scripts/calibrate_drive_speeds.py fit <graph_dir> <pairs.json> > model.json
+
+    # Or fit one country group of a per-country model (see build_drive_graph.py)
+    # and print just that group's overrides, to merge into the model's "groups".
+    python scripts/calibrate_drive_speeds.py fit <graph_dir> <pairs.json> --group nz
 
 The fit is linear in inverse speed: each route's time is a sum over its road
 pieces of length / (posted limit x factor) or length / default speed. Road
@@ -65,6 +69,7 @@ def google_route_s(key: str, o, d) -> float | None:
 
 def sample(graph_dir: Path, db: Path, out: Path, n: int, seed: int,
            countries: list[str]) -> None:
+    """``countries``: ISO 3166-1 alpha-2 codes or eBird country names."""
     import duckdb
 
     key = os.environ["GOOGLE_MAPS_API_KEY"]
@@ -72,11 +77,15 @@ def sample(graph_dir: Path, db: Path, out: Path, n: int, seed: int,
     con = duckdb.connect(str(db), read_only=True)
     rows = con.execute(
         "select locality_id, latitude, longitude, coalesce(total_checklists, 0) from hotspots "
-        f"where country in ({', '.join('?' * len(countries))})", countries).fetchall()
+        f"where country in ({', '.join('?' * len(countries))}) "
+        f"or split_part(state_code, '-', 1) in ({', '.join('?' * len(countries))})",
+        countries + countries).fetchall()
     ids, lats, lons, cnt = (np.array(c) for c in zip(*rows, strict=True))
     lats, lons = lats.astype(float), lons.astype(float)
-    pos = g.hotspot_positions(ids, lats, lons)
-    cand = np.flatnonzero(pos[-1])
+    access = g.hotspot_positions(ids, lats, lons)
+    # Only roadside hotspots: off-road and ferry access would muddy the speed fit.
+    roadside = (access.u >= 0) & (access.road_m < 1000)
+    cand = np.flatnonzero(roadside)
     w = cnt[cand].astype(float) + 1
     rng = np.random.default_rng(seed)
     pairs: list[dict] = []
@@ -88,10 +97,12 @@ def sample(graph_dir: Path, db: Path, out: Path, n: int, seed: int,
             continue
         o = (float(g.node_lat[node[0]]), float(g.node_lon[node[0]]))
         limit = LIMITS_MIN[len(pairs) // 2 % len(LIMITS_MIN)]
-        t = g.reachable(o[0], o[1], limit * 60, *pos)
-        if t is None:
+        reach = g.reachable(o[0], o[1], limit * 60, access)
+        if reach is None:
             continue
-        sel = np.flatnonzero((t >= 0.6 * limit * 60) & (t <= limit * 60))
+        t = reach.seconds
+        sel = np.flatnonzero((t >= 0.6 * limit * 60) & (t <= limit * 60) & roadside
+                            & ~reach.by_ferry)
         if len(sel) == 0:
             continue
         j = int(rng.choice(sel))
@@ -152,11 +163,15 @@ def _group_index(groups: dict[str, list[str]]) -> np.ndarray:
     return gi
 
 
-def route_features(graph_dir: Path, art: Path, pairs: list[dict], model: dict):
+def route_features(graph_dir: Path, art: Path, pairs: list[dict], model: dict,
+                   fit_model: dict | None = None):
     """Our time for each route under ``model``, and its design row: seconds
     contributed per unit of each factor-group 1/factor, per unit of each
     speed-group multiplier on 1/default-speed, and a fixed part (surface-capped
-    pieces and ferries)."""
+    pieces and ferries). Rows are computed under ``fit_model`` (default
+    ``model``) - for a country group, the group's model, assuming the sampled
+    routes stay within the group's countries."""
+    fit_model = fit_model or model
     g = drive_time.DriveTimeGraph(graph_dir)
     n = g.n_nodes
     t = R.piece_times(art, model)
@@ -176,8 +191,8 @@ def route_features(graph_dir: Path, art: Path, pairs: list[dict], model: dict):
     names = ("piece_class", "piece_maxspeed", "piece_cap", "piece_len_m", "piece_ferry")
     cls, ms, cap, length, ferry = (load(x) for x in names)
     fg, sg = _group_index(FACTOR_GROUPS), _group_index(SPEED_GROUPS)
-    default_speed = np.array([model["speeds_kmh"].get("service" if c == "service_slow" else c, 1.0)
-                              for c in B.CLASSES])
+    default_speed = np.array([fit_model["speeds_kmh"].get("service" if c == "service_slow"
+                                                          else c, 1.0) for c in B.CLASSES])
     hp = np.load(art / "hotspot_pieces.npz")
     hs = np.load(graph_dir / "hotspots.npz")
     hp_index = {int(x): i for i, x in enumerate(hp["locality_id"])}
@@ -207,7 +222,7 @@ def route_features(graph_dir: Path, art: Path, pairs: list[dict], model: dict):
         share = np.concatenate([np.ones(len(path) - 1), [end_frac]])
 
         row = np.zeros(len(FACTOR_GROUPS) + len(SPEED_GROUPS) + 1)
-        speeds = B.piece_speeds(cls[path], ms[path], cap[path], model)
+        speeds = B.piece_speeds(cls[path], ms[path], cap[path], fit_model)
         for q, piece in enumerate(path):
             c = int(cls[piece])
             if ferry[piece]:
@@ -264,13 +279,17 @@ def _report(label: str, ours: np.ndarray, google: np.ndarray) -> None:
           f"mean |err| {np.mean(np.abs(r - 1)) * 100:4.1f}%", file=sys.stderr)
 
 
-def fit(graph_dir: Path, pairs_path: Path, seed: int) -> dict:
+def fit(graph_dir: Path, pairs_path: Path, seed: int, group: str | None = None) -> dict:
     art = graph_dir.with_name(graph_dir.name + "-build-artifacts")
     meta = json.loads((graph_dir / "meta.json").read_text())
-    base = {k: meta["model"][k] for k in ("speeds_kmh", "maxspeed_factor", "surface_caps_kmh")}
+    model = meta["model"]
+    if group is not None and group not in model.get("groups", {}):
+        raise SystemExit(f"group {group!r} isn't in the graph's model")
+    base = B.group_model(model, group) if group else {
+        k: model[k] for k in ("speeds_kmh", "maxspeed_factor", "surface_caps_kmh")}
     pairs = [p for p in json.loads(pairs_path.read_text()) if p.get("google_s")]
     google = np.array([p["google_s"] for p in pairs])
-    X, ours = route_features(graph_dir, art, pairs, base)
+    X, ours = route_features(graph_dir, art, pairs, model, base)
     hold = np.zeros(len(pairs), bool)
     hold[np.random.default_rng(seed).choice(len(pairs), len(pairs) // 4, replace=False)] = True
     inlier = np.abs(np.log(ours / google)) < np.log(2)
@@ -286,7 +305,10 @@ def fit(graph_dir: Path, pairs_path: Path, seed: int) -> dict:
     for lim in sorted(set(limit)):
         m = (limit == lim) & inlier
         _report(f"after, {lim} min trips", pred[m], google[m])
-    return model_from(theta, base)
+    fitted = model_from(theta, base)
+    if group:
+        return {"groups": {group: {k: fitted[k] for k in ("speeds_kmh", "maxspeed_factor")}}}
+    return fitted
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -299,17 +321,19 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--n", type=int, default=200)
     s.add_argument("--seed", type=int, default=2026)
     s.add_argument("--country", action="append", dest="countries",
-                   help="hotspot country to sample (repeatable; default: US, Canada, Mexico)")
+                   help="ISO code or eBird name of a country to sample (repeatable; "
+                        "default: US, CA, MX)")
     f = sub.add_parser("fit")
     f.add_argument("graph_dir", type=Path)
     f.add_argument("pairs_json", type=Path)
     f.add_argument("--seed", type=int, default=1)
+    f.add_argument("--group", help="fit only this country group of the graph's model")
     a = ap.parse_args(argv)
     if a.cmd == "sample":
         sample(a.graph_dir, a.db, a.pairs_json, a.n, a.seed,
-               a.countries or ["United States", "Canada", "Mexico"])
+               a.countries or ["US", "CA", "MX"])
     else:
-        print(json.dumps(fit(a.graph_dir, a.pairs_json, a.seed), indent=1))
+        print(json.dumps(fit(a.graph_dir, a.pairs_json, a.seed, a.group), indent=1))
 
 
 if __name__ == "__main__":
