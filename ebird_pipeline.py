@@ -68,6 +68,13 @@ PARTITION_BUCKETS = 8
 # partitioned writer buffers and spills a huge partition: the US bucket (17 GB)
 # grew past 2.6 GB RSS on a 2 GB limit and was OOM-killed.
 LARGE_PARTITION_ROWS = 20_000_000
+# Countries that get their own first-pass partition in the world split instead
+# of sharing a hash bucket, so the second pass just moves them into place
+# (without this, US and AU shared a 17 GB bucket that pass 2 had to rescan and
+# rewrite). Picked as the countries above ~1% of all checklists, roughly where
+# LARGE_PARTITION_ROWS falls; only a speedup - a country missing from the list
+# still gets the LARGE_PARTITION_ROWS path, and a small one listed is harmless.
+LARGE_COUNTRIES = ("US", "CA", "AU", "GB", "IN", "ES")
 
 log = logging.getLogger("ebird_pipeline")
 
@@ -141,24 +148,35 @@ def _sql_str(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _copy_partitioned(con, source_sql, column, out_dir):
+def _copy_partitioned(con, source_sql, column, out_dir, write_partition_columns=True):
     con.execute(f"""
         COPY ({source_sql}) TO '{out_dir}' (
             FORMAT parquet,
             COMPRESSION zstd,
             PARTITION_BY ({column}),
-            WRITE_PARTITION_COLUMNS true
+            WRITE_PARTITION_COLUMNS {str(write_partition_columns).lower()}
         )
     """)
 
 
-def partition_to_parquet(con, source_sql, column, out_dir, resume=False):
+def large_values(con, source_sql, column):
+    """Non-null values of `column` with more than LARGE_PARTITION_ROWS rows."""
+    return [v for (v,) in con.execute(f"""
+        SELECT {column} FROM ({source_sql}) WHERE {column} IS NOT NULL
+        GROUP BY 1 HAVING count(*) > {LARGE_PARTITION_ROWS} ORDER BY 1
+    """).fetchall()]
+
+
+def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_partitions=()):
     """Write `source_sql` to out_dir as Parquet, hive-partitioned by `column`.
 
     Done in two passes so no write has more than a few dozen partitions open:
     first into PARTITION_BUCKETS buckets by hash(column), then each bucket into
     its own partitions. Each bucket is written to a scratch dir and moved into
     out_dir only once complete, so a crash never leaves a partial partition.
+
+    Values in own_partitions (known-large ones) get a first-pass partition of
+    their own, which the second pass moves into place without rewriting it.
 
     resume=True keeps the buckets of a finished first pass across runs (the
     world split's first pass reads the whole .gz and takes hours); only buckets
@@ -175,10 +193,17 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False):
         for d in (out_dir, bucket_dir):
             if d.exists():
                 shutil.rmtree(d)
-        log.info(f"  Pass 1/2: {PARTITION_BUCKETS} buckets by hash({column})")
+        bucket_expr = f"'b' || CAST(hash({column}) % {PARTITION_BUCKETS} AS VARCHAR)"
+        if own_partitions:
+            in_list = ", ".join(_sql_str(v) for v in own_partitions)
+            bucket_expr = (f"CASE WHEN {column} IN ({in_list}) THEN 'v_' || {column} "
+                           f"ELSE {bucket_expr} END")
+        log.info(f"  Pass 1/2: {PARTITION_BUCKETS} buckets by hash({column})"
+                 + (f", plus own partitions for {', '.join(own_partitions)}"
+                    if own_partitions else ""))
         _copy_partitioned(
-            con, f"SELECT *, hash({column}) % {PARTITION_BUCKETS} AS _bucket FROM ({source_sql})",
-            "_bucket", bucket_dir,
+            con, f"SELECT *, {bucket_expr} AS _bucket FROM ({source_sql})",
+            "_bucket", bucket_dir, write_partition_columns=False,
         )
         bucket_dir.mkdir(parents=True, exist_ok=True)  # absent if the source was empty
         first_pass_done.touch()
@@ -186,15 +211,24 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     buckets = sorted(bucket_dir.glob("_bucket=*"))
     for i, bucket in enumerate(buckets, 1):
+        own_prefix = "_bucket=v_"
+        if bucket.name.startswith(own_prefix):
+            value = bucket.name[len(own_prefix):]
+            log.info(f"  Pass 2/2: bucket {i}/{len(buckets)} ({column}={value}, moved as is)")
+            target = out_dir / f"{column}={value}"
+            if target.exists():
+                shutil.rmtree(target)
+            bucket.rename(target)
+            continue
         log.info(f"  Pass 2/2: bucket {i}/{len(buckets)}")
         scratch = bucket_dir / f"_writing_{bucket.name}"
         if scratch.exists():
             shutil.rmtree(scratch)
-        source = f"SELECT * EXCLUDE (_bucket) FROM read_parquet('{bucket}/*.parquet')"
-        large = [v for (v,) in con.execute(f"""
-            SELECT {column} FROM ({source}) WHERE {column} IS NOT NULL
-            GROUP BY 1 HAVING count(*) > {LARGE_PARTITION_ROWS} ORDER BY 1
-        """).fetchall()]
+        # COLUMNS(...) rather than EXCLUDE: buckets written before the first
+        # pass stopped storing _bucket still have the column.
+        source = (f"SELECT COLUMNS(c -> c <> '_bucket') FROM "
+                  f"read_parquet('{bucket}/*.parquet', hive_partitioning = false)")
+        large = large_values(con, source, column)
         rest = source
         if large:
             in_list = ", ".join(_sql_str(v) for v in large)
@@ -249,7 +283,8 @@ def split_world_file(world_file, memory_limit):
     con = _duckdb_scratch(memory_limit)
     try:
         partition_to_parquet(
-            con, fdp.ebd_source_sql(world_file), "country_code", SPLIT_DIR, resume=True
+            con, fdp.ebd_source_sql(world_file), "country_code", SPLIT_DIR,
+            resume=True, own_partitions=LARGE_COUNTRIES,
         )
         SPLIT_DONE_MARKER.touch()
         regions = list_partitions(con, SPLIT_DIR, "country_code")
@@ -377,8 +412,11 @@ def process_regions(regions, memory_limit, max_rows, depth=0):
             try:
                 con = _duckdb_scratch(memory_limit)
                 try:
+                    source = f"SELECT * FROM read_parquet('{path}/*.parquet')"
+                    # Parquet input, so finding the large values is a cheap scan
                     partition_to_parquet(
-                        con, f"SELECT * FROM read_parquet('{path}/*.parquet')", column, sub_dir
+                        con, source, column, sub_dir,
+                        own_partitions=large_values(con, source, column),
                     )
                     sub_regions = list_partitions(con, sub_dir, column, parent_code=code)
                 finally:

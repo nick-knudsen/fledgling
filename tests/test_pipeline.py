@@ -269,6 +269,7 @@ def test_swap_keeps_old_db(pipeline_env, tmp_path, separate_live_dir):
 
 def test_split_resumes_after_crash_in_second_pass(pipeline_env, monkeypatch):
     paths, world, _ = pipeline_env
+    monkeypatch.setattr(ep, "LARGE_COUNTRIES", ())  # so pass 2 has a partitioned write to crash
     con = duckdb.connect()
     expected = con.execute(
         f"SELECT country_code, count(*) FROM ({fdp.ebd_source_sql(world)}) GROUP BY 1 ORDER BY 1"
@@ -277,8 +278,8 @@ def test_split_resumes_after_crash_in_second_pass(pipeline_env, monkeypatch):
     real_copy = ep._copy_partitioned
     calls = []
 
-    def crash_after_first_bucket_write(*args):
-        real_copy(*args)
+    def crash_after_first_bucket_write(*args, **kwargs):
+        real_copy(*args, **kwargs)
         calls.append(args)
         if len(calls) == 2:  # call 1 is the first pass; crash once a bucket is written
             raise RuntimeError("simulated crash")
@@ -315,3 +316,26 @@ def test_split_writes_large_partitions_separately(pipeline_env, monkeypatch):
     assert [(code, rows) for code, _, rows in regions] == expected
     for _, part, _ in regions:
         assert [f.name for f in part.iterdir()] == ["data_0.parquet"]
+
+
+def test_split_moves_own_partitions_without_rewriting(pipeline_env, monkeypatch):
+    paths, world, _ = pipeline_env
+    monkeypatch.setattr(ep, "LARGE_COUNTRIES", ("US",))  # CA goes through a hash bucket
+    con = duckdb.connect()
+    expected = con.execute(
+        f"SELECT country_code, count(*) FROM ({fdp.ebd_source_sql(world)}) GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    written = []
+    real_copy = ep._copy_partitioned
+    monkeypatch.setattr(ep, "_copy_partitioned",
+                        lambda *a, **k: (written.append(a[2]), real_copy(*a, **k)))
+
+    regions = ep.split_world_file(world, "1GB")
+
+    assert [(code, rows) for code, _, rows in regions] == expected
+    assert written.count("country_code") == 1  # only CA's bucket is rewritten
+    cols = con.execute(
+        f"SELECT * FROM read_parquet('{paths['SPLIT_DIR']}/country_code=US/*.parquet', "
+        "hive_partitioning = false) LIMIT 0"
+    ).description
+    assert "_bucket" not in [c[0] for c in cols] and "country_code" in [c[0] for c in cols]
