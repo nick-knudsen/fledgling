@@ -6,6 +6,11 @@ entries are grouped as `Added`, `Changed`, `Fixed`, or `Removed`.
 Fledgling deploys continuously rather than cutting versioned releases, so entries below are grouped by date instead of a version number.
 
 
+## 2026-12-01
+
+### Added
+- Driving-time search in New Zealand, including the Chatham Islands, with speeds calibrated to NZ roads.
+
 ## 2026-11-30
 
 ### Changed
