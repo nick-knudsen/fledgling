@@ -149,6 +149,16 @@
                 <input type="number" id="k-input" value="5" min="1" max="20" />
             </div>
 
+            <div class="form-group">
+                <label for="confidence-select">Confidence</label>
+                <select id="confidence-select">
+                    <option value="90">Conservative (90%)</option>
+                    <option value="75">Balanced (75%)</option>
+                    <option value="60">Optimistic (60%)</option>
+                </select>
+                <div class="form-hint">Lower settings give more credit to hotspots with few checklists.</div>
+            </div>
+
             <button class="primary" id="optimize-btn" disabled>Find Hotspots</button>
 
             <div style="display: flex; align-items: center; justify-content: space-between; margin-top: auto;">
@@ -170,7 +180,7 @@
                     </div>
                 </div>
                 <p>Bird observation data provided by <a href="https://ebird.org" target="_blank" rel="noopener noreferrer">eBird</a> (<a href="https://ebird.org/science/use-ebird-data/download-ebird-data-products" target="_blank" rel="noopener noreferrer">eBird Basic Dataset</a>) and is made available for non-commercial use by the <a href="https://www.birds.cornell.edu" target="_blank" rel="noopener noreferrer">Cornell Lab of Ornithology</a>.</p>
-                <p class="citation">eBird Basic Dataset. Version: EBD_relJan-2026. Cornell Lab of Ornithology, Ithaca, New York. Jan 2026.</p>
+                <p class="citation ebd-citation">eBird Basic Dataset. Version: EBD_relJan-2026. Cornell Lab of Ornithology, Ithaca, New York. Jan 2026.</p>
             </div>
         </aside>
 
@@ -189,7 +199,7 @@
             </div>
         </div>
         <p>Bird observation data provided by <a href="https://ebird.org" target="_blank" rel="noopener noreferrer">eBird</a> (<a href="https://ebird.org/science/use-ebird-data/download-ebird-data-products" target="_blank" rel="noopener noreferrer">eBird Basic Dataset</a>) and is made available for non-commercial use by the <a href="https://www.birds.cornell.edu" target="_blank" rel="noopener noreferrer">Cornell Lab of Ornithology</a>.</p>
-        <p class="citation">eBird Basic Dataset. Version: EBD_relJan-2026. Cornell Lab of Ornithology, Ithaca, New York. Jan 2026.</p>
+        <p class="citation ebd-citation">eBird Basic Dataset. Version: EBD_relJan-2026. Cornell Lab of Ornithology, Ithaca, New York. Jan 2026.</p>
     </footer>
 
     <div class="help-dialog-overlay" id="discord-overlay">
@@ -205,7 +215,8 @@
         <div class="help-dialog" style="max-width: 480px; text-align: left;">
             <p style="font-size: 1.1rem; font-weight: 600; text-align: center; margin-bottom: 0.75rem;">How It Works</p>
             <p style="margin-bottom: 0.5rem;">fledgling uses <strong>greedy submodular optimization</strong> to pick the set of hotspots that maximizes your expected target species.</p>
-            <p style="margin-bottom: 0.5rem;">For each hotspot it estimates a <strong>detection probability</strong> for every species - the chance you'd observe it on a single "average effort" visit during your date window. These probabilities are a Wilson score lower bound based on observation frequency on a rolling 7-day window centered on your selected dates across all years of historic data. This estimator is conservative and robust to small sample sizes. </p>
+            <p style="margin-bottom: 0.5rem;">For each hotspot it estimates a <strong>detection probability</strong> for every species - the chance you'd observe it on a single "average effort" visit during your date window. These probabilities are a Wilson score lower bound based on observation frequency on a rolling 7-day window centered on your selected dates across all years of historic data. This estimator is conservative and robust to small sample sizes.</p>
+            <p style="margin-bottom: 0.5rem;">The <strong>Confidence</strong> setting picks how conservative that lower bound is. At 90% a hotspot with only a handful of checklists is heavily discounted; at 60% sparse data is taken closer to face value, which can surface lightly-birded hotspots at the cost of noisier estimates. Hotspots with lots of checklists barely change.</p>
             <p style="margin-bottom: 0.5rem;">This assumes detection probabilities are independent across hotspots and species, and that past observation frequency predicts future detection probability, both reasonable approximations, but not always true.</p>
             <p style="margin-bottom: 0.5rem;">The optimizer works greedily: it first picks the hotspot with the highest expected target species count. Then, for each remaining hotspot, it updates the <strong>marginal gain</strong>, which is the additional species you'd expect <em>after accounting for what you'd likely already see</em> at the hotspots chosen so far.</p>
             <p style="margin-bottom: 0.5rem;">Formally, the probability of observing species s across all selected hotspots is: </p>

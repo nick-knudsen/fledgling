@@ -2,8 +2,11 @@ from datetime import date
 
 import numpy as np
 import pytest
+from conftest import TAXA, expected_matrix, wilson_lower_bound
 
 from hotspot_optimizer import (
+    CONFIDENCE_LEVELS,
+    confidence_to_z,
     date_range_to_days_of_year,
     greedy_optimize,
     load_probability_matrix,
@@ -105,15 +108,7 @@ def test_load_probability_matrix_no_filters_returns_all_hotspots(sample_con):
     )
     assert list(hotspot_info["locality_id"]) == [1, 2, 3]
     assert species_list == ["American Robin", "Blue Jay", "Cedar Waxwing"]
-    assert prob_matrix == pytest.approx(
-        np.array(
-            [
-                [0.9, 0.5, 0.0],
-                [0.3, 0.0, 0.8],
-                [0.0, 0.6, 0.2],
-            ]
-        )
-    )
+    assert prob_matrix == pytest.approx(expected_matrix([1, 2, 3], TAXA))
 
 
 def test_load_probability_matrix_filters_by_state(sample_con):
@@ -169,13 +164,7 @@ def test_load_probability_matrix_life_list_excludes_seen_species(sample_con):
     )
     assert species_list == ["Blue Jay", "Cedar Waxwing"]
     assert prob_matrix == pytest.approx(
-        np.array(
-            [
-                [0.5, 0.0],
-                [0.0, 0.8],
-                [0.6, 0.2],
-            ]
-        )
+        expected_matrix([1, 2, 3], ["Blue Jay", "Cedar Waxwing"])
     )
 
 
@@ -188,7 +177,47 @@ def test_load_probability_matrix_target_species_overrides_life_list(sample_con):
     )
     assert species_list == ["Cedar Waxwing"]
     assert list(hotspot_info["locality_id"]) == [2, 3]
-    assert prob_matrix == pytest.approx(np.array([[0.8], [0.2]]))
+    assert prob_matrix == pytest.approx(expected_matrix([2, 3], ["Cedar Waxwing"]))
+
+
+@pytest.mark.parametrize("confidence", CONFIDENCE_LEVELS)
+def test_load_probability_matrix_applies_confidence_level(sample_con, confidence):
+    _, prob_matrix, _ = load_probability_matrix(
+        sample_con, days_of_year=[100], life_list_names=[], confidence=confidence
+    )
+    assert prob_matrix == pytest.approx(expected_matrix([1, 2, 3], TAXA, confidence))
+
+
+def test_lower_confidence_gives_higher_probabilities(sample_con):
+    matrices = [
+        load_probability_matrix(sample_con, [100], [], confidence=c)[1]
+        for c in sorted(CONFIDENCE_LEVELS, reverse=True)
+    ]
+    for stricter, looser in zip(matrices, matrices[1:], strict=False):
+        assert (looser >= stricter).all()
+        assert (looser > stricter).any()
+
+
+def test_load_probability_matrix_takes_max_over_days(sample_con):
+    # A second day where hotspot 1 saw Blue Jay on every checklist: the
+    # optimizer uses the best day in the range, so it should win.
+    sample_con.execute(
+        "INSERT INTO detection_counts "
+        "SELECT 101, hotspot_idx, (SELECT species_idx FROM taxa WHERE common_name = 'Blue Jay'),"
+        " 10, 10 FROM hotspots WHERE locality_id = 1"
+    )
+    _, prob_matrix, species_list = load_probability_matrix(sample_con, [100, 101], [])
+    assert prob_matrix[0, species_list.index("Blue Jay")] == pytest.approx(
+        wilson_lower_bound(10, 10)
+    )
+
+
+def test_confidence_to_z_matches_two_sided_interval():
+    assert confidence_to_z(90) == pytest.approx(1.6449, abs=1e-4)
+    assert confidence_to_z(75) == pytest.approx(1.1503, abs=1e-4)
+    assert confidence_to_z(60) == pytest.approx(0.8416, abs=1e-4)
+    with pytest.raises(ValueError):
+        confidence_to_z(80)
 
 
 def test_load_probability_matrix_no_matching_days_returns_empty(sample_con):
@@ -214,9 +243,8 @@ def test_optimize_hotspots_end_to_end(sample_db_path):
 
     assert [h.locality_id for h in result.selected_hotspots] == [1, 2, 3]
     assert [h.rank for h in result.selected_hotspots] == [1, 2, 3]
-    assert [h.marginal_gain for h in result.selected_hotspots] == pytest.approx(
-        [1.4, 0.83, 0.34]
-    )
+    _, expected_gains, _ = greedy_optimize(expected_matrix([1, 2, 3], TAXA), 3)
+    assert [h.marginal_gain for h in result.selected_hotspots] == pytest.approx(expected_gains)
     # Cumulative expected lifers should be monotonically increasing.
     cumulative = [h.cumulative_expected for h in result.selected_hotspots]
     assert cumulative == sorted(cumulative)

@@ -1,9 +1,39 @@
 from dataclasses import dataclass
 from datetime import date, timedelta
+from statistics import NormalDist
+from typing import Final
 
 import duckdb
 import numpy as np
 import pandas as pd
+
+# User-selectable confidence levels for the Wilson score lower bound, as
+# two-sided interval widths (90 -> z=1.645, i.e. a one-sided 95% lower bound).
+# Detection counts (k, n) are stored rather than precomputed bounds, so adding
+# or retuning a level here needs no data rebuild.
+CONFIDENCE_LEVELS = (90, 75, 60)
+DEFAULT_CONFIDENCE: Final = 90
+
+
+def confidence_to_z(confidence: int) -> float:
+    if confidence not in CONFIDENCE_LEVELS:
+        raise ValueError(f"confidence must be one of {CONFIDENCE_LEVELS}, got {confidence}")
+    return NormalDist().inv_cdf(0.5 + confidence / 200)
+
+
+def wilson_lower_bound_sql(k: str, n: str, z: float) -> str:
+    """SQL expression for the Wilson score lower bound of k successes in n trials.
+
+    z is inlined as a literal: it always comes from confidence_to_z, never from
+    raw user input.
+    """
+    z2 = f"{z * z:.9f}"
+    p = f"({k}::DOUBLE / {n})"
+    return (
+        f"(({p} + {z2} / (2 * {n})"
+        f" - {z:.9f} * SQRT(GREATEST({p} * (1 - {p}) / {n} + {z2} / (4 * {n} * {n}), 0)))"
+        f" / (1 + {z2} / {n}))"
+    )
 
 
 @dataclass
@@ -63,6 +93,7 @@ def load_probability_matrix(
     locality_ids: list[int] | None = None,
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
+    confidence: int = DEFAULT_CONFIDENCE,
 ) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
     """Load and prepare the probability matrix from the database.
 
@@ -113,24 +144,37 @@ def load_probability_matrix(
         geo_filter += f" AND h.locality_id NOT IN ({exclude_placeholders})"
         params.extend(exclude_locality_ids)
 
+    # Species are stored as integer ids (see taxa table); filters translate
+    # names to ids up front so the big scan never touches strings.
     if target_species:
         species_placeholders = ", ".join("?" for _ in target_species)
-        species_filter = f"r.common_name IN ({species_placeholders})"
+        species_filter = (
+            "r.species_idx IN (SELECT species_idx FROM taxa "
+            f"WHERE common_name IN ({species_placeholders}))"
+        )
         params.extend(target_species)
     elif life_list_names:
         life_df = pd.DataFrame({"common_name": life_list_names})
         con.register("life_list_view", life_df)
-        species_filter = "r.common_name NOT IN (SELECT common_name FROM life_list_view)"
+        species_filter = (
+            "r.species_idx NOT IN (SELECT t.species_idx FROM taxa t "
+            "JOIN life_list_view l ON t.common_name = l.common_name)"
+        )
     else:
         species_filter = "1=1"
+
+    detection_prob = wilson_lower_bound_sql("r.k", "r.n", confidence_to_z(confidence))
 
     # Cap hotspots to prevent memory/timeout issues on broad queries.
     # Keep only the most-observed hotspots when the candidate set is too large.
     MAX_HOTSPOTS = 5000
 
+    # hotspot_idx is assigned in geographic order and detection_counts is
+    # sorted by (day_of_year, hotspot_idx), so a regional candidate set covers
+    # a narrow hotspot_idx range and the scan skips most row groups.
     query = f"""
     WITH candidate_hotspots AS (
-        SELECT h.locality_id
+        SELECT h.hotspot_idx
         FROM hotspots h
         WHERE {geo_filter}
         ORDER BY h.total_checklists DESC
@@ -138,28 +182,29 @@ def load_probability_matrix(
     ),
     filtered_freq AS (
         SELECT
-            r.locality_id,
-            r.common_name,
-            MAX(GREATEST(r.wilson_lower_bound, 0)) AS detection_prob
-        FROM rolling_wilson_score r
+            r.hotspot_idx,
+            r.species_idx,
+            MAX(GREATEST({detection_prob}, 0)) AS detection_prob
+        FROM detection_counts r
         WHERE r.day_of_year IN ({day_list})
           AND {species_filter}
-          AND r.locality_id IN (SELECT locality_id FROM candidate_hotspots)
-        GROUP BY r.locality_id, r.common_name
+          AND r.hotspot_idx IN (SELECT hotspot_idx FROM candidate_hotspots)
+        GROUP BY r.hotspot_idx, r.species_idx
     )
     SELECT
-        f.locality_id,
+        h.locality_id,
         h.locality,
         h.latitude,
         h.longitude,
         h.county,
         h.state,
-        f.common_name,
+        t.common_name,
         f.detection_prob
     FROM filtered_freq f
-    JOIN hotspots h ON f.locality_id = h.locality_id
+    JOIN hotspots h ON f.hotspot_idx = h.hotspot_idx
+    JOIN taxa t ON f.species_idx = t.species_idx
     WHERE f.detection_prob > 0
-    ORDER BY f.locality_id, f.common_name
+    ORDER BY h.locality_id, t.common_name
     """
 
     df = con.execute(query, params).fetchdf()
@@ -172,22 +217,20 @@ def load_probability_matrix(
         empty_info = pd.DataFrame(columns=empty_columns)
         return empty_info, np.empty((0, 0)), []
 
-    pivot = df.pivot_table(
-        index="locality_id",
-        columns="common_name",
-        values="detection_prob",
-        fill_value=0.0,
-    )
-
-    species_list = list(pivot.columns)
-    prob_matrix = pivot.values.astype(np.float64)
+    # Dense (hotspot x species) matrix. Rows come back sorted by locality_id
+    # and (locality_id, common_name) is unique, so scatter straight into numpy
+    # rather than going through pivot_table.
+    row_codes, _ = pd.factorize(df["locality_id"], sort=True)
+    col_codes, species_names = pd.factorize(df["common_name"], sort=True)
+    species_list = list(species_names)
+    prob_matrix = np.zeros((row_codes.max() + 1, len(species_list)), dtype=np.float64)
+    prob_matrix[row_codes, col_codes] = df["detection_prob"].to_numpy(dtype=np.float64)
 
     hotspot_info = (
         df[["locality_id", "locality", "latitude", "longitude", "county", "state"]]
         .drop_duplicates(subset="locality_id")
-        .set_index("locality_id")
-        .loc[pivot.index]
-        .reset_index()
+        .sort_values("locality_id")
+        .reset_index(drop=True)
     )
 
     return hotspot_info, prob_matrix, species_list
@@ -233,7 +276,7 @@ def greedy_optimize(
 
 
 def optimize_hotspots(
-    db_path: str,
+    db: str | duckdb.DuckDBPyConnection,
     life_list_names: list[str],
     start_date: date,
     end_date: date,
@@ -244,8 +287,13 @@ def optimize_hotspots(
     locality_ids: list[int] | None = None,
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
+    confidence: int = DEFAULT_CONFIDENCE,
 ) -> OptimizationResult:
-    """Main entry point for the hotspot optimizer."""
+    """Main entry point for the hotspot optimizer.
+
+    `db` is either a database path (opened read-only for this call) or an
+    existing connection, which is used as-is and left open.
+    """
     days_of_year = date_range_to_days_of_year(start_date, end_date)
 
     geo_parts = []
@@ -257,16 +305,18 @@ def optimize_hotspots(
         geo_parts.append(country)
     geo_description = ", ".join(geo_parts) if geo_parts else "All areas"
 
-    con = duckdb.connect(db_path, read_only=True)
+    owns_con = isinstance(db, str)
+    con = duckdb.connect(db, read_only=True) if isinstance(db, str) else db
     try:
         hotspot_info, prob_matrix, species_list = load_probability_matrix(
             con, days_of_year, life_list_names,
             state_counties=state_counties, states=states, country=country,
             locality_ids=locality_ids, target_species=target_species,
-            exclude_locality_ids=exclude_locality_ids,
+            exclude_locality_ids=exclude_locality_ids, confidence=confidence,
         )
     finally:
-        con.close()
+        if owns_con:
+            con.close()
 
     if prob_matrix.size == 0:
         return OptimizationResult(

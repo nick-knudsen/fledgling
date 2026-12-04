@@ -303,6 +303,9 @@ function applySidebarFromTrip(trip) {
     // K
     document.getElementById("k-input").value = body.k || 5;
 
+    // Confidence (trips saved before this setting existed used 90%)
+    setConfidence(body.confidence || DEFAULT_CONFIDENCE);
+
     // File status hint for uploaded life list
     if (trip.searchParams.lifelistSource === "upload" && trip.lifeList?.length > 0) {
         const fileStatus = document.getElementById("file-status");
@@ -1500,6 +1503,7 @@ async function runOptimization() {
         start_date: getDateValue("start"),
         end_date: getDateValue("end"),
         k: parseInt(document.getElementById("k-input").value) || 5,
+        confidence: getConfidence(),
     };
     const kInput = document.getElementById("k-input");
     if (!kInput.value) kInput.value = 5;
@@ -2131,6 +2135,7 @@ async function selectHotspotFromSearch(summary) {
         locality_id: summary.locality_id,
         start_date: getDateValue("start"),
         end_date: getDateValue("end"),
+        confidence: getConfidence(),
     };
 
     if (targetMode === "search" && selectedSpeciesList.length > 0) {
@@ -2552,6 +2557,41 @@ function toggleHotspotBody(localityId, scroll) {
         card.scrollIntoView({ behavior: "smooth", block: "start" });
     }
 }
+
+// Confidence level for detection probabilities (Wilson lower bound).
+// Remembered per browser; saved trips carry their own value in the request body.
+const DEFAULT_CONFIDENCE = 90;
+const CONFIDENCE_STORAGE_KEY = "confidence";
+
+function getConfidence() {
+    return parseInt(document.getElementById("confidence-select").value) || DEFAULT_CONFIDENCE;
+}
+
+function setConfidence(value) {
+    const select = document.getElementById("confidence-select");
+    select.value = String(value);
+    if (!select.value) select.value = String(DEFAULT_CONFIDENCE); // unknown value
+}
+
+try {
+    setConfidence(localStorage.getItem(CONFIDENCE_STORAGE_KEY) || DEFAULT_CONFIDENCE);
+} catch { /* storage unavailable: keep the default */ }
+document.getElementById("confidence-select").addEventListener("change", () => {
+    try { localStorage.setItem(CONFIDENCE_STORAGE_KEY, String(getConfidence())); } catch { /* ignore */ }
+});
+
+// Data citation: the EBD release comes from the database the server is using,
+// so it stays correct across yearly rebuilds. Falls back to the static text.
+fetch("/api/dataset-info")
+    .then(r => r.ok ? r.json() : {})
+    .then(info => {
+        const m = /^rel([A-Z][a-z]{2})-(\d{4})$/.exec(info.release || "");
+        if (!m) return;
+        const text = `eBird Basic Dataset. Version: EBD_${info.release}. ` +
+            `Cornell Lab of Ornithology, Ithaca, New York. ${m[1]} ${m[2]}.`;
+        document.querySelectorAll(".ebd-citation").forEach(el => { el.textContent = text; });
+    })
+    .catch(() => {});
 
 // Species search autocomplete
 let allSpecies = []; // loaded from API
