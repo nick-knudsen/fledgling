@@ -327,8 +327,12 @@ def test_split_moves_own_partitions_without_rewriting(pipeline_env, monkeypatch)
     ).fetchall()
     written = []
     real_copy = ep._copy_partitioned
-    monkeypatch.setattr(ep, "_copy_partitioned",
-                        lambda *a, **k: (written.append(a[2]), real_copy(*a, **k)))
+
+    def recording_copy(*args, **kwargs):
+        written.append(args[2])
+        real_copy(*args, **kwargs)
+
+    monkeypatch.setattr(ep, "_copy_partitioned", recording_copy)
 
     regions = ep.split_world_file(world, "1GB")
 

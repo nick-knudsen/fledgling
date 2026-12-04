@@ -30,6 +30,7 @@ from pathlib import Path
 import duckdb
 import numpy as np
 import osmium
+from country_grid import country_at, load_country_grid
 from numba import njit
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
@@ -60,17 +61,25 @@ SURFACE_CAPS = {
 BAD_ACCESS = {"no", "private", "agricultural", "forestry", "delivery"}
 # Per-piece road class ids recorded in the build artifacts (index into this
 # list). "service_slow" = parking aisles/driveways (half the service speed).
-CLASSES = [*SPEEDS, "service_slow", "ferry"]
+# "foot_ferry" = passenger ferries (no cars): the drive ends at the landing.
+CLASSES = [*SPEEDS, "service_slow", "ferry", "foot_ferry"]
 CLASS_ID = {c: i for i, c in enumerate(CLASSES)}
-FERRY_DEFAULT_KMH = 5.0
+# Ferries without a duration tag (mostly short crossings; median 1-2 km). Tagged
+# North American and Oceanian ferries average 14-18 km/h door to door.
+FERRY_DEFAULT_KMH = 15.0
+# Slowest believable tagged crossing. ~2% of tagged ferries imply less (e.g.
+# 1800 min for 20km - a day trip's whole schedule, or a typo); their duration
+# is capped at their length at this speed.
+FERRY_MIN_KMH = 3.0
 # Ferries have schedules we don't model; add a fixed boarding/wait time per
 # crossing so a ferry doesn't look like a bridge.
 FERRY_WAIT_S = 20 * 60
 # Strongly connected road components smaller than this are excluded from
 # snapping (private estates, mis-tagged fragments, unconnected islands).
 MIN_COMPONENT_NODES = 200
-# Hotspots further than this from any road keep no precomputed position.
-MAX_HOTSPOT_SNAP_M = 5_000.0
+# Hotspots up to this far (straight line) from a road or passenger-ferry landing
+# get an access point there; the app reports the remaining distance.
+MAX_HOTSPOT_SNAP_M = 20_000.0
 SNAP_CELL_DEG = 0.05
 EARTH_RADIUS_M = 6_371_000.0
 BATCH_WAYS = 200_000
@@ -105,26 +114,66 @@ def parse_duration_s(v: str | None) -> float | None:
 
 def default_model() -> dict:
     return {"speeds_kmh": dict(SPEEDS), "maxspeed_factor": dict(MAXSPEED_FACTOR),
-            "surface_caps_kmh": dict(SURFACE_CAPS)}
+            "surface_caps_kmh": dict(SURFACE_CAPS),
+            # Ferry crossing speed when the way has no duration tag, by ferry
+            # class. (Every crossing also costs the fixed FERRY_WAIT_S.)
+            "ferry_kmh": {"ferry": FERRY_DEFAULT_KMH, "foot_ferry": FERRY_DEFAULT_KMH}}
 
 
-def _model_tables(model: dict) -> tuple[np.ndarray, np.ndarray]:
-    """Per-class-id (default speed, maxspeed factor). ``maxspeed_factor`` is a
-    number or a {class: factor} dict with an optional "default" entry."""
+# A model may also vary by country: "groups" maps a group name to overrides of
+# "speeds_kmh" / "maxspeed_factor" / "ferry_kmh", and
+# "country_groups" maps ISO 3166-1 alpha-2 codes to a group. Countries not
+# listed use the base model.
+def group_model(model: dict, group: str) -> dict:
+    """The base model with ``group``'s overrides applied."""
+    over = model.get("groups", {}).get(group, {})
+    f = model["maxspeed_factor"]
+    gf = over.get("maxspeed_factor")
+    if isinstance(gf, int | float):
+        factor: float | dict = gf
+    else:
+        base = dict(f) if isinstance(f, dict) else {"default": f}
+        factor = {**base, **(gf or {})}
+    return {"speeds_kmh": {**model["speeds_kmh"], **over.get("speeds_kmh", {})},
+            "maxspeed_factor": factor,
+            "surface_caps_kmh": dict(model.get("surface_caps_kmh", SURFACE_CAPS)),
+            "ferry_kmh": {**model.get("ferry_kmh", {}), **over.get("ferry_kmh", {})}}
+
+
+def _class_tables(model: dict) -> tuple[np.ndarray, np.ndarray]:
     speeds = model["speeds_kmh"]
     f = model["maxspeed_factor"]
+    ferry_kmh = model.get("ferry_kmh", {})
     default = np.ones(len(CLASSES))
     factor = np.ones(len(CLASSES))
     for i, c in enumerate(CLASSES):
         base = "service" if c == "service_slow" else c
-        default[i] = speeds.get(base, 1.0)
+        if c in ("ferry", "foot_ferry"):
+            default[i] = ferry_kmh.get(c, FERRY_DEFAULT_KMH)
+        else:
+            default[i] = speeds.get(base, 1.0)
         factor[i] = f.get(base, f.get("default", 1.0)) if isinstance(f, dict) else f
     return default, factor
 
 
-def _speed(cls: int, maxspeed: float, cap: float, tables) -> float:
-    default, factor = tables
-    v = maxspeed * factor[cls] if maxspeed > 0 else default[cls]
+def _model_tables(model: dict, countries: list[str] | None = None
+                  ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(default speed, maxspeed factor), each [group, class id], and the group
+    of each country index in ``countries`` (group 0 = the base model)."""
+    names = list(model.get("groups", {}))
+    tables = [_class_tables(model)] + [_class_tables(group_model(model, g)) for g in names]
+    default = np.stack([t[0] for t in tables])
+    factor = np.stack([t[1] for t in tables])
+    country_group = np.zeros(max(len(countries or []), 1), np.int64)
+    for code, g in model.get("country_groups", {}).items():
+        if countries and code in countries:
+            country_group[countries.index(code)] = names.index(g) + 1
+    return default, factor, country_group
+
+
+def _speed(cls: int, maxspeed: float, cap: float, tables, group: int = 0) -> float:
+    default, factor = tables[0], tables[1]
+    v = maxspeed * factor[group, cls] if maxspeed > 0 else default[group, cls]
     if cls == CLASS_ID["service_slow"]:
         v *= 0.5
     if cap > 0:
@@ -132,28 +181,43 @@ def _speed(cls: int, maxspeed: float, cap: float, tables) -> float:
     return max(float(v), 1.0)
 
 
-def piece_speeds(cls: np.ndarray, maxspeed: np.ndarray, cap: np.ndarray, model: dict) -> np.ndarray:
-    """Vectorised ``_speed``: km/h for each road piece from its class id, tagged
-    maxspeed (0 if none) and surface cap (0 if none). Used to reweight a built
-    graph under a different speed model."""
-    default, factor = _model_tables(model)
-    v = np.where(maxspeed > 0, maxspeed * factor[cls], default[cls])
+def _speeds(cls, maxspeed, cap, tables, group) -> np.ndarray:
+    default, factor = tables[0], tables[1]
+    v = np.where(maxspeed > 0, maxspeed * factor[group, cls], default[group, cls])
     v = np.where(cls == CLASS_ID["service_slow"], v * 0.5, v)
     v = np.where(cap > 0, np.minimum(v, cap), v)
     return np.maximum(v, 1.0)
+
+
+def piece_speeds(cls: np.ndarray, maxspeed: np.ndarray, cap: np.ndarray, model: dict,
+                 country: np.ndarray | None = None,
+                 countries: list[str] | None = None) -> np.ndarray:
+    """Vectorised ``_speed``: km/h for each road piece from its class id, tagged
+    maxspeed (0 if none), surface cap (0 if none) and country index into
+    ``countries`` (the build's country list; omit for a single-model graph).
+    Used to reweight a built graph under a different speed model."""
+    tables = _model_tables(model, countries)
+    group = tables[2][country] if country is not None and countries else 0
+    return _speeds(cls, maxspeed, cap, tables, group)
 
 
 def classify(tags) -> tuple[float, int, float, int, float, float] | None:
     """(speed km/h, oneway -1/0/1, ferry duration s or -1 if not a ferry/no tag,
     class id, tagged maxspeed km/h or 0, surface cap km/h or 0) or None."""
     access = tags.get("motor_vehicle") or tags.get("motorcar") or tags.get("access")
+    if tags.get("route") == "ferry":
+        if tags.get("access") in BAD_ACCESS:
+            return None  # private ferry
+        dur = parse_duration_s(tags.get("duration"))
+        # No cars aboard: still usable, but the drive ends at the far landing.
+        # Untagged ferries count as car ferries (as in OSRM); foot=yes without
+        # any vehicle allowed is a passenger ferry.
+        vehicles = {tags.get(k) for k in ("motor_vehicle", "motorcar", "motorcycle", "hgv")}
+        foot = access in BAD_ACCESS or (tags.get("foot") == "yes" and "yes" not in vehicles)
+        cls = CLASS_ID["foot_ferry" if foot else "ferry"]
+        return (FERRY_DEFAULT_KMH, 0, dur if dur is not None else 0.0, cls, 0.0, 0.0)
     if access in BAD_ACCESS:
         return None
-    if tags.get("route") == "ferry":
-        if tags.get("motor_vehicle") == "no" or tags.get("motorcar") == "no":
-            return None
-        dur = parse_duration_s(tags.get("duration"))
-        return (FERRY_DEFAULT_KMH, 0, dur if dur is not None else 0.0, CLASS_ID["ferry"], 0.0, 0.0)
     hw = tags.get("highway")
     if hw not in SPEEDS or tags.get("area") == "yes":
         return None
@@ -180,13 +244,17 @@ def classify(tags) -> tuple[float, int, float, int, float, float] | None:
 
 
 _TABLES = _model_tables(default_model())
+# (codes, grid) from country_grid.load_country_grid when the build has a
+# country boundary file; otherwise every road gets country index 0.
+_COUNTRIES: tuple[list[str], np.ndarray] | None = None
 
 
 def iter_way_batches(pbf: str, with_locations: bool):
     """Yield batches of classified ways as flat arrays.
 
     Each batch: (ids int64, lat f64, lon f64, offsets int64, speed f64,
-    oneway int8, ferry_dur f64, class u8, maxspeed f32, cap f32) where way i
+    oneway int8, ferry_dur f64, class u8, maxspeed f32, cap f32, country u16)
+    where way i
     spans ids[offsets[i]:offsets[i+1]].
     Nodes with no location are dropped; ways left with < 2 nodes are skipped.
     """
@@ -237,12 +305,22 @@ def iter_way_batches(pbf: str, with_locations: bool):
 
 
 def _batch(ids, lats, lons, offsets, speed, oneway, ferry, cls, maxsp, cap):
-    return (
-        np.array(ids, np.int64), np.array(lats, np.float64), np.array(lons, np.float64),
-        np.array(offsets, np.int64), np.array(speed, np.float64),
-        np.array(oneway, np.int8), np.array(ferry, np.float64),
-        np.array(cls, np.uint8), np.array(maxsp, np.float32), np.array(cap, np.float32),
-    )
+    ids_a, lat_a, lon_a = (np.array(ids, np.int64), np.array(lats, np.float64),
+                           np.array(lons, np.float64))
+    off_a, speed_a = np.array(offsets, np.int64), np.array(speed, np.float64)
+    cls_a, ms_a, cap_a = (np.array(cls, np.uint8), np.array(maxsp, np.float32),
+                          np.array(cap, np.float32))
+    if _COUNTRIES is None:
+        country = np.zeros(len(speed_a), np.uint16)
+    else:
+        # A way's country is that of its first node.
+        country = country_at(_COUNTRIES[1], lat_a[off_a[:-1]], lon_a[off_a[:-1]])
+    group = _TABLES[2][country] if _COUNTRIES is not None else np.zeros(len(speed_a), np.int64)
+    is_ferry = (cls_a == CLASS_ID["ferry"]) | (cls_a == CLASS_ID["foot_ferry"])
+    redo = (group > 0) | is_ferry  # group 0 roads already have classify's speed
+    speed_a[redo] = _speeds(cls_a[redo], ms_a[redo], cap_a[redo], _TABLES, group[redo])
+    return (ids_a, lat_a, lon_a, off_a, speed_a, np.array(oneway, np.int8),
+            np.array(ferry, np.float64), cls_a, ms_a, cap_a, country)
 
 
 # --- Pass 1: intersection bitmaps -------------------------------------------
@@ -290,8 +368,8 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
 
     Returns per-piece arrays (u_osm, v_osm, seconds, oneway, is_ferry,
     u_lat, u_lon, v_lat, v_lon), per-point arrays (piece index, seconds from
-    piece start, lat, lon) for every shape point on non-ferry pieces, and each
-    piece's way index within the batch. Ways tagged
+    piece start, lat, lon) for every shape point on non-ferry pieces, each
+    piece's way index within the batch, and each piece's length in metres. Ways tagged
     oneway=-1 are reversed so every piece permits travel u -> v.
     """
     n_ways = offsets.shape[0] - 1
@@ -303,6 +381,7 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
     p_ferry = np.empty(n_pts, np.bool_)
     p_coords = np.empty((n_pts, 4), np.float64)
     p_way = np.empty(n_pts, np.int32)
+    p_len = np.empty(n_pts, np.float64)
     # Intersection points are emitted once per adjacent piece, so output
     # points <= n_pts + n_pieces <= 2 * n_pts.
     pt_piece = np.full(2 * n_pts, -1, np.int64)
@@ -326,11 +405,14 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
             wlat[j] = lat[src]
             wlon[j] = lon[src]
         cum = np.zeros(k, np.float64)
+        cum_m = np.zeros(k, np.float64)
         mps = speed[w] / 3.6
         for j in range(1, k):
-            cum[j] = cum[j - 1] + _haversine_m(wlat[j - 1], wlon[j - 1], wlat[j], wlon[j]) / mps
+            cum_m[j] = cum_m[j - 1] + _haversine_m(wlat[j - 1], wlon[j - 1], wlat[j], wlon[j])
+            cum[j] = cum_m[j] / mps
         if is_ferry and ferry_dur[w] > 0 and cum[k - 1] > 0:
-            scale = ferry_dur[w] / cum[k - 1]
+            dur = min(ferry_dur[w], cum_m[k - 1] / (FERRY_MIN_KMH / 3.6))
+            scale = dur / cum[k - 1]
             for j in range(k):
                 cum[j] *= scale
         start = 0
@@ -345,6 +427,7 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
             p_ow[n_pieces] = 1 if oneway[w] != 0 else 0
             p_ferry[n_pieces] = is_ferry
             p_way[n_pieces] = w
+            p_len[n_pieces] = cum_m[j] - cum_m[start]
             p_coords[n_pieces, 0] = wlat[start]
             p_coords[n_pieces, 1] = wlon[start]
             p_coords[n_pieces, 2] = wlat[j]
@@ -361,7 +444,7 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
     return (p_u[:n_pieces], p_v[:n_pieces], p_t[:n_pieces], p_ow[:n_pieces],
             p_ferry[:n_pieces], p_coords[:n_pieces],
             pt_piece[:n_out_pts], pt_t[:n_out_pts], pt_lat[:n_out_pts], pt_lon[:n_out_pts],
-            p_way[:n_pieces])
+            p_way[:n_pieces], p_len[:n_pieces])
 
 
 def _xyz(lat, lon):
@@ -384,12 +467,152 @@ def _morton(qy, qx):
     return out
 
 
+def _csr_edges(eu, ev, ew, ef, n):
+    """Sort directed edges by (source, target), keep the fastest of any
+    duplicates, drop self-loops; returns them plus the CSR row offsets."""
+    keep = eu != ev
+    eu, ev, ew, ef = eu[keep], ev[keep], ew[keep], ef[keep]
+    o = np.lexsort((ew, ev, eu))
+    eu, ev, ew, ef = eu[o], ev[o], ew[o], ef[o]
+    first = np.ones(len(eu), bool)
+    first[1:] = (eu[1:] != eu[:-1]) | (ev[1:] != ev[:-1])
+    eu, ev, ew, ef = eu[first], ev[first], ew[first], ef[first]
+    indptr = np.zeros(n + 1, np.int64)
+    np.add.at(indptr, eu.astype(np.int64) + 1, 1)
+    return eu, ev, ew, ef, np.cumsum(indptr)
+
+
+def directed_edges(pu, pv, t, oneway, ferry, foot, landing_of):
+    """Every piece as directed edges: (u, v, seconds, is_ferry).
+
+    ``t`` is the travel time without any ferry wait. Passenger ferries (``foot``)
+    lead to the far end's landing node rather than its road node, and also run
+    landing -> landing, so someone who arrived on foot can take the next
+    passenger ferry on (multi-stop routes, or one route split into segments at
+    a junction in the water). FERRY_WAIT_S is charged on boarding from the
+    road network - ferry edges leaving a node that has roads - so a chain of
+    segments pays it once. (Walking links to piers off the network carry it.)
+    """
+    n_road = len(landing_of)
+    on_road = np.zeros(n_road, bool)
+    on_road[pu[~ferry]] = True
+    on_road[pv[~ferry]] = True
+    two = oneway == 0
+    road = ~foot
+    us, vs, ts, fs = [], [], [], []
+
+    def add(u, v, board, tt, f):
+        us.append(u)
+        vs.append(v)
+        ts.append((tt + np.where(f & on_road[board], FERRY_WAIT_S, 0.0)).astype(np.float32))
+        fs.append(f.astype(np.uint8))
+
+    add(pu[road], pv[road], pu[road], t[road], ferry[road])
+    add(pv[road & two], pu[road & two], pv[road & two], t[road & two], ferry[road & two])
+    fu, fv, ft, f2 = pu[foot], pv[foot], t[foot], two[foot]
+    for a, b, tt in ((fu, fv, ft), (fv[f2], fu[f2], ft[f2])):
+        ones = np.ones(len(a), bool)
+        add(a, landing_of[b], a, tt, ones)
+        add(landing_of[a], landing_of[b], a, tt, ones)
+    return (np.concatenate(us), np.concatenate(vs), np.concatenate(ts), np.concatenate(fs))
+
+
+def _rss_gb() -> str:
+    """Current and peak resident memory of this process, for the build log."""
+    fields = {}
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith(("VmRSS", "VmHWM")):
+                k, v = line.split(":")
+                fields[k] = int(v.split()[0]) / 1e6
+    return f"{fields.get('VmRSS', 0):.1f}GB, peak {fields.get('VmHWM', 0):.1f}GB"
+
+
+def _gather(chunks: list[list], i: int) -> np.ndarray:
+    """Concatenate field i across batches, freeing each batch's copy as we go."""
+    out = np.concatenate([c[i] for c in chunks])
+    for c in chunks:
+        c[i] = None
+    return out
+
+
+@njit(cache=True)
+def _landmasses(n, eu, ev, ef):
+    """Weakly connected components over non-ferry edges (union-find); each
+    node's label is its component's root node."""
+    parent = np.arange(n, dtype=np.int32)
+    for i in range(eu.shape[0]):
+        if ef[i]:
+            continue
+        a, b = eu[i], ev[i]
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        while parent[b] != b:
+            parent[b] = parent[parent[b]]
+            b = parent[b]
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+    for v in range(n):
+        r = v
+        while parent[r] != r:
+            r = parent[r]
+        parent[v] = r
+    return parent
+
+
+WALK_LINK_MAX_M = 2_000.0
+WALK_KMH = 5.0
+
+
+def _walk_links(targets, node_lat, node_lon, snap_nodes, cell_start, lat0, lon0, n_rows, n_cols):
+    """(road node, target, walking seconds) linking each target node from the
+    nearest snap-eligible node within ``WALK_LINK_MAX_M``."""
+    us, vs, ts = [], [], []
+    for x in targets:
+        lat, lon = float(node_lat[x]), float(node_lon[x])
+        r0 = int((lat - lat0) / SNAP_CELL_DEG)
+        c0 = int((lon - lon0) / SNAP_CELL_DEG)
+        cand = [snap_nodes[cell_start[r * n_cols + c]:cell_start[r * n_cols + c + 1]]
+                for r in range(max(r0 - 1, 0), min(r0 + 2, n_rows))
+                for c in range(max(c0 - 1, 0), min(c0 + 2, n_cols))]
+        nodes = np.concatenate(cand) if cand else np.zeros(0, np.int32)
+        if not len(nodes):
+            continue
+        d = _haversine_np(lat, lon, node_lat[nodes].astype(np.float64),
+                          node_lon[nodes].astype(np.float64))
+        k = int(np.argmin(d))
+        if d[k] <= WALK_LINK_MAX_M:
+            us.append(nodes[k])
+            vs.append(x)
+            ts.append(d[k] / (WALK_KMH / 3.6))
+    return (np.array(us, np.int32), np.array(vs, np.int32), np.array(ts, np.float32))
+
+
+def _haversine_np(lat1, lon1, lat2, lon2):
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    a = (np.sin((p2 - p1) / 2) ** 2
+         + np.cos(p1) * np.cos(p2) * np.sin(np.radians(lon2 - lon1) / 2) ** 2)
+    return 2 * EARTH_RADIUS_M * np.arcsin(np.sqrt(np.minimum(a, 1.0)))
+
+
 def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
-          min_component_nodes: int = MIN_COMPONENT_NODES) -> dict:
+          min_component_nodes: int = MIN_COMPONENT_NODES, model: dict | None = None,
+          countries_geojson: str | None = None) -> dict:
+    """``model`` overrides the default speed model (same shape as ``default_model()``,
+    optionally with per-country ``groups``). ``countries_geojson`` (Natural Earth
+    admin-0) gives each road a country, needed for a model with country groups."""
+    global _TABLES, _COUNTRIES
+    model = model or default_model()
+    if model.get("country_groups") and not countries_geojson:
+        raise ValueError("a model with country_groups needs countries_geojson")
+    _COUNTRIES = load_country_grid(countries_geojson) if countries_geojson else None
+    codes = _COUNTRIES[0] if _COUNTRIES else None
+    _TABLES = _model_tables(model, codes)
     t0 = time.time()
 
     def log(msg: str) -> None:
-        print(f"[{time.time() - t0:7.1f}s] {msg}", flush=True)
+        print(f"[{time.time() - t0:7.1f}s] {msg}  ({_rss_gb()})", flush=True)
 
     # Write to a temp dir, then swap in, so a running app never sees a half-written graph.
     out = Path(out_dir)
@@ -412,14 +635,21 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     log(f"pass 1: {n_ways:,} drivable ways")
 
     # Pass 2
-    chunks: list[tuple] = []
+    chunks: list[list] = []
     piece_base = 0
-    for ids, lat, lon, offsets, speed, oneway, ferry, *_ in iter_way_batches(pbf, with_locations):
+    for (ids, lat, lon, offsets, speed, oneway, ferry,
+         w_cls, *_) in iter_way_batches(pbf, with_locations):
         multi = _ensure_size(multi, int(ids.max()))
-        p_u, p_v, p_t, p_ow, p_ferry, p_coords, *_ = _cut_ways(
-            ids, lat, lon, offsets, speed, oneway, ferry, multi)
-        chunks.append((p_u, p_v, p_t.astype(np.float32), p_ow, p_ferry,
-                       p_coords.astype(np.float32)))
+        cut = _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry, multi)
+        p_u, p_v, p_t, p_ow, p_ferry, p_coords = cut[:6]
+        p_way = cut[10]
+        p_foot = w_cls[p_way] == CLASS_ID["foot_ferry"]
+        # Copies, not views: _cut_ways' outputs are slices of per-node scratch
+        # arrays several times longer than the piece count, and a view keeps
+        # the whole scratch array alive (GBs over a continent).
+        chunks.append([p_u.copy(), p_v.copy(), p_t.astype(np.float32), p_ow.copy(),
+                       p_ferry.copy(), p_coords.astype(np.float32), p_foot])
+        del cut
         piece_base += len(p_u)
     # Pass 3 cuts the ways again and needs the bitmap; park it on disk meanwhile
     # rather than holding it through assembly (the build's memory peak).
@@ -427,21 +657,25 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     del multi
     log(f"pass 2: {piece_base:,} road pieces")
 
-    p_u = np.concatenate([c[0] for c in chunks])
-    p_v = np.concatenate([c[1] for c in chunks])
-    p_t = np.concatenate([c[2] for c in chunks])
-    p_ow = np.concatenate([c[3] for c in chunks])
-    p_ferry = np.concatenate([c[4] for c in chunks])
-    p_coords = np.concatenate([c[5] for c in chunks])
+    p_u, p_v, p_t, p_ow, p_ferry, p_coords, p_foot = (_gather(chunks, i) for i in range(7))
     del chunks
-    p_t[p_ferry] += FERRY_WAIT_S
 
     # OSM ids -> dense node ids, with coordinates
-    node_osm, inv = np.unique(np.concatenate([p_u, p_v]), return_inverse=True)
+    # (Sorted in place and looked up by binary search, rather than
+    # np.unique(return_inverse=True), whose temporaries add ~5GB at continent
+    # scale - this is the build's memory peak.)
+    node_osm = np.concatenate([p_u, p_v])
+    node_osm.sort()
+    first = np.ones(len(node_osm), bool)
+    first[1:] = node_osm[1:] != node_osm[:-1]
+    node_osm = node_osm[first]
+    del first
     n = len(node_osm)
-    pu = inv[: len(p_u)].astype(np.int32)
-    pv = inv[len(p_u):].astype(np.int32)
-    del inv, p_u, p_v
+    pu = np.searchsorted(node_osm, p_u).astype(np.int32)
+    del p_u
+    pv = np.searchsorted(node_osm, p_v).astype(np.int32)
+    del p_v
+    log("dense node ids")
     node_lat = np.empty(n, np.float32)
     node_lon = np.empty(n, np.float32)
     node_lat[pu], node_lon[pu] = p_coords[:, 0], p_coords[:, 1]
@@ -460,22 +694,23 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     pu, pv = rank[pu], rank[pv]
     del order, rank, qy, qx
 
+    # Passenger-ferry landings: each end of a passenger ferry gets an extra
+    # node at the same place whose only edges out are onward passenger
+    # ferries. The ferry leads to the landing, not the road network there, so
+    # a search can reach the landing (and the island hotspots attached to it)
+    # but can't drive on - there's no car on the far side.
+    n_road = n
+    land_at = np.unique(np.concatenate([pu[p_foot], pv[p_foot]]))
+    landing_of = np.full(n_road, -1, np.int32)
+    landing_of[land_at] = n_road + np.arange(len(land_at), dtype=np.int32)
+    n = n_road + len(land_at)
+    node_lat = np.concatenate([node_lat, node_lat[land_at]])
+    node_lon = np.concatenate([node_lon, node_lon[land_at]])
+    node_osm = np.concatenate([node_osm, -node_osm[land_at]])  # negative = landing
+
     # Directed edges, deduplicated (keep fastest), no self-loops
-    two_way = p_ow == 0
-    eu = np.concatenate([pu, pv[two_way]])
-    ev = np.concatenate([pv, pu[two_way]])
-    ew = np.concatenate([p_t, p_t[two_way]])
-    keep = eu != ev
-    eu, ev, ew = eu[keep], ev[keep], ew[keep]
-    o = np.lexsort((ew, ev, eu))
-    eu, ev, ew = eu[o], ev[o], ew[o]
-    first = np.ones(len(eu), bool)
-    first[1:] = (eu[1:] != eu[:-1]) | (ev[1:] != ev[:-1])
-    eu, ev, ew = eu[first], ev[first], ew[first]
-    del o, first, keep
-    indptr = np.zeros(n + 1, np.int64)
-    np.add.at(indptr, eu.astype(np.int64) + 1, 1)
-    indptr = np.cumsum(indptr)
+    eu, ev, ew, ef = directed_edges(pu, pv, p_t, p_ow, p_ferry, p_foot, landing_of)
+    eu, ev, ew, ef, indptr = _csr_edges(eu, ev, ew, ef, n)
     log(f"graph: {n:,} nodes, {len(eu):,} directed edges")
 
     # Snap eligibility: nodes in reasonably large strongly connected components
@@ -484,6 +719,7 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     del g
     sizes = np.bincount(labels)
     eligible = sizes[labels] >= min_component_nodes
+    eligible[n_road:] = False  # landings: no car there, never snap an origin to one
     log(f"components: {len(sizes):,}; {eligible.sum():,} nodes eligible for snapping")
 
     lat0 = math.floor(float(node_lat.min())) - 1
@@ -496,12 +732,45 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     cell = rows * n_cols + cols
     o = np.argsort(cell, kind="stable")
     snap_nodes, cell = snap_nodes[o], cell[o]
-    cell_start = np.searchsorted(cell, np.arange(n_rows * n_cols + 1)).astype(np.int64)
+    # int32 halves the planet grid (~26M cells); offsets index snap_nodes (< 2^31).
+    cell_start = np.searchsorted(cell, np.arange(n_rows * n_cols + 1)).astype(np.int32)
+
+    # Ferries often start at a pier or footpath rather than on a drivable road,
+    # which would leave them unreachable. Link each ferry terminal that isn't on
+    # the main road network from the nearest road node within walking distance.
+    terminals = np.unique(np.concatenate([pu[p_ferry], pv[p_ferry]])).astype(np.int32)
+    loose = terminals[~eligible[terminals]]
+    conn_u, conn_v, conn_t = _walk_links(loose, node_lat, node_lon, snap_nodes, cell_start,
+                                         lat0, lon0, n_rows, n_cols)
+    conn_t = conn_t + np.float32(FERRY_WAIT_S)  # boarding at the end of the walk
+    if len(conn_u):
+        # A few hundred new edges: insert them in place (rows stay sorted by
+        # target) rather than re-sorting every edge, which would add GBs to
+        # the build's memory peak.
+        new_road = ~np.isin(conn_v, ev[np.isin(eu, conn_u)])  # skip existing pairs
+        conn_u, conn_v, conn_t = conn_u[new_road], conn_v[new_road], conn_t[new_road]
+        at = np.array([indptr[r] + np.searchsorted(ev[indptr[r]:indptr[r + 1]], x)
+                       for r, x in zip(conn_u, conn_v, strict=True)], np.int64)
+        o = np.lexsort((conn_v, conn_u, at))  # same insertion point: by row, then target
+        at, conn_u, conn_v, conn_t = at[o], conn_u[o], conn_v[o], conn_t[o]
+        eu, ev = np.insert(eu, at, conn_u), np.insert(ev, at, conn_v)
+        ew, ef = np.insert(ew, at, conn_t), np.insert(ef, at, 0)
+        row_len = np.diff(indptr)
+        np.add.at(row_len, conn_u.astype(np.int64), 1)
+        indptr = np.concatenate([[0], np.cumsum(row_len)])
+    log(f"ferries: {len(terminals):,} terminals, {len(land_at):,} passenger-only landings, "
+        f"{len(conn_u):,} walking links to terminals off the road network")
+    # Landmasses: nodes connected by road (or a walk to a pier), not by ferry.
+    # A hotspot only counts as on an island - reached through its ferry
+    # terminal - if that terminal is on a different landmass from its road.
+    landmass = _landmasses(n, eu, ev, ef)
 
     n_edges = len(eu)
     np.save(tmp / "indptr.npy", indptr)
     np.save(tmp / "indices.npy", ev.astype(np.int32))
     np.save(tmp / "weights.npy", ew.astype(np.float32))
+    np.save(tmp / "edge_ferry.npy", ef)
+    np.save(tmp / "landmass.npy", landmass.astype(np.int32))
     # Reversed graph (every edge flipped): a search from a destination over it
     # gives each node's drive time *to* that destination, respecting one-ways.
     # Needed for along-route search (detour = t(o->h) + t(h->d) - t(o->d)).
@@ -511,17 +780,27 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     np.save(tmp / "rev_indptr.npy", np.cumsum(rev_indptr))
     np.save(tmp / "rev_indices.npy", eu[ro].astype(np.int32))
     np.save(tmp / "rev_weights.npy", ew[ro].astype(np.float32))
-    del ro, rev_indptr, indptr, eu, ev, ew
+    del ro, rev_indptr, indptr, eu, ev, ew, ef
     np.save(tmp / "node_lat.npy", node_lat)
     np.save(tmp / "node_lon.npy", node_lon)
     np.save(tmp / "snap_nodes.npy", snap_nodes)
     np.save(tmp / "snap_cell_start.npy", cell_start)
+    np.save(tmp / "_node_osm.npy", node_osm)
+    # Pass 3 re-reads every way (GBs per batch at its peak); what it still
+    # needs per node is now on disk, so map it back from there instead of
+    # holding ~2GB more in memory at continent scale.
+    del snap_nodes, cell_start
+    node_lat = np.load(tmp / "node_lat.npy", mmap_mode="r")
+    node_lon = np.load(tmp / "node_lon.npy", mmap_mode="r")
+    node_osm = np.load(tmp / "_node_osm.npy", mmap_mode="r")
+    landmass = np.load(tmp / "landmass.npy", mmap_mode="r")
 
     # Pass 3: hotspot road positions - the nearest point on a usable piece
     # (both ends in a snap-eligible component, not a ferry). Done after the
     # component analysis so a hotspot whose very nearest road is an isolated
     # fragment (e.g. a park's internal drives) lands on the next road instead.
     piece_ok = eligible[pu] & eligible[pv] & ~p_ferry
+    del eligible
     con = duckdb.connect(db_path, read_only=True)
     try:
         hs = con.execute("SELECT locality_id, latitude, longitude FROM hotspots").fetchall()
@@ -543,16 +822,21 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     a_len = np.zeros(n_pieces, np.float32)
     multi = np.load(tmp / "_multi.npy")
     piece_base = 0
+    a_country = np.zeros(n_pieces, np.uint16)
+    a_ferry_s = np.full(n_pieces, -1.0, np.float32)
     for (ids, lat, lon, offsets, speed, oneway, ferry,
-         w_cls, w_maxspeed, w_cap) in iter_way_batches(pbf, with_locations):
+         w_cls, w_maxspeed, w_cap, w_country) in iter_way_batches(pbf, with_locations):
         cut = _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry, multi)
         n_batch_pieces = len(cut[0])
-        pt_piece, pt_t, pt_lat, pt_lon, p_way = cut[6:]
+        pt_piece, pt_t, pt_lat, pt_lon, p_way, p_len = cut[6:]
         sl = slice(piece_base, piece_base + n_batch_pieces)
         a_cls[sl] = w_cls[p_way]
         a_maxspeed[sl] = w_maxspeed[p_way]
         a_cap[sl] = w_cap[p_way]
-        a_len[sl] = np.where(cut[4], 0.0, cut[2] * speed[p_way] / 3.6)
+        a_country[sl] = w_country[p_way]
+        a_len[sl] = p_len
+        # Crossing time from the ferry's duration tag (-1: none, use ferry_kmh).
+        a_ferry_s[sl] = np.where(cut[4] & (ferry[p_way] > 0), cut[2], -1.0)
         del cut
         keep = piece_ok[pt_piece + piece_base]
         if keep.any():
@@ -570,19 +854,43 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     if piece_base != len(pu):
         raise RuntimeError(f"pass 3 cut {piece_base} pieces, pass 2 cut {len(pu)}")
 
-    has = best_piece >= 0
-    bp = best_piece[has]
+    # Nearest ferry terminal, the other kind of access point, for island
+    # hotspots. Without it, a hotspot on an island with no roads would attach
+    # to a road across the water.
+    land_node = np.full(len(hs_id), -1, np.int32)
+    land_d = np.full(len(hs_id), np.inf)
+    if len(terminals):
+        chord, near = cKDTree(_xyz(node_lat[terminals].astype(np.float64),
+                                   node_lon[terminals].astype(np.float64))).query(
+            hs_xyz, k=1, distance_upper_bound=max_chord, workers=-1)
+        found = np.isfinite(chord)
+        land_node[found] = terminals[near[found]]
+        land_d[found] = chord[found]
+
+    has_road = best_piece >= 0
+    has = has_road | (land_node >= 0)
+    bp = np.where(has_road, best_piece, 0)[has]
+    road = has_road[has]
     hs_out = {
         "locality_id": hs_id[has],
-        "u": pu[bp].astype(np.int32),
-        "v": pv[bp].astype(np.int32),
-        "tu": best_t[has].astype(np.float32),
-        "tv": (p_t[bp] - best_t[has]).clip(min=0).astype(np.float32),
-        "bwd": (p_ow[bp] == 0),
-        "snap_m": (best_d[has] * EARTH_RADIUS_M).astype(np.float32),
+        "u": np.where(road, pu[bp], -1).astype(np.int32),
+        "v": np.where(road, pv[bp], -1).astype(np.int32),
+        "tu": np.where(road, best_t[has], 0).astype(np.float32),
+        "tv": np.where(road, (p_t[bp] - best_t[has]).clip(min=0), 0).astype(np.float32),
+        "bwd": road & (p_ow[bp] == 0),
+        "snap_m": (best_d[has] * EARTH_RADIUS_M).astype(np.float32),  # inf if no road
+        "land": land_node[has],  # nearest ferry terminal, -1 if none
+        "land_sink": np.where(land_node[has] >= 0,
+                              landing_of[np.maximum(land_node[has], 0)], -1).astype(np.int32),
+        "land_m": (land_d[has] * EARTH_RADIUS_M).astype(np.float32),  # inf if none
+        # The terminal is on another landmass than the road (or there's no road).
+        "land_other_landmass": ~road | (landmass[np.maximum(land_node[has], 0)]
+                                        != landmass[pu[bp]]),
+        "road_landmass": np.where(road, landmass[pu[bp]], -1).astype(np.int32),
     }
-    log(f"pass 3: {has.sum():,} of {len(hs_id):,} hotspots snapped to a road within "
-        f"{MAX_HOTSPOT_SNAP_M / 1000:.0f} km")
+    log(f"pass 3: {has.sum():,} of {len(hs_id):,} hotspots within "
+        f"{MAX_HOTSPOT_SNAP_M / 1000:.0f} km of a road ({has_road.sum():,}) or "
+        f"ferry terminal ({(land_node >= 0).sum():,})")
     np.savez(tmp / "hotspots.npz", **hs_out)
 
     meta = {
@@ -593,10 +901,13 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
         "n_hotspots": int(has.sum()),
         "snap_grid": {"lat0": lat0, "lon0": lon0, "cell_deg": SNAP_CELL_DEG,
                       "n_rows": n_rows, "n_cols": n_cols},
-        "model": {**default_model(), "ferry_wait_s": FERRY_WAIT_S,
+        "model": {**model, "ferry_wait_s": FERRY_WAIT_S, "ferry_min_kmh": FERRY_MIN_KMH,
                   "min_component_nodes": min_component_nodes},
+        "countries_source": Path(countries_geojson).name if countries_geojson else None,
     }
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
+    # Not part of the graph. (node_osm stays readable: the mapping outlives the name.)
+    (tmp / "_node_osm.npy").unlink()
     if out.exists():
         shutil.rmtree(out)
     tmp.rename(out)
@@ -607,15 +918,22 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     artifacts = out.with_name(out.name + "-build-artifacts")
     artifacts.mkdir(parents=True, exist_ok=True)
     np.save(artifacts / "node_osm_ids.npy", node_osm)
+    del node_osm
     for name, arr in {"piece_u": pu, "piece_v": pv, "piece_oneway": p_ow, "piece_ferry": p_ferry,
                       "piece_t": p_t, "piece_len_m": a_len, "piece_class": a_cls,
-                      "piece_maxspeed": a_maxspeed, "piece_cap": a_cap}.items():
+                      "piece_maxspeed": a_maxspeed, "piece_cap": a_cap,
+                      "piece_country": a_country, "piece_ferry_s": a_ferry_s}.items():
         np.save(artifacts / f"{name}.npy", arr)
-    np.savez(artifacts / "hotspot_pieces.npz", locality_id=hs_id[has], piece=bp,
-             frac=(best_t[has] / np.maximum(p_t[bp], 1e-6)).astype(np.float32))
+    np.save(artifacts / "node_landing.npy", landing_of)  # road node -> its landing, or -1
+    # Walking links to ferry terminals (not road pieces; reweighting keeps them).
+    np.savez(artifacts / "walk_links.npz", u=conn_u, v=conn_v, t=conn_t)
+    # Rows align with hotspots.npz; piece -1 = no road position (landing only).
+    np.savez(artifacts / "hotspot_pieces.npz", locality_id=hs_id[has],
+             piece=np.where(road, bp, -1),
+             frac=np.where(road, best_t[has] / np.maximum(p_t[bp], 1e-6), 0).astype(np.float32))
     (artifacts / "meta.json").write_text(json.dumps(
         {"graph_built_at": meta["built_at"], "source_pbf": meta["source_pbf"],
-         "classes": CLASSES}, indent=2))
+         "classes": CLASSES, "countries": codes or [""]}, indent=2))
     log(f"wrote {out}")
     return meta
 
@@ -627,8 +945,17 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("out", help="output directory (replaced atomically)")
     ap.add_argument("--with-locations", action="store_true",
                     help="resolve node locations in-process (small extracts/tests only)")
+    ap.add_argument("--model", help="speed model JSON for this region (default: the built-in "
+                                    "North America calibration), e.g. scripts/drive_models/*.json")
+    ap.add_argument("--countries", help="Natural Earth admin-0 countries GeoJSON (needed for a "
+                                        "model with country groups; see country_grid.py)")
     args = ap.parse_args(argv)
-    build(args.pbf, args.db, args.out, with_locations=args.with_locations)
+    model = None
+    if args.model:
+        # A model file may give only some keys (e.g. just country groups).
+        model = {**default_model(), **json.loads(Path(args.model).read_text())}
+    build(args.pbf, args.db, args.out, with_locations=args.with_locations, model=model,
+          countries_geojson=args.countries)
 
 
 if __name__ == "__main__":

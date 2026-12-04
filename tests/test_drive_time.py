@@ -1,5 +1,6 @@
 """Drive-time graph: builder end-to-end on a tiny synthetic OSM file, plus the search kernel."""
 
+import json
 import math
 import sys
 from pathlib import Path
@@ -86,6 +87,11 @@ def _positions(g):
     return g.hotspot_positions(ids, lats, lons)
 
 
+def _secs(reach):
+    """Drive seconds per hotspot from ``reachable``, or None."""
+    return None if reach is None else reach.seconds
+
+
 def test_private_road_is_excluded_and_shape_points_are_not_nodes(graph):
     # Nodes: A, C, D (B is interior to way 10). Edges: A<->C, C->D.
     assert graph.n_nodes == 3
@@ -120,7 +126,7 @@ def test_reversed_graph_is_the_transpose(graph):
 
 def test_drive_times_from_a(graph):
     pos = _positions(graph)
-    t = graph.reachable(A[0], A[1], 3600, *pos)
+    t = _secs(graph.reachable(A[0], A[1], 3600, pos))
     a_c = _km(A, C) / RESIDENTIAL_KMH * 3600
     c_d = _km(C, D) / PRIMARY_50_KMH * 3600
     assert t[0] == pytest.approx(_km(A, B) / RESIDENTIAL_KMH * 3600, rel=0.02)  # half-way along A-C
@@ -130,27 +136,26 @@ def test_drive_times_from_a(graph):
 
 def test_oneway_and_private_road_make_d_a_dead_end(graph):
     pos = _positions(graph)
-    t = graph.reachable(D[0], D[1], 3600, *pos)
+    t = _secs(graph.reachable(D[0], D[1], 3600, pos))
     assert t[1] == pytest.approx(0, abs=1)
     assert math.isinf(t[0])  # can't leave D: C->D is one-way and D-A is private
 
 
 def test_time_limit_is_respected(graph):
     pos = _positions(graph)
-    t = graph.reachable(A[0], A[1], 150, *pos)  # B is ~115s away, D ~5.5 min
+    t = _secs(graph.reachable(A[0], A[1], 150, pos))  # B is ~115s away, D ~5.5 min
     assert np.isfinite(t[0]) and math.isinf(t[1])
 
 
 def test_origin_far_from_roads_returns_none(graph):
-    assert graph.reachable(46.0, -73.0, 3600, *_positions(graph)) is None
+    assert _secs(graph.reachable(46.0, -73.0, 3600, _positions(graph))) is None
 
 
-def test_repeated_queries_reset_scratch_state(graph):
+def test_repeated_queries_are_independent(graph):
     pos = _positions(graph)
-    first = graph.reachable(A[0], A[1], 3600, *pos)
-    graph.reachable(D[0], D[1], 3600, *pos)
-    np.testing.assert_allclose(graph.reachable(A[0], A[1], 3600, *pos), first)
-    assert np.isinf(graph._dist).all()
+    first = _secs(graph.reachable(A[0], A[1], 3600, pos))
+    _secs(graph.reachable(D[0], D[1], 3600, pos))
+    np.testing.assert_allclose(_secs(graph.reachable(A[0], A[1], 3600, pos)), first)
 
 
 def test_bounded_dijkstra_matches_scipy_on_random_graph():
@@ -177,12 +182,16 @@ def test_bounded_dijkstra_matches_scipy_on_random_graph():
     expected = scipy_csgraph.dijkstra(
         csr_matrix((w.astype(np.float64), indices, indptr), shape=(n, n)), indices=0, limit=400
     )
-    dist = np.full(n, np.inf, np.float32)
-    touched, n_touched = drive_time.bounded_dijkstra(
-        indptr, indices, w, 0, np.float32(400), dist, np.empty(4, np.int32)
-    )
-    np.testing.assert_allclose(dist, expected, rtol=1e-4)
-    assert n_touched == np.isfinite(expected).sum()
+    dist = np.zeros(n, np.float32)
+    ferry = np.zeros(n, np.uint8)
+    edge_ferry = (rng.random(len(w)) < 0.1).astype(np.uint8)
+    n_reached = drive_time.bounded_dijkstra(indptr, indices, w, edge_ferry, 0, np.float32(400),
+                                            dist, ferry)
+    # dist holds time + 1 for reached nodes, 0 for unreached
+    got = np.where(dist > 0, dist.astype(np.float64) - 1, np.inf)
+    np.testing.assert_allclose(got, expected, rtol=1e-4)
+    assert n_reached == np.isfinite(expected).sum()
+    assert ferry[0] == 0 and ferry[dist == 0].sum() == 0  # unreached nodes stay 0
 
 
 def test_hotspot_in_dense_cluster_still_gets_a_road_position(tmp_path):
@@ -257,9 +266,333 @@ def test_reweight_applies_a_new_speed_model(graph, tmp_path):
     out = tmp_path / "faster"
     reweight_drive_graph.reweight(graph.graph_dir, model, out)
     g2 = drive_time.DriveTimeGraph(out)
-    t1 = graph.reachable(A[0], A[1], 3600, *_positions(graph))
-    t2 = g2.reachable(A[0], A[1], 3600, *_positions(g2))
+    t1 = _secs(graph.reachable(A[0], A[1], 3600, _positions(graph)))
+    t2 = _secs(g2.reachable(A[0], A[1], 3600, _positions(g2)))
     assert t1 is not None and t2 is not None
     assert t2[0] == pytest.approx(t1[0] / 2, rel=1e-3)  # all on residential A-C
     c_d = _km(C, D) / PRIMARY_50_KMH * 3600  # primary with maxspeed: unchanged
     assert t2[1] - c_d == pytest.approx((t1[1] - c_d) / 2, rel=1e-3)
+
+
+def test_build_with_a_custom_model_matches_reweighting(graph, tmp_path):
+    import reweight_drive_graph
+
+    model = build_drive_graph.default_model()
+    model["speeds_kmh"]["residential"] = 2 * RESIDENTIAL_KMH
+    model["maxspeed_factor"] = {"default": 0.6}
+    reweight_drive_graph.reweight(graph.graph_dir, model, tmp_path / "reweighted")
+    src = graph.graph_dir.parent
+    build_drive_graph.build(str(src / "net.osm"), str(src / "hotspots.duckdb"),
+                            str(tmp_path / "built"), with_locations=True,
+                            min_component_nodes=1, model=model)
+    for name in ("weights", "rev_weights"):
+        np.testing.assert_allclose(np.load(tmp_path / "built" / f"{name}.npy"),
+                                   np.load(tmp_path / "reweighted" / f"{name}.npy"), rtol=1e-5)
+    meta = (tmp_path / "built" / "meta.json").read_text()
+    assert '"default": 0.6' in meta
+
+
+def _countries_geojson(path, code, lon0, lat0, lon1, lat1):
+    box = [[lon0, lat0], [lon1, lat0], [lon1, lat1], [lon0, lat1], [lon0, lat0]]
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"ISO_A2_EH": code},
+         "geometry": {"type": "Polygon", "coordinates": [box]}}]}))
+    return path
+
+
+def test_country_groups_change_speeds_only_in_their_countries(graph, tmp_path):
+    import reweight_drive_graph
+
+    src = graph.graph_dir.parent
+    geo = _countries_geojson(tmp_path / "c.geojson", "AA", -74, 43, -72, 45)  # whole network
+    model = build_drive_graph.default_model()
+    model["groups"] = {"fast": {"speeds_kmh": {"residential": 2 * RESIDENTIAL_KMH}}}
+
+    def build(name, country_groups):
+        m = {**model, "country_groups": country_groups}
+        build_drive_graph.build(str(src / "net.osm"), str(src / "hotspots.duckdb"),
+                                str(tmp_path / name), with_locations=True,
+                                min_component_nodes=1, model=m, countries_geojson=str(geo))
+        return drive_time.DriveTimeGraph(tmp_path / name), m
+
+    in_group, m_in = build("in", {"AA": "fast"})
+    other, _ = build("other", {"BB": "fast"})  # group for a country the roads aren't in
+    t_base = _secs(graph.reachable(A[0], A[1], 3600, _positions(graph)))
+    t_in = _secs(in_group.reachable(A[0], A[1], 3600, _positions(in_group)))
+    t_other = _secs(other.reachable(A[0], A[1], 3600, _positions(other)))
+    assert t_base is not None and t_in is not None and t_other is not None
+    np.testing.assert_allclose(t_other, t_base, rtol=1e-5)
+    assert t_in[0] == pytest.approx(t_base[0] / 2, rel=1e-3)  # residential A-C
+
+    # Reweighting the out-of-group build with the in-group model reproduces it.
+    reweight_drive_graph.reweight(tmp_path / "other", m_in, tmp_path / "rw")
+    np.testing.assert_allclose(np.load(tmp_path / "rw" / "weights.npy"),
+                               np.load(tmp_path / "in" / "weights.npy"), rtol=1e-5)
+
+
+def test_group_model_overrides():
+    model = build_drive_graph.default_model()
+    model["groups"] = {"g": {"maxspeed_factor": {"motorway": 0.5}, "speeds_kmh": {"service": 9}},
+                       "h": {"maxspeed_factor": 0.6}}
+    g = build_drive_graph.group_model(model, "g")
+    assert g["maxspeed_factor"]["motorway"] == 0.5
+    assert g["maxspeed_factor"]["trunk"] == model["maxspeed_factor"]["trunk"]
+    assert g["speeds_kmh"]["service"] == 9
+    assert g["speeds_kmh"]["motorway"] == model["speeds_kmh"]["motorway"]
+    assert build_drive_graph.group_model(model, "h")["maxspeed_factor"] == 0.6
+
+
+def test_country_groups_need_a_countries_file(tmp_path):
+    model = {**build_drive_graph.default_model(), "country_groups": {"AA": "g"},
+             "groups": {"g": {}}}
+    with pytest.raises(ValueError, match="countries"):
+        build_drive_graph.build("unused.osm", "unused.duckdb", str(tmp_path / "x"), model=model)
+
+
+# Mainland road M1-M2, a passenger ferry (no cars) M2 -> I1, and an island road
+# I1-I2. Reaching the island means leaving the car at M2.
+M1, M2 = (44.0, -73.0), (44.0, -72.98)
+PIER = (44.0, -72.9763)  # ~300 m past the road's end, not on the road network
+I1, I2 = (44.0, -72.95), (44.0, -72.92)
+FERRY_OSM = f"""<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">
+  <node id="1" lat="{M1[0]}" lon="{M1[1]}" version="1"/>
+  <node id="2" lat="{M2[0]}" lon="{M2[1]}" version="1"/>
+  <node id="3" lat="{I1[0]}" lon="{I1[1]}" version="1"/>
+  <node id="4" lat="{I2[0]}" lon="{I2[1]}" version="1"/>
+  <node id="5" lat="{PIER[0]}" lon="{PIER[1]}" version="1"/>
+  <way id="20" version="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/></way>
+  <way id="21" version="1"><nd ref="5"/><nd ref="3"/>
+    <tag k="route" v="ferry"/><tag k="motor_vehicle" v="no"/><tag k="duration" v="00:30"/></way>
+  <way id="22" version="1"><nd ref="3"/><nd ref="4"/><tag k="highway" v="residential"/></way>
+</osm>
+"""
+FERRY_HOTSPOTS = [
+    (201, I2[0] + 0.0005, I2[1]),   # far end of the island road
+    (202, M1[0] + 0.09, M1[1]),     # ~10 km off the mainland road
+    (203, M1[0] + 0.3, M1[1]),      # ~33 km from any road: never reachable
+    (204, PIER[0] + 0.0004, PIER[1]),  # beside the mainland pier, nearer it than the road
+]
+
+
+@pytest.fixture(scope="module")
+def ferry_graph(tmp_path_factory):
+    d = tmp_path_factory.mktemp("ferrygraph")
+    (d / "net.osm").write_text(FERRY_OSM)
+    con = duckdb.connect(str(d / "hotspots.duckdb"))
+    con.execute("CREATE TABLE hotspots (locality_id BIGINT, latitude FLOAT, longitude FLOAT)")
+    con.executemany("INSERT INTO hotspots VALUES (?, ?, ?)", FERRY_HOTSPOTS)
+    con.close()
+    # min 2: the two-node road pieces count as networks, the lone pier doesn't.
+    build_drive_graph.build(str(d / "net.osm"), str(d / "hotspots.duckdb"), str(d / "graph"),
+                            with_locations=True, min_component_nodes=2)
+    return drive_time.DriveTimeGraph(d / "graph")
+
+
+def _ferry_access(g):
+    return g.hotspot_positions(np.array([h[0] for h in FERRY_HOTSPOTS]),
+                               np.array([h[1] for h in FERRY_HOTSPOTS]),
+                               np.array([h[2] for h in FERRY_HOTSPOTS]))
+
+
+def test_passenger_ferry_ends_the_drive_at_the_landing(ferry_graph):
+    reach = ferry_graph.reachable(M1[0], M1[1], 4 * 3600, _ferry_access(ferry_graph))
+    assert reach is not None
+    drive = _km(M1, M2) / RESIDENTIAL_KMH * 3600
+    walk = _km(M2, PIER) / build_drive_graph.WALK_KMH * 3600  # road end -> pier
+    ferry = 30 * 60 + build_drive_graph.FERRY_WAIT_S
+    # The island hotspot counts at the landing (no driving on the island)...
+    assert reach.by_ferry[0] and reach.via_landing[0]
+    assert reach.seconds[0] == pytest.approx(drive + walk + ferry, rel=0.02)
+    # ...with the straight-line distance from the landing to the hotspot.
+    assert reach.off_road_m[0] == pytest.approx(_km(I1, I2) * 1000, rel=0.05)
+
+
+def test_hotspot_off_the_road_counts_with_its_distance(ferry_graph):
+    reach = ferry_graph.reachable(M1[0], M1[1], 3600, _ferry_access(ferry_graph))
+    assert reach is not None
+    assert np.isfinite(reach.seconds[1])
+    assert not reach.by_ferry[1] and not reach.via_landing[1]
+    assert reach.off_road_m[1] == pytest.approx(10_000, rel=0.02)
+    assert np.isinf(reach.seconds[2])  # beyond the 20 km access limit
+
+
+def test_island_origin_drives_island_roads(ferry_graph):
+    reach = ferry_graph.reachable(I1[0], I1[1], 3600, _ferry_access(ferry_graph))
+    assert reach is not None
+    assert not reach.by_ferry[0]
+    assert reach.seconds[0] == pytest.approx(_km(I1, I2) / RESIDENTIAL_KMH * 3600, rel=0.02)
+    assert reach.off_road_m[0] < 100
+    # The car can't cross back, but the passenger ferry can: the mainland
+    # hotspot counts from the mainland landing, on foot.
+    assert reach.by_ferry[1]
+    assert reach.seconds[1] == pytest.approx(30 * 60 + build_drive_graph.FERRY_WAIT_S, rel=0.01)
+    assert reach.off_road_m[1] == pytest.approx(_km(FERRY_HOTSPOTS[1][1:], PIER) * 1000,
+                                                rel=0.02)
+
+
+def test_reweight_keeps_passenger_ferries_ending_at_landings(ferry_graph, tmp_path):
+    import reweight_drive_graph
+
+    out = tmp_path / "rw"
+    reweight_drive_graph.reweight(ferry_graph.graph_dir, build_drive_graph.default_model(), out)
+    for name in ("weights", "rev_weights"):
+        np.testing.assert_allclose(np.load(out / f"{name}.npy"),
+                                   np.load(ferry_graph.graph_dir / f"{name}.npy"), rtol=1e-5)
+    hs_a, hs_b = np.load(out / "hotspots.npz"), np.load(ferry_graph.graph_dir / "hotspots.npz")
+    np.testing.assert_allclose(hs_a["tu"], hs_b["tu"], rtol=1e-4, atol=1e-3)
+
+
+def test_pier_on_the_same_landmass_is_not_an_island_landing(ferry_graph):
+    reach = ferry_graph.reachable(M1[0], M1[1], 3600, _ferry_access(ferry_graph))
+    assert reach is not None
+    # The pier is closer than the road, but it's walkable from that road, so
+    # the hotspot is reached by road - no ferry.
+    assert np.isfinite(reach.seconds[3])
+    assert not reach.via_landing[3] and not reach.by_ferry[3]
+
+
+def test_ferry_speed_without_a_duration_tag_is_part_of_the_model(tmp_path):
+    import reweight_drive_graph
+
+    # Two roads joined by a ~1.6 km car ferry with no duration tag.
+    a, b, c, d = (44.0, -73.0), (44.0, -72.99), (44.0, -72.97), (44.0, -72.96)
+    osm = tmp_path / "net.osm"
+    osm.write_text(f"""<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">
+  <node id="1" lat="{a[0]}" lon="{a[1]}" version="1"/>
+  <node id="2" lat="{b[0]}" lon="{b[1]}" version="1"/>
+  <node id="3" lat="{c[0]}" lon="{c[1]}" version="1"/>
+  <node id="4" lat="{d[0]}" lon="{d[1]}" version="1"/>
+  <way id="1" version="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/></way>
+  <way id="2" version="1"><nd ref="2"/><nd ref="3"/><tag k="route" v="ferry"/></way>
+  <way id="3" version="1"><nd ref="3"/><nd ref="4"/><tag k="highway" v="residential"/></way>
+</osm>
+""")
+    con = duckdb.connect(str(tmp_path / "h.duckdb"))
+    con.execute("CREATE TABLE hotspots (locality_id BIGINT, latitude FLOAT, longitude FLOAT)")
+    con.execute("INSERT INTO hotspots VALUES (1, ?, ?)", [d[0], d[1]])
+    con.close()
+    build_drive_graph.build(str(osm), str(tmp_path / "h.duckdb"), str(tmp_path / "g"),
+                            with_locations=True, min_component_nodes=1)
+    model = build_drive_graph.default_model()
+    model["ferry_kmh"] = {"ferry": 2 * build_drive_graph.FERRY_DEFAULT_KMH, "foot_ferry": 1}
+    reweight_drive_graph.reweight(tmp_path / "g", model, tmp_path / "fast")
+
+    def secs(graph_dir):
+        g = drive_time.DriveTimeGraph(graph_dir)
+        reach = g.reachable(a[0], a[1], 7200, g.hotspot_positions(
+            np.array([1]), np.array([d[0]]), np.array([d[1]])))
+        assert reach is not None
+        return float(reach.seconds[0])
+
+    crossing = _km(b, c) / build_drive_graph.FERRY_DEFAULT_KMH * 3600
+    assert secs(tmp_path / "fast") == pytest.approx(secs(tmp_path / "g") - crossing / 2, rel=0.01)
+
+
+def test_passenger_ferry_chains_pay_one_wait_per_boarding(tmp_path):
+    import reweight_drive_graph
+
+    # Mainland road 1-2; a passenger ferry 2 -> 10 -> 3 split at a junction in
+    # the water (10); island road 3-4; then another passenger ferry 3 -> 5 on
+    # to a second island's road 5-6.
+    pts = {1: (44.0, -73.0), 2: (44.0, -72.99), 10: (44.01, -72.97), 3: (44.0, -72.95),
+           4: (44.0, -72.94), 5: (44.0, -72.92), 6: (44.0, -72.91)}
+    nodes = "".join(f'<node id="{k}" lat="{v[0]}" lon="{v[1]}" version="1"/>'
+                    for k, v in pts.items())
+    foot = '<tag k="route" v="ferry"/><tag k="motor_vehicle" v="no"/>'
+    osm = tmp_path / "net.osm"
+    osm.write_text(f"""<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">{nodes}
+  <way id="1" version="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/></way>
+  <way id="2" version="1"><nd ref="2"/><nd ref="10"/>{foot}<tag k="duration" v="00:10"/></way>
+  <way id="3" version="1"><nd ref="10"/><nd ref="3"/>{foot}<tag k="duration" v="00:15"/></way>
+  <way id="4" version="1"><nd ref="3"/><nd ref="4"/><tag k="highway" v="residential"/></way>
+  <way id="5" version="1"><nd ref="3"/><nd ref="5"/>{foot}<tag k="duration" v="00:12"/></way>
+  <way id="6" version="1"><nd ref="5"/><nd ref="6"/><tag k="highway" v="residential"/></way>
+</osm>
+""")
+    con = duckdb.connect(str(tmp_path / "h.duckdb"))
+    con.execute("CREATE TABLE hotspots (locality_id BIGINT, latitude FLOAT, longitude FLOAT)")
+    con.executemany("INSERT INTO hotspots VALUES (?, ?, ?)",
+                    [(1, pts[3][0] + 0.002, pts[3][1]), (2, pts[5][0] + 0.002, pts[5][1])])
+    con.close()
+    build_drive_graph.build(str(osm), str(tmp_path / "h.duckdb"), str(tmp_path / "g"),
+                            with_locations=True, min_component_nodes=1)
+    reweight_drive_graph.reweight(tmp_path / "g", build_drive_graph.default_model(),
+                                  tmp_path / "rw")
+    drive = _km(pts[1], pts[2]) / RESIDENTIAL_KMH * 3600
+    wait = build_drive_graph.FERRY_WAIT_S
+    for graph_dir in (tmp_path / "g", tmp_path / "rw"):
+        g = drive_time.DriveTimeGraph(graph_dir)
+        reach = g.reachable(*pts[1], 4 * 3600, g.hotspot_positions(
+            np.array([1, 2]), np.array([pts[3][0] + 0.002, pts[5][0] + 0.002]),
+            np.array([pts[3][1], pts[5][1]])))
+        assert reach is not None
+        assert reach.via_landing.all() and reach.by_ferry.all()
+        # Both segments of the first route, one wait (the junction has no roads)...
+        assert reach.seconds[0] == pytest.approx(drive + 25 * 60 + wait, rel=0.01)
+        # ...and on foot onto the next ferry from the island pier, a new wait.
+        assert reach.seconds[1] == pytest.approx(drive + 37 * 60 + 2 * wait, rel=0.01)
+
+
+def test_implausibly_slow_ferry_durations_are_capped(tmp_path):
+    # A ~1.6 km car ferry tagged 10 hours (a typo, or a whole day's schedule).
+    a, b, c = (44.0, -73.0), (44.0, -72.99), (44.0, -72.97)
+    osm = tmp_path / "net.osm"
+    osm.write_text(f"""<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">
+  <node id="1" lat="{a[0]}" lon="{a[1]}" version="1"/>
+  <node id="2" lat="{b[0]}" lon="{b[1]}" version="1"/>
+  <node id="3" lat="{c[0]}" lon="{c[1]}" version="1"/>
+  <way id="1" version="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/></way>
+  <way id="2" version="1"><nd ref="2"/><nd ref="3"/>
+    <tag k="route" v="ferry"/><tag k="duration" v="10:00"/></way>
+</osm>
+""")
+    con = duckdb.connect(str(tmp_path / "h.duckdb"))
+    con.execute("CREATE TABLE hotspots (locality_id BIGINT, latitude FLOAT, longitude FLOAT)")
+    con.execute("INSERT INTO hotspots VALUES (1, ?, ?)", [c[0], c[1]])
+    con.close()
+    build_drive_graph.build(str(osm), str(tmp_path / "h.duckdb"), str(tmp_path / "g"),
+                            with_locations=True, min_component_nodes=1)
+    g = drive_time.DriveTimeGraph(tmp_path / "g")
+    reach = g.reachable(a[0], a[1], 12 * 3600, g.hotspot_positions(
+        np.array([1]), np.array([c[0]]), np.array([c[1]])))
+    assert reach is not None
+    crossing = _km(b, c) / build_drive_graph.FERRY_MIN_KMH * 3600
+    drive = _km(a, b) / RESIDENTIAL_KMH * 3600
+    assert reach.seconds[0] == pytest.approx(drive + crossing + build_drive_graph.FERRY_WAIT_S,
+                                             rel=0.01)
+
+
+def test_implausibly_slow_ferry_duration_is_capped(tmp_path):
+    # A ~1.6 km car ferry tagged 10 hours (a whole day's schedule, or a typo).
+    a, b, c, d = (44.0, -73.0), (44.0, -72.99), (44.0, -72.97), (44.0, -72.96)
+    osm = tmp_path / "net.osm"
+    osm.write_text(f"""<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">
+  <node id="1" lat="{a[0]}" lon="{a[1]}" version="1"/>
+  <node id="2" lat="{b[0]}" lon="{b[1]}" version="1"/>
+  <node id="3" lat="{c[0]}" lon="{c[1]}" version="1"/>
+  <node id="4" lat="{d[0]}" lon="{d[1]}" version="1"/>
+  <way id="1" version="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/></way>
+  <way id="2" version="1"><nd ref="2"/><nd ref="3"/><tag k="route" v="ferry"/>
+    <tag k="duration" v="10:00"/></way>
+  <way id="3" version="1"><nd ref="3"/><nd ref="4"/><tag k="highway" v="residential"/></way>
+</osm>
+""")
+    con = duckdb.connect(str(tmp_path / "h.duckdb"))
+    con.execute("CREATE TABLE hotspots (locality_id BIGINT, latitude FLOAT, longitude FLOAT)")
+    con.execute("INSERT INTO hotspots VALUES (1, ?, ?)", [d[0], d[1]])
+    con.close()
+    build_drive_graph.build(str(osm), str(tmp_path / "h.duckdb"), str(tmp_path / "g"),
+                            with_locations=True, min_component_nodes=1)
+    g = drive_time.DriveTimeGraph(tmp_path / "g")
+    reach = g.reachable(a[0], a[1], 24 * 3600, g.hotspot_positions(
+        np.array([1]), np.array([d[0]]), np.array([d[1]])))
+    assert reach is not None
+    drive = (_km(a, b) + _km(c, d)) / RESIDENTIAL_KMH * 3600
+    crossing = _km(b, c) / build_drive_graph.FERRY_MIN_KMH * 3600
+    assert reach.seconds[0] == pytest.approx(drive + crossing + build_drive_graph.FERRY_WAIT_S,
+                                             rel=0.01)
