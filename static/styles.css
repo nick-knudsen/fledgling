@@ -261,7 +261,19 @@ html[data-theme="dark"] .theme-switch-knob { left: 23px; }
     border: none; border-radius: 6px; font-size: 0.85rem; font-weight: 500; cursor: pointer;
 }
 .help-dialog-close:hover { background: var(--accent-hover); }
-.changelog-dialog { max-width: 480px; text-align: left; }
+.changelog-dialog {
+    max-width: 480px; text-align: left;
+    display: flex; flex-direction: column; overflow: hidden;
+}
+.changelog-dialog > :not(#changelog-entries) { flex-shrink: 0; }
+/* Stretch over the dialog's padding so the scrollbar sits at its edge. */
+#changelog-entries { min-height: 0; overflow-y: auto; margin: 0 -1.5rem; padding: 0 1.5rem; }
+/* Fades cut-off text. At the end of the list it's the empty gap above the button. */
+#changelog-entries::after {
+    content: ""; display: block; position: sticky; bottom: 0; height: 2rem;
+    background: linear-gradient(transparent, var(--bg-surface)); pointer-events: none;
+}
+#changelog-entries ul:last-child { margin-bottom: 0; }
 .changelog-dialog h3 { font-size: 0.95rem; color: var(--text); margin: 0 0 0.5rem; }
 .changelog-dialog ul {
     font-size: 0.9rem; color: var(--text); line-height: 1.5;
