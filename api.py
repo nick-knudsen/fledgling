@@ -2,7 +2,9 @@ import csv
 import json
 import logging
 import os
+import re
 import threading
+import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
@@ -31,7 +33,10 @@ DB_PATH = str(BASE_DIR / "data" / "combined.duckdb")
 
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
-app = FastAPI(title="Fledgling")
+with open(BASE_DIR / "pyproject.toml", "rb") as f:
+    VERSION: str = tomllib.load(f)["project"]["version"]
+
+app = FastAPI(title="Fledgling", version=VERSION)
 
 # Must match hotspot_optimizer.CONFIDENCE_LEVELS (asserted in tests).
 Confidence = Literal[90, 75, 60]
@@ -186,6 +191,53 @@ def get_dataset_info():
             con.close()
         _dataset_info_cache = dict(rows)
     return _dataset_info_cache
+
+
+class ChangelogSection(BaseModel):
+    title: str
+    items: list[str]
+
+
+class ChangelogEntry(BaseModel):
+    version: str | None  # None for entries that predate 1.0.0
+    date: str
+    sections: list[ChangelogSection]
+
+
+def parse_changelog(text: str) -> list[ChangelogEntry]:
+    """Parse the user-facing entries of CHANGELOG.md in file order (no Unreleased or Internal)."""
+    entries: list[ChangelogEntry] = []
+    entry: ChangelogEntry | None = None
+    section: ChangelogSection | None = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            heading = line[3:].strip()
+            entry = section = None
+            match = re.fullmatch(r"(?:(\d+\.\d+\.\d+) - )?(\d{4}-\d{2}-\d{2})", heading)
+            if match:
+                entry = ChangelogEntry(version=match[1], date=match[2], sections=[])
+                entries.append(entry)
+        elif entry is None:
+            continue
+        elif line.startswith("### "):
+            title = line[4:].strip()
+            section = None
+            if title != "Internal":
+                section = ChangelogSection(title=title, items=[])
+                entry.sections.append(section)
+        elif section is not None:
+            if line.startswith("- "):
+                section.items.append(line[2:].strip())
+            elif line.startswith("  ") and line.strip() and section.items:
+                section.items[-1] += " " + line.strip()
+    return [e for e in entries if e.sections]
+
+
+@app.get("/api/changelog")
+def get_changelog() -> list[ChangelogEntry]:
+    """Return released changelog entries, newest first."""
+    return parse_changelog((BASE_DIR / "CHANGELOG.md").read_text(encoding="utf-8"))
+
 
 Box = tuple[float, float, float, float]  # (min_lat, max_lat, min_lon, max_lon)
 

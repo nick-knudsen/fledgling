@@ -1,3 +1,4 @@
+import re
 from typing import get_args
 
 import pytest
@@ -24,6 +25,72 @@ def client(monkeypatch, sample_db_path):
     # Never make real calls to the eBird API from tests.
     monkeypatch.setattr(api, "fetch_recent_species", lambda locality_id: set())
     return TestClient(api.app)
+
+
+# --- /api/changelog -------------------------------------------------------
+
+
+def test_parse_changelog_skips_unreleased_and_joins_wrapped_items():
+    entries = api.parse_changelog(
+        "# Changelog\n\nIntro.\n\n"
+        "## Unreleased\n\n### Added\n- Hidden.\n\n"
+        "## 1.10.0 - 2026-01-02\n\n### Added\n- Wrapped\n  item.\n- Second.\n\n"
+        "### Removed\n- Gone.\n\n"
+        "## 1.9.0 - 2026-01-02\n\n### Added\n- Same day.\n\n"
+        "## 2026-01-01\n\n### Fixed\n- Old.\n"
+    )
+    assert [e.model_dump() for e in entries] == [
+        {"version": "1.10.0", "date": "2026-01-02", "sections": [
+            {"title": "Added", "items": ["Wrapped item.", "Second."]},
+            {"title": "Removed", "items": ["Gone."]},
+        ]},
+        {"version": "1.9.0", "date": "2026-01-02", "sections": [
+            {"title": "Added", "items": ["Same day."]},
+        ]},
+        {"version": None, "date": "2026-01-01", "sections": [
+            {"title": "Fixed", "items": ["Old."]},
+        ]},
+    ]
+
+
+def test_parse_changelog_skips_internal_sections_and_internal_only_releases():
+    entries = api.parse_changelog(
+        "## 1.0.1 - 2026-01-02\n\n### Internal\n- Hidden.\n\n"
+        "## 1.0.0 - 2026-01-01\n\n### Added\n- Shown.\n\n### Internal\n- Hidden\n  wrapped.\n"
+    )
+    assert [e.model_dump() for e in entries] == [
+        {"version": "1.0.0", "date": "2026-01-01", "sections": [
+            {"title": "Added", "items": ["Shown."]},
+        ]},
+    ]
+
+
+def test_parse_changelog_keeps_stray_bullets_out_of_the_previous_release():
+    entries = api.parse_changelog(
+        "## 1.1.0 - 2026-01-02\n\n### Added\n- Shown.\n\n"
+        "## 1.0.0 - 2026-01-01\n- No section.\n\n"
+        "## Not a release\n\n### Added\n- Hidden.\n"
+    )
+    assert [e.model_dump() for e in entries] == [
+        {"version": "1.1.0", "date": "2026-01-02", "sections": [
+            {"title": "Added", "items": ["Shown."]},
+        ]},
+    ]
+
+
+def test_project_version_matches_newest_changelog_release():
+    text = (api.BASE_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+    newest = re.search(r"^## (\d+\.\d+\.\d+) - ", text, re.MULTILINE)
+    assert newest is not None
+    assert newest[1] == api.VERSION == api.app.version
+
+
+def test_changelog_endpoint_serves_repo_changelog(client):
+    resp = client.get("/api/changelog")
+    assert resp.status_code == 200
+    entries = resp.json()
+    assert entries
+    assert all(s["items"] for e in entries for s in e["sections"])
 
 
 # --- /api/optimize --------------------------------------------------------
