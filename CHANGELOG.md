@@ -1,71 +1,81 @@
 # Changelog
 
 Notable changes to Fledgling. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/):
-entries are grouped as `Added`, `Changed`, `Fixed`, or `Removed`.
+entries are grouped as `Added`, `Changed`, `Fixed`, or `Removed`. Changes that only matter to developers
+go under `Internal`, which the site's "What's New" popup leaves out.
 
-Fledgling deploys continuously rather than cutting versioned releases, so entries below are grouped by date instead of a version number.
+Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
+Entries from before 1.0.0 are grouped by date only.
 
-
-## Unreleased
+## 1.0.0 - 2026-12-25
 
 ### Added
-- User-selectable confidence level (90% / 75% / 60%) for detection probabilities.
-- Data citation shows the EBD release of the database actually being served.
+- "What's New" popup showing changelog entries added since you last dismissed it.
 
-### Changed
-- Database stores rolling detection counts instead of precomputed Wilson bounds, with integer
-  hotspot/species keys in geographic order; regional searches scan far less data.
-- API keeps one read-only database instance open across requests.
-- Pipeline: world split runs in DuckDB straight from the `.gz` into pre-filtered Parquet;
-  taxonomy is fetched fresh for each build; group checklists count once toward checklist
-  totals.
-- Pipeline: the world tar is downloaded by hand (resumable `wget -c`) instead of through a
-  scripted eBird login, which broke on the VPS. `--swap-only --live-dir` swaps into a served
-  `data/` on another filesystem.
-
-### Removed
-- Playwright dependency.
+### Internal
+- Adopted semantic versioning. The running version is reported in `/openapi.json`.
 
 ## 2026-12-01
 
 ### Added
 - Driving-time search in New Zealand, including the Chatham Islands, with speeds calibrated to NZ roads.
 
+### Internal
+- Pipeline: the world tar is downloaded by hand (resumable `wget -c`) instead of through a
+  scripted eBird login, which broke on the VPS. `--swap-only --live-dir` swaps into a served
+  `data/` on another filesystem.
+- Removed the Playwright dependency.
+
 ## 2026-11-30
 
 ### Changed
-- Driving-time filtering now searches a precomputed North America road graph in-process instead of querying OSRM. A 1-2 hour search takes 10-500ms (a few seconds at the 8-hour maximum), and the data is 4GB instead of ~61GB.
+- Driving-time filtering is faster: a 1-2 hour search takes 10-500ms (a few seconds at the 8-hour maximum).
 - Ferry crossings now include a 20-minute wait, so a ferry no longer counts as a bridge.
 - Driving speeds are calibrated against Google Maps traffic-free times. Drive times were ~21% longer than Google's; they're now within ~5-13% on trips of 45 minutes or more.
 
-### Fixed
+### Internal
+- Driving-time filtering searches a precomputed North America road graph in-process instead of querying OSRM; the data is 4GB instead of ~61GB.
 - `max_driving_minutes` outside 1–480 now returns a 422.
+- Removed the `osrm` container.
 
-### Removed
-- The `osrm` container.
+## 2026-11-29
+
+### Added
+- User-selectable confidence level (90% / 75% / 60%) for detection probabilities.
+- Data citation shows the EBD release of the database actually being served.
+
+### Internal
+- Database stores rolling detection counts instead of precomputed Wilson bounds, with integer
+  hotspot/species keys in geographic order; regional searches scan far less data.
+- API keeps one read-only database instance open across requests.
+- Pipeline: world split runs in DuckDB straight from the `.gz` into pre-filtered Parquet;
+  taxonomy is fetched fresh for each build; group checklists count once toward checklist
+  totals.
 
 ## 2026-09-02
 
-### Changed
+### Internal
 - Driving-time filtering now uses a self-hosted OSRM instance scoped to North America, instead of the public OSRM demo API.
 - A search center outside that coverage now returns a 422 instead of silently degrading to zero results.
 
 ## 2026-08-30
 
-### Added
+### Internal
 - CI: typechecking, linting, testing
 - CD: deploy on merge to main
 - Carto API key
 
 ## 2026-08-16
 
-### Added
+### Internal
 - This changelog.
 
 ## 2026-03-19
 
 ### Added
 - Donation button.
+
+### Internal
 - Ingestion pipeline for eBird sampling-event data.
 
 ## 2026-03-11
@@ -84,8 +94,6 @@ Fledgling deploys continuously rather than cutting versioned releases, so entrie
 ## 2026-03-02
 
 ### Added
-- Automated, partitioned data pipeline with restartable stages, streaming processing for very large input
-  files, and a single-world-file entry point with dry-run support.
 - Type-ahead search on search-area dropdowns, with parent-selection-driven backpropagation of child regions.
 - Fuzzy species search (Fuse.js).
 - Automatic sampling (every Nth day) and error handling for very large or open-ended time-span queries.
@@ -100,6 +108,10 @@ Fledgling deploys continuously rather than cutting versioned releases, so entrie
 
 ### Removed
 - Temporarily disabled driving-time search while the OSRM integration was reworked.
+
+### Internal
+- Automated, partitioned data pipeline with restartable stages, streaming processing for very large input
+  files, and a single-world-file entry point with dry-run support.
 - Retired the older standalone eBird data pipeline script in favor of the automated one.
 
 ## 2026-02-19
@@ -126,5 +138,7 @@ Fledgling deploys continuously rather than cutting versioned releases, so entrie
 - Driving-time estimates via the OSRM API, including using the user's current location.
 - Recently-observed species (last 30 days) per hotspot, via the eBird API.
 - Species search backed by stored taxonomy.
+
+### Internal
 - Docker-based deployment, deploy script, and initial VPS hosting setup.
 - Basic usage analytics (GoatCounter).

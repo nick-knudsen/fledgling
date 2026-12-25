@@ -2735,6 +2735,73 @@ speciesInput.addEventListener("focus", () => {
     }
 });
 
+// ── Changelog popup ──────────────────────────────────────────────────
+(() => {
+    // Holds the newest release dismissed, not the last one visited.
+    const SEEN_KEY = "changelog-seen";
+    const isNewUser = !localStorage.getItem("walkthrough-completed");
+    const releaseId = entry => entry.version || entry.date;
+    let latestRelease = null;
+
+    function appendElement(parent, tag, text) {
+        const el = document.createElement(tag);
+        // Odd segments were inside backticks.
+        text.split("`").forEach((part, i) => {
+            if (i % 2) {
+                const code = document.createElement("code");
+                code.textContent = part;
+                el.append(code);
+            } else {
+                el.append(part);
+            }
+        });
+        parent.append(el);
+        return el;
+    }
+
+    function dismiss() {
+        closeHelpOverlay("changelog-overlay");
+        localStorage.setItem(SEEN_KEY, latestRelease);
+    }
+
+    document.getElementById("changelog-close").addEventListener("click", dismiss);
+    document.getElementById("changelog-overlay").addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) dismiss();
+    });
+
+    fetch("/api/changelog")
+        .then(r => r.ok ? r.json() : [])
+        .then(entries => {
+            if (!entries.length) return;
+            latestRelease = releaseId(entries[0]);
+            const seen = localStorage.getItem(SEEN_KEY);
+            if (!seen && isNewUser) {
+                localStorage.setItem(SEEN_KEY, latestRelease);
+                return;
+            }
+            const seenIndex = entries.findIndex(e => releaseId(e) === seen);
+            // Users who predate the popup get only the latest entry.
+            const unseen = entries.slice(0, seenIndex === -1 ? 1 : seenIndex);
+            if (!unseen.length) return;
+
+            // Merge releases so each heading appears once, always in this order.
+            const itemsByTitle = new Map(["Added", "Changed", "Fixed", "Removed"].map(title => [title, []]));
+            unseen.flatMap(entry => entry.sections).forEach(({ title, items }) => {
+                itemsByTitle.set(title, [...(itemsByTitle.get(title) || []), ...items]);
+            });
+
+            const container = document.getElementById("changelog-entries");
+            itemsByTitle.forEach((items, title) => {
+                if (!items.length) return;
+                appendElement(container, "h3", title);
+                const list = appendElement(container, "ul", "");
+                items.forEach(item => appendElement(list, "li", item));
+            });
+            openHelpOverlay("changelog-overlay");
+        })
+        .catch(() => {});
+})();
+
 // ── Walkthrough ──────────────────────────────────────────────────────
 (function() {
     const STORAGE_KEY = "walkthrough-completed";
