@@ -2950,6 +2950,16 @@ speciesInput.addEventListener("focus", () => {
     let currentStep = 0;
     let currentHighlight = null;
     let mockResultsActive = false;
+    let spotlight = null; // backdrop cutout in viewport coordinates, null until the first step shows
+    let animationFrame = null;
+
+    const SCROLL_MS = 600;
+    // The page scrolls on mobile; the sidebar and results scroll separately on desktop.
+    const scrollers = [
+        document.scrollingElement,
+        document.querySelector(".sidebar"),
+        document.getElementById("results"),
+    ];
 
     const overlay = document.getElementById("walkthrough-overlay");
     const backdrop = document.getElementById("walkthrough-backdrop");
@@ -2971,6 +2981,7 @@ speciesInput.addEventListener("focus", () => {
 
     function startWalkthrough() {
         currentStep = 0;
+        spotlight = null;
         overlay.classList.add("open");
         lockUserScroll();
         showStep();
@@ -2990,6 +3001,7 @@ speciesInput.addEventListener("focus", () => {
     }
 
     function endWalkthrough() {
+        cancelAnimationFrame(animationFrame);
         overlay.classList.remove("open");
         unlockUserScroll();
         if (currentHighlight) {
@@ -3029,18 +3041,18 @@ speciesInput.addEventListener("focus", () => {
 
     function showStep() {
         const step = steps[currentStep];
+        cancelAnimationFrame(animationFrame);
+        // Read before the step changes the page, which can clamp these.
+        const scrollStart = scrollers.map(el => el.scrollTop);
 
         // Remove previous highlight
         if (currentHighlight) {
             currentHighlight.classList.remove("walkthrough-target-highlight");
         }
 
-        // Inject mock results when we reach the results steps
-        if (currentStep >= FIRST_RESULTS_STEP) {
-            ensureMockResults();
-        } else if (mockResultsActive) {
-            cleanupMockResults();
-        }
+        // Inject mock results when we reach the results steps. They stay if the
+        // user goes back, since removing them shortens the page and makes it jump.
+        if (currentStep >= FIRST_RESULTS_STEP) ensureMockResults();
 
         // Run step actions
         if (step.onEnter === "switchToSearch") {
@@ -3112,69 +3124,100 @@ speciesInput.addEventListener("focus", () => {
             return;
         }
 
-        // Scroll window so target is visible, then measure after paint settles
-        const targetTop = target.getBoundingClientRect().top + window.scrollY;
-        window.scrollTo({ top: Math.max(0, targetTop - window.innerHeight / 2 + target.offsetHeight / 2), behavior: "instant" });
-
-        // Double rAF ensures scroll has fully applied before measuring
-        requestAnimationFrame(() => { requestAnimationFrame(() => {
-            // Highlight target
-            target.classList.add("walkthrough-target-highlight");
-            currentHighlight = target;
-
-            // Cut out the target from the backdrop
-            const rect = target.getBoundingClientRect();
-            const pad = 8;
-            const cx = rect.left + rect.width / 2;
-            const cy = rect.top + rect.height / 2;
-            const rx = rect.width / 2 + pad;
-            const ry = rect.height / 2 + pad;
-            backdrop.style.clipPath = `polygon(
-                0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%,
-                ${cx - rx}px ${cy - ry}px,
-                ${cx - rx}px ${cy + ry}px,
-                ${cx + rx}px ${cy + ry}px,
-                ${cx + rx}px ${cy - ry}px,
-                ${cx - rx}px ${cy - ry}px
-            )`;
-
-            // Position bubble
-            positionBubble(rect, step.prefer, step.mobilePrefer);
-
-            // Content
-            titleEl.textContent = step.title;
-            descEl.textContent = step.desc;
-
-            // Step counter
-            dotsEl.textContent = `${currentStep + 1} / ${steps.length}`;
-
-            // Buttons
-            let btns = "";
-            if (currentStep === 0) {
-                btns += `<button class="walkthrough-btn skip" id="wt-skip">Skip</button>`;
-                btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
-            } else if (currentStep === steps.length - 1) {
-                btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
-                btns += `<button class="walkthrough-btn primary" id="wt-done">Done</button>`;
-            } else {
-                btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
-                btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
-            }
-            btnsEl.innerHTML = btns;
-
-            // Wire buttons
-            const skipBtn = document.getElementById("wt-skip");
-            const nextBtn = document.getElementById("wt-next");
-            const prevBtn = document.getElementById("wt-prev");
-            const doneBtn = document.getElementById("wt-done");
-            if (skipBtn) skipBtn.addEventListener("click", endWalkthrough);
-            if (nextBtn) nextBtn.addEventListener("click", () => { currentStep++; showStep(); });
-            if (prevBtn) prevBtn.addEventListener("click", () => { currentStep--; showStep(); });
-            if (doneBtn) doneBtn.addEventListener("click", endWalkthrough);
-        }); });
+        target.classList.add("walkthrough-target-highlight");
+        currentHighlight = target;
+        renderBubble(step);
+        moveToTarget(target, step, scrollStart);
     }
 
-    function positionBubble(targetRect, prefer, mobilePrefer) {
+    function renderBubble(step) {
+        titleEl.textContent = step.title;
+        descEl.textContent = step.desc;
+
+        // Step counter
+        dotsEl.textContent = `${currentStep + 1} / ${steps.length}`;
+
+        // Buttons
+        let btns = "";
+        if (currentStep === 0) {
+            btns += `<button class="walkthrough-btn skip" id="wt-skip">Skip</button>`;
+            btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
+        } else if (currentStep === steps.length - 1) {
+            btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
+            btns += `<button class="walkthrough-btn primary" id="wt-done">Done</button>`;
+        } else {
+            btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
+            btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
+        }
+        btnsEl.innerHTML = btns;
+
+        // Wire buttons
+        const skipBtn = document.getElementById("wt-skip");
+        const nextBtn = document.getElementById("wt-next");
+        const prevBtn = document.getElementById("wt-prev");
+        const doneBtn = document.getElementById("wt-done");
+        if (skipBtn) skipBtn.addEventListener("click", endWalkthrough);
+        if (nextBtn) nextBtn.addEventListener("click", () => { currentStep++; showStep(); });
+        if (prevBtn) prevBtn.addEventListener("click", () => { currentStep--; showStep(); });
+        if (doneBtn) doneBtn.addEventListener("click", endWalkthrough);
+    }
+
+    // Scroll to the target while the cutout and bubble glide over to it. One
+    // clock drives all three so the cutout stays on the target as it moves.
+    function moveToTarget(target, step, scrollStart) {
+        // Let the browser work out where each scroller should end up.
+        target.scrollIntoView({ block: "center", behavior: "instant" });
+        const scrollEnd = scrollers.map(el => el.scrollTop);
+        const bubbleEnd = getBubblePosition(target.getBoundingClientRect(), step.prefer, step.mobilePrefer);
+        const bubbleStart = spotlight
+            ? { top: parseFloat(bubble.style.top), left: parseFloat(bubble.style.left) }
+            : bubbleEnd;
+        const spotlightStart = spotlight;
+
+        const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : SCROLL_MS;
+        const startTime = performance.now();
+        const lerp = (from, to, t) => from + (to - from) * t;
+
+        function frame(now) {
+            const progress = duration ? Math.min(1, Math.max(0, (now - startTime) / duration)) : 1;
+            const t = progress < 0.5 ? 4 * progress ** 3 : 1 - (2 - 2 * progress) ** 3 / 2;
+
+            scrollers.forEach((el, i) => { el.scrollTop = lerp(scrollStart[i], scrollEnd[i], t); });
+
+            const rect = target.getBoundingClientRect();
+            const from = spotlightStart || rect;
+            spotlight = {
+                left: lerp(from.left, rect.left, t),
+                top: lerp(from.top, rect.top, t),
+                right: lerp(from.right, rect.right, t),
+                bottom: lerp(from.bottom, rect.bottom, t),
+            };
+            cutOutSpotlight();
+            bubble.style.top = lerp(bubbleStart.top, bubbleEnd.top, t) + "px";
+            bubble.style.left = lerp(bubbleStart.left, bubbleEnd.left, t) + "px";
+
+            if (progress < 1) animationFrame = requestAnimationFrame(frame);
+        }
+        frame(startTime);
+    }
+
+    function cutOutSpotlight() {
+        const pad = 8;
+        const left = spotlight.left - pad;
+        const top = spotlight.top - pad;
+        const right = spotlight.right + pad;
+        const bottom = spotlight.bottom + pad;
+        backdrop.style.clipPath = `polygon(
+            0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%,
+            ${left}px ${top}px,
+            ${left}px ${bottom}px,
+            ${right}px ${bottom}px,
+            ${right}px ${top}px,
+            ${left}px ${top}px
+        )`;
+    }
+
+    function getBubblePosition(targetRect, prefer, mobilePrefer) {
         const gap = 14;
         const vw = window.innerWidth;
         const vh = window.innerHeight;
@@ -3188,13 +3231,7 @@ speciesInput.addEventListener("focus", () => {
         // Reset
         bubble.style.maxWidth = bw + "px";
 
-        // Measure bubble height (render offscreen briefly)
-        bubble.style.visibility = "hidden";
-        bubble.style.top = "0px";
-        bubble.style.left = "0px";
-        document.body.offsetHeight;
         const bh = bubble.offsetHeight;
-        bubble.style.visibility = "";
 
         let top, left, arrow;
 
@@ -3224,9 +3261,8 @@ speciesInput.addEventListener("focus", () => {
         top = Math.max(8, Math.min(top, vh - bh - 8));
         left = Math.max(8, Math.min(left, vw - bw - 8));
 
-        bubble.style.top = top + "px";
-        bubble.style.left = left + "px";
         bubble.setAttribute("data-arrow", arrow);
+        return { top, left };
     }
 
     // Close button to dismiss

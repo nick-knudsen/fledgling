@@ -586,7 +586,6 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
 .walkthrough-backdrop {
     position: fixed; inset: 0;
     background: rgba(0,0,0,0.5);
-    transition: clip-path 0.3s ease;
 }
 .walkthrough-close {
     position: absolute; top: 0.4rem; right: 0.5rem;
@@ -599,7 +598,6 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
     background: var(--bg-surface); border: 1px solid var(--border); border-radius: 10px;
     padding: 1.25rem; max-width: 320px; width: 90%;
     box-shadow: 0 8px 30px rgba(0,0,0,0.25);
-    transition: top 0.3s ease, left 0.3s ease;
 }
 .walkthrough-bubble::after {
     content: ''; position: absolute;
