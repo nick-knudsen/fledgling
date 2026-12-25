@@ -2784,15 +2784,18 @@ speciesInput.addEventListener("focus", () => {
             const unseen = entries.slice(0, seenIndex === -1 ? 1 : seenIndex);
             if (!unseen.length) return;
 
+            // Merge releases so each heading appears once, always in this order.
+            const itemsByTitle = new Map(["Added", "Changed", "Fixed", "Removed"].map(title => [title, []]));
+            unseen.flatMap(entry => entry.sections).forEach(({ title, items }) => {
+                itemsByTitle.set(title, [...(itemsByTitle.get(title) || []), ...items]);
+            });
+
             const container = document.getElementById("changelog-entries");
-            unseen.forEach(entry => {
-                const date = new Date(`${entry.date}T00:00`).toLocaleDateString("en-US", { dateStyle: "long" });
-                appendElement(container, "h3", entry.version ? `${entry.version} (${date})` : date);
-                entry.sections.forEach(section => {
-                    appendElement(container, "h4", section.title);
-                    const list = appendElement(container, "ul", "");
-                    section.items.forEach(item => appendElement(list, "li", item));
-                });
+            itemsByTitle.forEach((items, title) => {
+                if (!items.length) return;
+                appendElement(container, "h3", title);
+                const list = appendElement(container, "ul", "");
+                items.forEach(item => appendElement(list, "li", item));
             });
             openHelpOverlay("changelog-overlay");
         })
