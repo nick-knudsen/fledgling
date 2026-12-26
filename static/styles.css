@@ -16,6 +16,7 @@
     --disabled: #aaa;
     --input-border: #ccc;
     --input-bg: #fff;
+    --map-bg: #ddd;
 }
 
 html[data-theme="dark"] {
@@ -36,6 +37,7 @@ html[data-theme="dark"] {
     --disabled: #555;
     --input-border: #444;
     --input-bg: #2a2a2a;
+    --map-bg: #262626; /* close to the water on the dark map tiles */
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -304,7 +306,7 @@ button.primary:disabled { background: var(--disabled); cursor: not-allowed; }
 /* Results layout */
 .results-layout { display: flex; flex-direction: column; }
 .results-map { order: -1; position: sticky; top: 0; z-index: 2; background: var(--bg); padding-top: 1.5rem; }
-#map { height: 350px; border-radius: 8px; border: 1px solid var(--border); }
+#map { height: 350px; border-radius: 8px; border: 1px solid var(--border); background: var(--map-bg); }
 .results-list { padding-top: 1.5rem; padding-bottom: 40vh; }
 .map-marker { background: none; border: none; }
 .map-marker-inner {

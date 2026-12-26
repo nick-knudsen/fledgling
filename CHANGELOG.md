@@ -31,6 +31,7 @@ Entries from before 1.0.0 are grouped by date only.
 - The walkthrough's map shows the sample itinerary's stops as stops, not as suggestions.
 - Re-optimizing a saved trip after reloading the page searches the trip's own area instead of the whole world. Trips
   saved with several countries selected before this release still search the whole world.
+- The area around the map is dark in dark mode.
 - Cancelling the Save Trip dialog no longer turns off the Save button.
 - When recent sightings can't be loaded from eBird, species show a question mark instead of a red X.
 
