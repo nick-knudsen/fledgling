@@ -3560,7 +3560,6 @@ speciesInput.addEventListener("focus", () => {
             if (!sidebar.classList.contains("collapsed")) sidebar.style.maxHeight = "";
             sidebar.removeEventListener("transitionend", handler);
         });
-        toggle.querySelector(".sidebar-toggle-label").textContent = "Filters";
     }
 
     function setCollapsed() {
@@ -3569,7 +3568,6 @@ speciesInput.addEventListener("focus", () => {
         sidebar.offsetHeight;
         sidebar.classList.add("collapsed");
         sidebar.style.maxHeight = "0";
-        toggle.querySelector(".sidebar-toggle-label").textContent = "Filters";
     }
 
     toggle.addEventListener("click", () => {
