@@ -2207,7 +2207,7 @@ function renderExploreView() {
 
     // The walkthrough's sample results have no search behind them
     if (data.has_more !== false && lastRequestBody) {
-        html += `<button type="button" class="list-more-btn" id="load-more-btn">Load ${RESULTS_PER_LOAD} more hotspots</button>`;
+        html += `<button type="button" class="list-more-btn" id="load-more-btn">Load more</button>`;
     }
 
     container.innerHTML = html;
