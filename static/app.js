@@ -3066,7 +3066,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".add-itinerary-btn",
             title: "Build Your Itinerary",
-            desc: "Click + to add a hotspot to your trip. The blue marginal number on the other cards updates to show what each would still add.",
+            desc: "Click + to add a hotspot to your trip, or the check mark to remove it. The blue marginal number on the other cards updates to show what each would still add.",
             prefer: "left",
             onEnter: "switchToExplore"
         },
@@ -3099,7 +3099,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: "#map",
             title: "Interactive Map",
-            desc: "Letters are suggested hotspots and numbers are your stops in order. Click a marker to jump to its card.",
+            desc: "Numbers are suggested hotspots and letters are your stops in order. Click a marker to jump to its card.",
             prefer: "left"
         },
         {

@@ -22,6 +22,7 @@ Entries from before 1.0.0 are grouped by date only.
 - Hotspots nobody has birded in the last 30 days show a dash instead of a red X for each species.
 - Results say "lifers" only when you search with your whole life list. Year lists, regional lists and Start Fresh say
   "targets".
+- Updated the walkthrough's itinerary and map stops to match.
 
 ### Fixed
 - Selecting several countries searches those countries instead of the whole world.
