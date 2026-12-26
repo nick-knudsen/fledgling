@@ -9,12 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 from urllib.request import Request, urlopen
 
 import duckdb
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -29,7 +29,9 @@ from hotspot_optimizer import (
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = str(BASE_DIR / "data" / "combined.duckdb")
+# FLEDGLING_DB points the app at another database, such as the synthetic one in
+# sample_data/ that run.sh uses.
+DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
@@ -125,7 +127,8 @@ def add_recent_observations(hotspots: list[dict]) -> list[dict]:
 def get_region_names():
     """Return a mapping of eBird region codes to display names."""
     lookup = {}
-    with open(BASE_DIR / "data" / "subnational1.csv", newline="", encoding="utf-8") as f:
+    # Kept in the same folder as the database
+    with open(Path(DB_PATH).parent / "subnational1.csv", newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             code = row["country_code"]
             lookup[code] = row["country_name"]
@@ -526,20 +529,20 @@ def run_optimization(req: OptimizeRequest):
 def search_hotspots(
     q: str,
     country: str | None = None,
-    countries: str | None = None,
+    countries: Annotated[list[str] | None, Query()] = None,
     states: str | None = None,
     state_counties: str | None = None,
 ):
     """Search hotspots by name for autocomplete.
 
-    countries and states are comma-separated codes; countries takes precedence
-    over country.
+    Repeat countries to search several (some country names contain commas). It
+    takes precedence over country. states is comma-separated.
     """
     if len(q) < 2:
         return []
 
     params = [f"%{q}%"]
-    country_list = countries.split(",") if countries else [country] if country else []
+    country_list = countries or ([country] if country else [])
     country_filter = f"country IN ({', '.join('?' for _ in country_list)})"
 
     geo_filter = "1=1"

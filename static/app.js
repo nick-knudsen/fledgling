@@ -1586,6 +1586,7 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
             });
         } else if (states.length > 0) {
             body.states = states;
+            body.countries = countries; // some countries share state names
         } else if (countries.length > 0) {
             body.countries = countries;
         }
@@ -2259,8 +2260,9 @@ function getGeoFilterParams() {
             params.set("state_counties", counties.join(","));
         } else if (states.length > 0) {
             params.set("states", states.join(","));
+            countries.forEach(c => params.append("countries", c)); // some countries share state names
         } else if (countries.length > 0) {
-            params.set("countries", countries.join(","));
+            countries.forEach(c => params.append("countries", c));
         }
     }
     return params;

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run Fledgling with auto-reload, locally or in a Codespace: ./run.sh [port]
+# Uses the synthetic database in sample_data/. To use a real one:
+#   FLEDGLING_DB=data/combined.duckdb ./run.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -17,8 +19,10 @@ if [ -z "${EBIRD_API_KEY:-}" ]; then
   export EBIRD_API_KEY=not-set
 fi
 
-if [ ! -f data/combined.duckdb ]; then
-  echo "Warning: data/combined.duckdb is missing. The page will load, but searches will fail." >&2
+export FLEDGLING_DB="${FLEDGLING_DB:-sample_data/sample.duckdb}"
+echo "Using database: $FLEDGLING_DB" >&2
+if [ ! -f "$FLEDGLING_DB" ]; then
+  echo "Warning: $FLEDGLING_DB is missing. The page will load, but searches will fail." >&2
 fi
 
 exec uv run --locked uvicorn api:app --reload --port "${1:-8000}"

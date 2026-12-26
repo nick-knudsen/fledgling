@@ -439,7 +439,7 @@ def test_fetch_recent_species_is_none_when_ebird_fails(monkeypatch):
 
 def test_search_hotspots_filters_by_multiple_countries(client, sample_db_path):
     _add_foreign_hotspots(sample_db_path)
-    resp = client.get("/api/search-hotspots", params={"q": "Hotspot", "countries": "CA,MX"})
+    resp = client.get("/api/search-hotspots", params={"q": "Hotspot", "countries": ["CA", "MX"]})
     assert resp.status_code == 200
     assert [r["locality_id"] for r in resp.json()] == [4, 5]
 
@@ -527,20 +527,16 @@ def test_hotspot_details_no_matching_data_returns_basic_info(client):
 
 
 # --- /api/region-names -----------------------------------------------------
-# data/subnational1.csv isn't tracked in git (data/ is gitignored), so a
-# fresh checkout/CI environment has no copy of it - this endpoint needs
-# BASE_DIR redirected to a fixture directory that has one.
+# subnational1.csv is read from the database's folder, which for the test
+# database is tmp_path.
 
 
-def test_region_names_maps_country_and_subnational_codes(client, monkeypatch, tmp_path):
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    (data_dir / "subnational1.csv").write_text(
+def test_region_names_maps_country_and_subnational_codes(client, tmp_path):
+    (tmp_path / "subnational1.csv").write_text(
         "country_code,country_name,subnational1_code,subnational1_name\n"
         "US,United States,US-VT,Vermont\n"
         "US,United States,US-NH,New Hampshire\n"
     )
-    monkeypatch.setattr(api, "BASE_DIR", tmp_path)
 
     resp = client.get("/api/region-names")
     assert resp.status_code == 200
