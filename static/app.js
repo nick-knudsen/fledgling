@@ -3297,17 +3297,17 @@ speciesInput.addEventListener("focus", () => {
     const welcomeStart = document.getElementById("walkthrough-welcome-start");
 
     function showWelcome() {
-        welcomeOverlay.classList.add("open");
+        openHelpOverlay(welcomeOverlay.id);
     }
 
     function dismissWelcome() {
-        welcomeOverlay.classList.remove("open");
+        closeHelpOverlay(welcomeOverlay.id);
         localStorage.setItem(STORAGE_KEY, "true");
     }
 
     welcomeSkip.addEventListener("click", dismissWelcome);
     welcomeStart.addEventListener("click", () => {
-        welcomeOverlay.classList.remove("open");
+        closeHelpOverlay(welcomeOverlay.id);
         startWalkthrough();
     });
     welcomeOverlay.addEventListener("click", (e) => {
