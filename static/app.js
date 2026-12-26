@@ -236,6 +236,7 @@ function buildTripSnapshot(name) {
             lifelistSource,
             listType,
             searchMode,
+            locationName,
             lastRequestBody: structuredClone(lastRequestBody),
         },
         lifeList: [...lifeList],
@@ -253,6 +254,7 @@ function updateActiveTripState() {
     if (!trip) return;
     trip.itinerary = structuredClone(itinerary);
     trip.seenSpecies = [...seenSpecies];
+    trip.searchParams.lastRequestBody = structuredClone(lastRequestBody); // changes on re-optimizing
     trip.updatedAt = new Date().toISOString();
     if (lastResultsData) trip.resultsData = structuredClone(lastResultsData);
     localStorage.setItem("saved-trips", JSON.stringify(trips));
@@ -320,6 +322,13 @@ function applySidebarFromTrip(trip) {
     document.getElementById("region-inputs").style.display = trip.searchParams.searchMode === "region" ? "" : "none";
     document.getElementById("driving-inputs").style.display = trip.searchParams.searchMode === "driving" ? "" : "none";
 
+    // Search area
+    if (trip.searchParams.searchMode === "driving") {
+        restoreDrivingArea(body, trip.searchParams.locationName);
+    } else {
+        restoreRegionArea(body);
+    }
+
     // Dates
     if (body.start_date) {
         const [, sm, sd] = body.start_date.split("-").map(Number);
@@ -360,6 +369,35 @@ function applySidebarFromTrip(trip) {
     const btn = document.getElementById("optimize-btn");
     btn.disabled = false;
     btn.textContent = "Re-optimize Trip";
+}
+
+// Select the regions a saved search covered, so re-optimizing searches them again.
+function restoreRegionArea(body) {
+    const countyPairs = body.state_counties || [];
+    // County searches don't record a country, so look it up
+    const countries = body.countries || (body.country ? [body.country] : Object.keys(searchAreas).filter(c =>
+        countyPairs.some(({ state, county }) => searchAreas[c][state]?.includes(county))));
+    selectedCountries = new Set(countries);
+    selectedStates = new Set(body.states || countyPairs.map(p => p.state));
+    selectedCounties = new Set(countyPairs.map(p => `${p.state}|${p.county}`));
+    // Until the region lists load, the selections are enough to search with.
+    // This runs again when they arrive.
+    if (Object.keys(searchAreas).length === 0) return;
+    populateMultiSelect("country", Object.keys(searchAreas).sort(), selectedCountries, onCountryChange);
+    updateMultiSelectDisplay("country", selectedCountries, "World (all countries)");
+    refreshStateDropdown();
+    refreshCountyDropdown();
+}
+
+function restoreDrivingArea(body, name) {
+    if (body.center_lat == null || body.center_lon == null) return;
+    centerLat = body.center_lat;
+    centerLon = body.center_lon;
+    const coordinates = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
+    locationName = name || coordinates; // older trips didn't save the name
+    locationInput.value = locationName;
+    locationSelected.textContent = coordinates;
+    document.getElementById("max-driving-minutes").value = body.max_driving_minutes;
 }
 
 function lockSidebar() {
@@ -565,6 +603,8 @@ fetch("/api/search-areas")
         populateMultiSelect("country", Object.keys(data).sort(), selectedCountries, onCountryChange);
         refreshStateDropdown();
         refreshCountyDropdown();
+        // A trip was loaded before the region lists were
+        if (activeTripId && searchMode === "region" && lastRequestBody) restoreRegionArea(lastRequestBody);
     });
 
 function onCountryChange() {
@@ -1547,7 +1587,8 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
         k,
         confidence: getConfidence(),
     };
-    const noun = targetNoun();
+    // A trip's life list is fixed, but its scope isn't restored to the sidebar
+    const noun = activeTripId ? lastResultsData?.noun || "targets" : targetNoun();
 
     if (targetMode === "search") {
         body.target_species = selectedSpeciesList.map(sp => sp.comName).filter(s => !seenSpecies.has(s));
