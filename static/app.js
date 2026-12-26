@@ -2866,7 +2866,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".form-group:has(.search-mode-btn)",
             title: "Set Your Search Area",
-            desc: "Pick countries, states or counties, or search by driving time from a starting point (North America and New Zealand).",
+            desc: "Pick countries, states or counties, or search by driving time from a starting point.",
             prefer: "right"
         },
         {
@@ -2882,13 +2882,6 @@ speciesInput.addEventListener("focus", () => {
             prefer: "right"
         },
         {
-            selector: "#optimize-btn",
-            title: "Find Hotspots",
-            desc: "Find the set of hotspots that together give you the best chance at your targets.",
-            prefer: "right",
-            mobilePrefer: "top"
-        },
-        {
             selector: ".results-mode-toggle",
             title: "Explore & Plan",
             desc: "Switch between Explore mode to browse recommended hotspots, and Plan mode to build a custom itinerary.",
@@ -2897,7 +2890,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".hotspot-card",
             title: "Hotspot Cards",
-            desc: "The green number is how many targets to expect here. Open a card for each bird's odds, whether it was seen in the last 30 days, and a link to exclude the hotspot and search again.",
+            desc: "The green number is how many targets to expect here. Open a card for each bird's odds, recent sighting status, and helpful links.",
             prefer: "left",
             onEnter: "openFirstCard"
         },
