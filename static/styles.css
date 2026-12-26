@@ -332,13 +332,6 @@ button.primary:disabled { background: var(--disabled); cursor: not-allowed; }
     display: flex; align-items: center; justify-content: center;
 }
 .map-fit-btn:hover { background: var(--hover); }
-.leaflet-bar a {
-    background-color: var(--bg-surface) !important;
-    color: var(--text) !important;
-    border-bottom-color: var(--border) !important;
-}
-.leaflet-bar a:hover { background-color: var(--hover) !important; }
-.leaflet-bar { border-color: var(--border) !important; }
 
 .hotspot-card {
     background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px;

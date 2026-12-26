@@ -24,6 +24,9 @@ Entries from before 1.0.0 are grouped by date only.
   "targets".
 - Updated the walkthrough's itinerary and map stops to match.
 
+### Removed
+- The map's plus and minus buttons. Scroll, pinch or double-click to zoom.
+
 ### Fixed
 - Selecting several countries searches those countries instead of the whole world.
 - Region search shows every place with the exact name you typed, not just the first 10.

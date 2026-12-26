@@ -1779,7 +1779,7 @@ function renderResults(data) {
     // Initialize map
     if (map) { map.remove(); map = null; }
 
-    map = L.map("map");
+    map = L.map("map", { zoomControl: false });
     const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
     const tiles = tileSets[theme];
     tileLayer = L.tileLayer(tiles.url, { attribution: tiles.attribution }).addTo(map);
