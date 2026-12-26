@@ -40,6 +40,10 @@ database in `sample_data/`. Set `FLEDGLING_DB` to use another database:
 FLEDGLING_DB=data/combined.duckdb ./run.sh
 ```
 
+To test on a phone, connect it to the same Wi-Fi and open `http://<your computer's IP>:8000`
+(on a Mac, `ipconfig getifaddr en0` prints the IP). Anyone on that network can open it while it
+runs; use `UVICORN_HOST=127.0.0.1 ./run.sh` to keep it to your computer.
+
 ### Sample data
 
 `sample_data/` holds a small database of 30 invented hotspots in four countries, so the app

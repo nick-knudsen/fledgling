@@ -38,6 +38,7 @@ Entries from before 1.0.0 are grouped by date only.
 - `/api/optimize` accepts `offset` and `countries`, and returns `has_more` and a `recently_birded` for each hotspot.
   `/api/hotspot-details` also returns `recently_birded`, and `/api/search-hotspots` accepts `countries`.
 - Added a synthetic database in `sample_data/` for development, which `run.sh` now uses. `FLEDGLING_DB` selects another.
+- `run.sh` accepts connections from other devices on the network, for testing on a phone.
 
 ## 1.0.1 - 2026-12-26
 

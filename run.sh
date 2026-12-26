@@ -2,6 +2,8 @@
 # Run Fledgling with auto-reload, locally or in a Codespace: ./run.sh [port]
 # Uses the synthetic database in sample_data/. To use a real one:
 #   FLEDGLING_DB=data/combined.duckdb ./run.sh
+# Other devices on the network, such as a phone, can open it too. To prevent that:
+#   UVICORN_HOST=127.0.0.1 ./run.sh
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -24,5 +26,7 @@ echo "Using database: $FLEDGLING_DB" >&2
 if [ ! -f "$FLEDGLING_DB" ]; then
   echo "Warning: $FLEDGLING_DB is missing. The page will load, but searches will fail." >&2
 fi
+
+export UVICORN_HOST="${UVICORN_HOST:-0.0.0.0}"
 
 exec uv run --locked uvicorn api:app --reload --port "${1:-8000}"

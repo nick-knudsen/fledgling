@@ -227,7 +227,8 @@ function deleteTripFromStorage(tripId) {
 
 function buildTripSnapshot(name) {
     return {
-        id: crypto.randomUUID(),
+        // Browsers leave randomUUID out over plain http, as when testing on a phone
+        id: crypto.randomUUID?.() ?? String(Date.now()),
         name,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
