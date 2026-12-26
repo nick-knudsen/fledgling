@@ -2805,7 +2805,7 @@ speciesInput.addEventListener("focus", () => {
 // ── Walkthrough ──────────────────────────────────────────────────────
 (function() {
     const STORAGE_KEY = "walkthrough-completed";
-    const FIRST_RESULTS_STEP = 6;
+    const FIRST_RESULTS_STEP = 7;
 
     const MOCK_DATA = {
         num_candidate_hotspots: 47,
@@ -2845,14 +2845,14 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".form-group:has(.target-mode-btn)",
             title: "Choose Your Targets",
-            desc: "Search for a specific species...",
+            desc: "Search for one or more species...",
             prefer: "right",
             onEnter: "switchToSearch"
         },
         {
             selector: ".form-group:has(.target-mode-btn)",
             title: "Choose Your Targets",
-            desc: "...or upload your eBird data to find birds you haven't seen yet.",
+            desc: "...or upload your eBird data to find birds you haven't seen yet, in your life or this year, anywhere or in one region.",
             prefer: "right",
             onEnter: "switchToLifelist"
         },
@@ -2866,19 +2866,25 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".form-group:has(.search-mode-btn)",
             title: "Set Your Search Area",
-            desc: "Search by geographic region or by driving time from a location.",
+            desc: "Pick countries, states or counties, or search by driving time from a starting point (North America and New Zealand).",
             prefer: "right"
         },
         {
             selector: ".date-row",
             title: "Pick a Date Range",
-            desc: "Narrow results to a specific window. Detection probabilities are calculated from eBird checklists in this period.",
+            desc: "Choose when you're going. Probabilities come from checklists around these dates in all past years.",
+            prefer: "right"
+        },
+        {
+            selector: ".form-group:has(#confidence-select)",
+            title: "Set Your Confidence",
+            desc: "Conservative favors hotspots with lots of checklists. Optimistic gives lightly birded spots more of a chance, with less certain numbers.",
             prefer: "right"
         },
         {
             selector: "#optimize-btn",
             title: "Find Hotspots",
-            desc: "Run the optimizer to find the best birding hotspots for your targets, area, and dates.",
+            desc: "Find the set of hotspots that together give you the best chance at your targets.",
             prefer: "right",
             mobilePrefer: "top"
         },
@@ -2891,40 +2897,47 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".hotspot-card",
             title: "Hotspot Cards",
-            desc: "Each card shows a hotspot's expected target species and detection probabilities. Click to expand and see details.",
+            desc: "The green number is how many targets to expect here. Open a card for each bird's odds, whether it was seen in the last 30 days, and a link to exclude the hotspot and search again.",
             prefer: "left",
-            onEnter: "switchToExplore"
+            onEnter: "openFirstCard"
         },
         {
             selector: ".add-itinerary-btn",
             title: "Build Your Itinerary",
-            desc: "Click the + button to add a hotspot to your trip itinerary.",
+            desc: "Click + to add a hotspot to your trip. The blue marginal number on the other cards updates to show what each would still add.",
             prefer: "left",
             onEnter: "switchToExplore"
         },
         {
             selector: ".plan-card",
             title: "Your Itinerary",
-            desc: "Drag and drop cards to reorder your stops. The marginal gain updates based on visit order.",
+            desc: "Drag cards to reorder your stops, or click X to remove one. Each card shows what that stop adds to the ones before it.",
             prefer: "left",
             onEnter: "switchToPlan"
         },
         {
-            selector: ".remove-itinerary-btn",
-            title: "Remove a Stop",
-            desc: "Click the X button to remove a hotspot from your itinerary.",
+            selector: ".hotspot-search",
+            title: "Add Any Hotspot",
+            desc: "Already have a spot in mind? Search for it by name and add it to your plan.",
+            prefer: "left"
+        },
+        {
+            // Only Plan mode has the driving time, so this never matches the Explore metrics.
+            selector: ".metrics:has(#driving-time-value)",
+            title: "Your Trip at a Glance",
+            desc: "See how many targets to expect across the whole trip, and the driving time between stops.",
             prefer: "left"
         },
         {
             selector: "#trip-save-btn",
             title: "Save Your Trip",
-            desc: "Save your itinerary as a named trip. Load it later to track species seen and re-optimize on the go.",
+            desc: "Save your itinerary as a named trip, then load it later to check off birds and re-optimize as you go. Trips are saved in this browser only.",
             prefer: "right"
         },
         {
             selector: "#map",
             title: "Interactive Map",
-            desc: "Hotspots appear on the map with ranked markers. Click a marker to jump to that hotspot's card.",
+            desc: "Letters are suggested hotspots and numbers are your stops in order. Click a marker to jump to its card.",
             prefer: "left"
         },
         {
@@ -2936,13 +2949,19 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: "#learn-more-btn",
             title: "Learn More",
-            desc: "Curious about the math? Click here to learn how the optimizer picks the best hotspots.",
+            desc: "Curious about the math? See how fledgling estimates your odds and picks hotspots.",
             prefer: "right"
         },
         {
             selector: "#tour-help-btn",
             title: "Need Help?",
             desc: "You can retake this tour any time by clicking this button.",
+            prefer: "right"
+        },
+        {
+            selector: "#discord-btn",
+            title: "Questions, comments, or feature requests?",
+            desc: "Join the Discord!",
             prefer: "right"
         },
     ];
@@ -3039,7 +3058,8 @@ speciesInput.addEventListener("focus", () => {
         });
     }
 
-    function showStep() {
+    // direction is where to look for the next stop if this one's target is missing.
+    function showStep(direction = 1) {
         const step = steps[currentStep];
         cancelAnimationFrame(animationFrame);
         // Read before the step changes the page, which can clamp these.
@@ -3088,7 +3108,7 @@ speciesInput.addEventListener("focus", () => {
             document.getElementById("target-lifelist-inputs").style.display = "";
             document.getElementById("lifelist-upload-inputs").style.display = "none";
             document.getElementById("lifelist-fresh-inputs").style.display = "";
-        } else if (step.onEnter === "switchToExplore" && mockResultsActive) {
+        } else if ((step.onEnter === "switchToExplore" || step.onEnter === "openFirstCard") && mockResultsActive) {
             if (resultsMode !== "explore") {
                 resultsMode = "explore";
                 document.querySelectorAll(".results-mode-btn").forEach(b => {
@@ -3100,6 +3120,9 @@ speciesInput.addEventListener("focus", () => {
                     btn.style.pointerEvents = "none";
                     btn.style.opacity = "0.4";
                 });
+            }
+            if (step.onEnter === "openFirstCard") {
+                document.querySelector(".hotspot-card .hotspot-body").classList.add("open");
             }
         } else if (step.onEnter === "switchToPlan" && mockResultsActive) {
             // Ensure hotspots in itinerary for the plan view
@@ -3119,7 +3142,7 @@ speciesInput.addEventListener("focus", () => {
 
         if (!target) {
             // Skip missing elements
-            if (currentStep < steps.length - 1) { currentStep++; showStep(); }
+            if (currentStep < steps.length - 1) { currentStep += direction; showStep(direction); }
             else endWalkthrough();
             return;
         }
@@ -3158,7 +3181,7 @@ speciesInput.addEventListener("focus", () => {
         const doneBtn = document.getElementById("wt-done");
         if (skipBtn) skipBtn.addEventListener("click", endWalkthrough);
         if (nextBtn) nextBtn.addEventListener("click", () => { currentStep++; showStep(); });
-        if (prevBtn) prevBtn.addEventListener("click", () => { currentStep--; showStep(); });
+        if (prevBtn) prevBtn.addEventListener("click", () => { currentStep--; showStep(-1); });
         if (doneBtn) doneBtn.addEventListener("click", endWalkthrough);
     }
 

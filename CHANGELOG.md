@@ -11,9 +11,12 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Changed
 - The walkthrough scrolls smoothly from stop to stop instead of jumping.
+- The walkthrough has new stops for confidence, adding any hotspot, trip totals and the Discord, and clearer wording throughout.
+- The welcome panel gives examples of questions fledgling can answer, and says what it isn't for.
 
 ### Fixed
 - On short desktop windows, the walkthrough scrolls the sidebar to stops that were out of view.
+- The walkthrough's Back button no longer gets stuck when a stop isn't on the page.
 
 ### Internal
 - `AGENTS.md` asks agents to raise walkthrough stop changes when a feature changes.
