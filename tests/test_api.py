@@ -1,6 +1,7 @@
 import re
 from typing import get_args
 
+import duckdb
 import pytest
 from conftest import expected_prob
 from fastapi.testclient import TestClient
@@ -355,6 +356,92 @@ def test_region_check_rejects_western_aleutians():
 
 
 # --- /api/search-hotspots --------------------------------------------------
+
+
+def _optimize(client, **params):
+    resp = client.post(
+        "/api/optimize",
+        json={"start_date": "2023-04-10", "end_date": "2023-04-10", **params},
+    )
+    assert resp.status_code == 200
+    return resp.json()
+
+
+def _add_foreign_hotspots(db_path):
+    """Copies of hotspot 1's data in Canada (4) and Mexico (5)."""
+    con = duckdb.connect(db_path)
+    try:
+        for idx, lid, state, country in [(4, 4, "CA-QC", "CA"), (5, 5, "MX-OAX", "MX")]:
+            con.execute(
+                "INSERT INTO hotspots VALUES (?, ?, ?, 50.0, -70.0, 'X', ?, ?, 10)",
+                [idx, lid, f"Hotspot {country}", state, country],
+            )
+            con.execute(
+                "INSERT INTO detection_counts SELECT day_of_year, ?, species_idx, k, n "
+                "FROM detection_counts WHERE hotspot_idx = "
+                "(SELECT hotspot_idx FROM hotspots WHERE locality_id = 1)",
+                [idx],
+            )
+    finally:
+        con.close()
+
+
+def test_optimize_multiple_countries(client, sample_db_path):
+    _add_foreign_hotspots(sample_db_path)
+
+    def ids(**params):
+        return sorted(h["locality_id"] for h in _optimize(client, k=10, **params)["hotspots"])
+
+    assert ids() == [1, 2, 3, 4, 5]
+    assert ids(countries=["CA", "MX"]) == [4, 5]
+    assert ids(country="CA") == [4]
+    assert ids(states=["VT", "CA-QC"], countries=["US", "CA"]) == [1, 2, 4]
+    assert _optimize(client, countries=["CA", "MX"])["geographic_filter"] == "CA, MX"
+
+
+def test_optimize_offset_continues_the_same_ranking(client):
+    full = _optimize(client, k=3)
+    first = _optimize(client, k=2)
+    rest = _optimize(client, k=2, offset=2)
+    assert first["hotspots"] + rest["hotspots"] == full["hotspots"]
+    assert rest["total_expected_lifers"] == full["total_expected_lifers"]
+    assert [first["has_more"], rest["has_more"], full["has_more"]] == [True, False, False]
+    assert _optimize(client, k=2, offset=10)["hotspots"] == []
+
+
+def test_optimize_negative_offset_is_422(client):
+    resp = client.post(
+        "/api/optimize",
+        json={"start_date": "2023-04-10", "end_date": "2023-04-10", "offset": -1},
+    )
+    assert resp.status_code == 422
+
+
+def test_optimize_reports_whether_hotspots_were_recently_birded(client, monkeypatch):
+    recent = {1: {"Blue Jay"}, 2: set(), 3: None}  # None: the eBird lookup failed
+    monkeypatch.setattr(api, "fetch_recent_species", recent.get)
+    hotspots = {h["locality_id"]: h for h in _optimize(client, k=3)["hotspots"]}
+    assert {i: h["recently_birded"] for i, h in hotspots.items()} == {1: True, 2: False, 3: None}
+    observed = {
+        i: {sp["common_name"] for sp in h["target_species"] if sp["recently_observed"]}
+        for i, h in hotspots.items()
+    }
+    assert observed == {1: {"Blue Jay"}, 2: set(), 3: set()}
+
+
+def test_fetch_recent_species_is_none_when_ebird_fails(monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("unreachable")
+
+    monkeypatch.setattr(api, "urlopen", fail)
+    assert api.fetch_recent_species(1) is None
+
+
+def test_search_hotspots_filters_by_multiple_countries(client, sample_db_path):
+    _add_foreign_hotspots(sample_db_path)
+    resp = client.get("/api/search-hotspots", params={"q": "Hotspot", "countries": "CA,MX"})
+    assert resp.status_code == 200
+    assert [r["locality_id"] for r in resp.json()] == [4, 5]
 
 
 def test_search_hotspots_query_too_short_returns_empty(client):

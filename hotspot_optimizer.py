@@ -66,6 +66,7 @@ class OptimizationResult:
     geographic_filter: str
     species_combined_probs: list[SpeciesProb]
     num_total_hotspots: int = 0
+    has_more: bool = False  # another hotspot would still add expected species
 
 
 def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
@@ -89,7 +90,7 @@ def load_probability_matrix(
     life_list_names: list[str],
     state_counties: list[tuple[str, str]] | None = None,
     states: list[str] | None = None,
-    country: str | None = None,
+    countries: list[str] | None = None,
     locality_ids: list[int] | None = None,
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
@@ -132,12 +133,12 @@ def load_probability_matrix(
         state_placeholders = ", ".join("?" for _ in states)
         geo_filter = f"h.state IN ({state_placeholders})"
         params.extend(states)
-        if country:
-            geo_filter += " AND h.country = ?"
-            params.append(country)
-    elif country:
-        geo_filter = "h.country = ?"
-        params.append(country)
+        if countries:
+            geo_filter += f" AND h.country IN ({', '.join('?' for _ in countries)})"
+            params.extend(countries)
+    elif countries:
+        geo_filter = f"h.country IN ({', '.join('?' for _ in countries)})"
+        params.extend(countries)
 
     if exclude_locality_ids:
         exclude_placeholders = ", ".join("?" for _ in exclude_locality_ids)
@@ -281,9 +282,10 @@ def optimize_hotspots(
     start_date: date,
     end_date: date,
     k: int = 5,
+    offset: int = 0,
     state_counties: list[tuple[str, str]] | None = None,
     states: list[str] | None = None,
-    country: str | None = None,
+    countries: list[str] | None = None,
     locality_ids: list[int] | None = None,
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
@@ -293,6 +295,9 @@ def optimize_hotspots(
 
     `db` is either a database path (opened read-only for this call) or an
     existing connection, which is used as-is and left open.
+
+    `offset` skips that many of the best hotspots and returns the next `k`.
+    Totals and combined probabilities still cover the skipped ones.
     """
     days_of_year = date_range_to_days_of_year(start_date, end_date)
 
@@ -301,8 +306,8 @@ def optimize_hotspots(
         geo_parts.append(", ".join(c for _, c in state_counties))
     if states:
         geo_parts.append(", ".join(states))
-    if country:
-        geo_parts.append(country)
+    if countries:
+        geo_parts.append(", ".join(countries))
     geo_description = ", ".join(geo_parts) if geo_parts else "All areas"
 
     owns_con = isinstance(db, str)
@@ -310,7 +315,7 @@ def optimize_hotspots(
     try:
         hotspot_info, prob_matrix, species_list = load_probability_matrix(
             con, days_of_year, life_list_names,
-            state_counties=state_counties, states=states, country=country,
+            state_counties=state_counties, states=states, countries=countries,
             locality_ids=locality_ids, target_species=target_species,
             exclude_locality_ids=exclude_locality_ids, confidence=confidence,
         )
@@ -329,13 +334,18 @@ def optimize_hotspots(
             species_combined_probs=[],
         )
 
-    selected_indices, marginal_gains, final_miss_probs = greedy_optimize(prob_matrix, k)
+    selected_indices, marginal_gains, final_miss_probs = greedy_optimize(prob_matrix, offset + k)
+    remaining_gains = prob_matrix @ final_miss_probs
+    remaining_gains[selected_indices] = 0
+    has_more = bool((remaining_gains > 0).any())
 
     # Assemble results
     hotspots = []
     cumulative = 0.0
     for rank_idx, (mat_idx, gain) in enumerate(zip(selected_indices, marginal_gains, strict=True)):
         cumulative += gain
+        if rank_idx < offset:
+            continue
         row = hotspot_info.iloc[mat_idx]
 
         species_probs = []
@@ -374,4 +384,5 @@ def optimize_hotspots(
         date_range=(start_date, end_date),
         geographic_filter=geo_description,
         species_combined_probs=combined_probs,
+        has_more=has_more,
     )

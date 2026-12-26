@@ -128,13 +128,13 @@ def test_load_probability_matrix_filters_by_state_county(sample_con):
     assert list(hotspot_info["locality_id"]) == [3]
 
 
-def test_load_probability_matrix_states_and_country_combine_with_and(sample_con):
+def test_load_probability_matrix_states_and_countries_combine_with_and(sample_con):
     hotspot_info, _, _ = load_probability_matrix(
         sample_con,
         days_of_year=[100],
         life_list_names=[],
         states=["VT"],
-        country="US",
+        countries=["US"],
     )
     assert list(hotspot_info["locality_id"]) == [1, 2]
 
