@@ -1792,6 +1792,31 @@ function renderResults(data) {
 // support the Fullscreen API for page elements.
 const FULLSCREEN_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="14" x2="14" y2="2"/><polyline points="8.5,2 14,2 14,7.5"/><polyline points="7.5,14 2,14 2,8.5"/></svg>`;
 
+let viewBeforeFullscreen = null; // {center, zoom} of the small map
+
+// Zoom as far in as all the markers allow, using fractional zoom levels because
+// whole ones can leave the world map shorter than a phone screen.
+function fitFullscreenMap() {
+    const points = Object.values(markers).map(m => m.getLatLng());
+    if (!map || points.length === 0) return;
+    const bounds = L.latLngBounds(points);
+    const snap = map.options.zoomSnap;
+    map.options.zoomSnap = 0;
+    const zoom = map.getBoundsZoom(bounds, false, L.point(40, 40));
+    const center = map.project(bounds.getNorthWest(), zoom).add(map.project(bounds.getSouthEast(), zoom)).divideBy(2);
+    // Don't show blank space past the top or bottom of the world, or if that
+    // can't be avoided, keep it to a minimum by centering the world
+    const world = map.getPixelWorldBounds(zoom);
+    const halfHeight = map.getSize().y / 2;
+    if (world.max.y - world.min.y >= halfHeight * 2) {
+        center.y = Math.max(world.min.y + halfHeight, Math.min(world.max.y - halfHeight, center.y));
+    } else {
+        center.y = (world.min.y + world.max.y) / 2;
+    }
+    map.setView(map.unproject(center, zoom), zoom, { animate: false });
+    map.options.zoomSnap = snap;
+}
+
 function setMapFullscreen(on) {
     const mapEl = document.querySelector(".results-map");
     if (!mapEl || mapEl.classList.contains("fullscreen") === on) return;
@@ -1801,7 +1826,11 @@ function setMapFullscreen(on) {
     const btn = document.getElementById("map-fullscreen-btn");
     btn.innerHTML = on ? "&times;" : FULLSCREEN_ICON;
     btn.setAttribute("aria-label", on ? "Exit full-screen map" : "Full-screen map");
-    if (map) map.invalidateSize({ animate: false });
+    if (!map) return;
+    if (on) viewBeforeFullscreen = { center: map.getCenter(), zoom: map.getZoom() };
+    map.invalidateSize({ animate: false });
+    if (on) fitFullscreenMap();
+    else map.setView(viewBeforeFullscreen.center, viewBeforeFullscreen.zoom, { animate: false });
 }
 window.matchMedia("(max-width: 768px)").addEventListener("change", () => setMapFullscreen(false));
 document.addEventListener("keydown", (e) => {
@@ -1939,7 +1968,10 @@ function updateMap(fitToResults = false) {
                 btn.title = "Zoom to fit all hotspots";
                 btn.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><polyline points="1,5 1,1 5,1"/><polyline points="11,1 15,1 15,5"/><polyline points="15,11 15,15 11,15"/><polyline points="5,15 1,15 1,11"/></svg>`;
                 L.DomEvent.disableClickPropagation(btn);
-                btn.addEventListener("click", () => map.fitBounds(allBounds, { padding: [30, 30] }));
+                btn.addEventListener("click", () => {
+                    if (document.querySelector(".results-map.fullscreen")) fitFullscreenMap();
+                    else map.fitBounds(allBounds, { padding: [30, 30] });
+                });
                 return btn;
             }
         });
