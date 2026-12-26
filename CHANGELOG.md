@@ -10,7 +10,7 @@ Entries from before 1.0.0 are grouped by date only.
 ## Unreleased
 
 ### Added
-- "Load 10 more hotspots" button under the search results.
+- "Load more" button under the search results.
 - "See all" button on hotspots with more than 25 targets.
 - Full-screen map on phones.
 - Clicking a hotspot's check mark in Explore removes it from your plan.
