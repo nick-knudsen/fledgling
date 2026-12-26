@@ -581,8 +581,10 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
 /* Walkthrough */
 .walkthrough-overlay {
     display: none; position: fixed; inset: 0; z-index: 2500;
+    pointer-events: none; /* the highlighted target stays clickable through the cutout */
 }
 .walkthrough-overlay.open { display: block; }
+.walkthrough-backdrop, .walkthrough-bubble { pointer-events: auto; }
 .walkthrough-backdrop {
     position: fixed; inset: 0;
     background: rgba(0,0,0,0.5);
@@ -645,8 +647,9 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
 .walkthrough-btn.secondary:hover { border-color: var(--accent); color: var(--accent); }
 .walkthrough-btn.skip { background: none; color: var(--text-secondary); border: none; font-size: 0.75rem; }
 .walkthrough-btn.skip:hover { color: var(--text); }
+/* Stays under the overlay so it never covers the bubble. The backdrop's cutout shows it. */
 .walkthrough-target-highlight {
-    position: relative; z-index: 2501;
+    position: relative; z-index: 1;
     box-shadow: 0 0 0 4px var(--accent), 0 0 0 6px rgba(26,115,232,0.2);
     border-radius: 6px;
 }
