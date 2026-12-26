@@ -2814,7 +2814,6 @@ speciesInput.addEventListener("focus", () => {
 // ── Walkthrough ──────────────────────────────────────────────────────
 (function() {
     const STORAGE_KEY = "walkthrough-completed";
-    const FIRST_RESULTS_STEP = 7;
 
     const MOCK_DATA = {
         num_candidate_hotspots: 47,
@@ -2967,6 +2966,9 @@ speciesInput.addEventListener("focus", () => {
             prefer: "right"
         },
     ];
+
+    // Steps from here on need search results on the page.
+    const FIRST_RESULTS_STEP = steps.findIndex(step => step.selector === ".results-mode-toggle");
 
     let currentStep = 0;
     let currentHighlight = null;

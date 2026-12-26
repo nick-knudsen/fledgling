@@ -43,5 +43,6 @@ Put the choice to Nick before you finish: name the stops affected, draft the wor
 add, change, remove or leave them. Don't change stops without an answer, except to update a `selector` you renamed. If
 no stop is affected, say so in one line.
 
-When stops change, update `FIRST_RESULTS_STEP` (the index of the first stop that needs search results) and run through
-the whole tour, forwards and back, at desktop and phone widths.
+When stops change, keep the "Explore & Plan" stop first among those that need search results, or update
+`FIRST_RESULTS_STEP`, which finds it by its selector. Then run through the whole tour, forwards and back, at desktop and
+phone widths.
