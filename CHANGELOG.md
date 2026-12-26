@@ -20,20 +20,15 @@ Entries from before 1.0.0 are grouped by date only.
 - Searches always start with 10 hotspots, so the Number of Results setting is gone.
 - Suggested hotspots are now numbered, and the stops in your plan are lettered.
 - Hotspots nobody has birded in the last 30 days show a dash instead of a red X for each species.
-- Results say "lifers" only when you search with your whole life list. Year lists, regional lists and Start Fresh say
-  "targets".
-- Updated the walkthrough's itinerary and map stops to match.
 
 ### Removed
 - The map's plus and minus buttons. Scroll, pinch or double-click to zoom.
 
 ### Fixed
 - Selecting several countries searches those countries instead of the whole world.
-- Region search shows every place with the exact name you typed, not just the first 10.
+- Region search shows every place with an exact match, not just the first 10.
 - "Select All" and "Clear Selection" no longer scroll over "Select Multiple".
-- The walkthrough's map shows the sample itinerary's stops as stops, not as suggestions.
-- Re-optimizing a saved trip after reloading the page searches the trip's own area instead of the whole world. Trips
-  saved with several countries selected before this release still search the whole world.
+- Re-optimizing a saved trip after reloading the page searches the trip's own area instead of the whole world.
 - The area around the map and the map's credits are dark in dark mode.
 - Cancelling the Save Trip dialog no longer turns off the Save button.
 - When recent sightings can't be loaded from eBird, species show a question mark instead of a red X.
