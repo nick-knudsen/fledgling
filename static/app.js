@@ -24,7 +24,8 @@ let hotspotSearchTimeout = null;
 let activeHotspotSearchIndex = -1;
 let activeTripId = null;
 let seenSpecies = new Set();
-let tripDirty = false;
+let tripDirty = false; // anything unsaved, including new search results
+let itineraryDirty = false; // unsaved itinerary edits, which leaving the page would lose
 
 applyTheme(getSystemTheme());
 
@@ -43,20 +44,27 @@ document.getElementById("theme-toggle").addEventListener("click", () => {
 // body in place while a dialog is open and restore the position on close.
 let lockedScrollY = null;
 
-function openHelpOverlay(id) {
-    document.getElementById(id).classList.add("open");
+function lockPageScroll() {
     if (lockedScrollY !== null) return;
     lockedScrollY = window.scrollY;
     document.body.style.top = `-${lockedScrollY}px`;
     document.body.classList.add("scroll-locked");
 }
-function closeHelpOverlay(id) {
-    document.getElementById(id).classList.remove("open");
-    if (lockedScrollY === null || document.querySelector(".help-dialog-overlay.open")) return;
+function unlockPageScroll() {
+    if (lockedScrollY === null || document.querySelector(".help-dialog-overlay.open, .results-map.fullscreen")) return;
     document.body.classList.remove("scroll-locked");
     document.body.style.top = "";
     window.scrollTo(0, lockedScrollY);
     lockedScrollY = null;
+}
+
+function openHelpOverlay(id) {
+    document.getElementById(id).classList.add("open");
+    lockPageScroll();
+}
+function closeHelpOverlay(id) {
+    document.getElementById(id).classList.remove("open");
+    unlockPageScroll();
 }
 
 // Upload help dialog
@@ -110,17 +118,34 @@ function markTripDirty() {
     tripSaveBtn.disabled = false;
 }
 
+function markItineraryDirty() {
+    itineraryDirty = true;
+    markTripDirty();
+}
+
+function clearTripDirty() {
+    tripDirty = false;
+    itineraryDirty = false;
+    tripSaveBtn.disabled = true;
+}
+
+window.addEventListener("beforeunload", (e) => {
+    // An emptied new trip has nothing to lose.
+    if (!itineraryDirty || (!activeTripId && itinerary.length === 0)) return;
+    e.preventDefault();
+    e.returnValue = ""; // older browsers need this to show the prompt
+});
+
 tripSaveBtn.disabled = true;
 tripSaveBtn.addEventListener("click", () => {
     if (!tripDirty) return;
     if (activeTripId) {
         updateActiveTripState();
+        clearTripDirty();
     } else {
         if (!lastResultsData) return;
-        showSaveTripDialog();
+        showSaveTripDialog(); // saveCurrentTrip marks the trip clean, so cancelling keeps it unsaved
     }
-    tripDirty = false;
-    tripSaveBtn.disabled = true;
 });
 
 tripSelectDisplay.addEventListener("click", (e) => {
@@ -202,7 +227,8 @@ function deleteTripFromStorage(tripId) {
 
 function buildTripSnapshot(name) {
     return {
-        id: crypto.randomUUID(),
+        // Browsers leave randomUUID out over plain http, as when testing on a phone
+        id: crypto.randomUUID?.() ?? String(Date.now()),
         name,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -211,6 +237,7 @@ function buildTripSnapshot(name) {
             lifelistSource,
             listType,
             searchMode,
+            locationName,
             lastRequestBody: structuredClone(lastRequestBody),
         },
         lifeList: [...lifeList],
@@ -228,6 +255,7 @@ function updateActiveTripState() {
     if (!trip) return;
     trip.itinerary = structuredClone(itinerary);
     trip.seenSpecies = [...seenSpecies];
+    trip.searchParams.lastRequestBody = structuredClone(lastRequestBody); // changes on re-optimizing
     trip.updatedAt = new Date().toISOString();
     if (lastResultsData) trip.resultsData = structuredClone(lastResultsData);
     localStorage.setItem("saved-trips", JSON.stringify(trips));
@@ -236,8 +264,7 @@ function updateActiveTripState() {
 function loadTrip(tripId) {
     const trip = getSavedTrips().find(t => t.id === tripId);
     if (!trip) return;
-    tripDirty = false;
-    tripSaveBtn.disabled = true;
+    clearTripDirty();
     activeTripId = trip.id;
     targetMode = trip.searchParams.targetMode;
     lifelistSource = trip.searchParams.lifelistSource;
@@ -260,8 +287,7 @@ function loadTrip(tripId) {
 function unloadTrip() {
     activeTripId = null;
     seenSpecies.clear();
-    tripDirty = false;
-    tripSaveBtn.disabled = true;
+    clearTripDirty();
     unlockSidebar();
     updateTripSelectDisplay();
     renderResultsView();
@@ -297,6 +323,13 @@ function applySidebarFromTrip(trip) {
     document.getElementById("region-inputs").style.display = trip.searchParams.searchMode === "region" ? "" : "none";
     document.getElementById("driving-inputs").style.display = trip.searchParams.searchMode === "driving" ? "" : "none";
 
+    // Search area
+    if (trip.searchParams.searchMode === "driving") {
+        restoreDrivingArea(body, trip.searchParams.locationName);
+    } else {
+        restoreRegionArea(body);
+    }
+
     // Dates
     if (body.start_date) {
         const [, sm, sd] = body.start_date.split("-").map(Number);
@@ -310,9 +343,6 @@ function applySidebarFromTrip(trip) {
         document.getElementById("end-month").dispatchEvent(new Event("change"));
         document.getElementById("end-day").value = ed;
     }
-
-    // K
-    document.getElementById("k-input").value = body.k || 5;
 
     // Confidence (trips saved before this setting existed used 90%)
     setConfidence(body.confidence || DEFAULT_CONFIDENCE);
@@ -340,6 +370,35 @@ function applySidebarFromTrip(trip) {
     const btn = document.getElementById("optimize-btn");
     btn.disabled = false;
     btn.textContent = "Re-optimize Trip";
+}
+
+// Select the regions a saved search covered, so re-optimizing searches them again.
+function restoreRegionArea(body) {
+    const countyPairs = body.state_counties || [];
+    // County searches don't record a country, so look it up
+    const countries = body.countries || (body.country ? [body.country] : Object.keys(searchAreas).filter(c =>
+        countyPairs.some(({ state, county }) => searchAreas[c][state]?.includes(county))));
+    selectedCountries = new Set(countries);
+    selectedStates = new Set(body.states || countyPairs.map(p => p.state));
+    selectedCounties = new Set(countyPairs.map(p => `${p.state}|${p.county}`));
+    // Until the region lists load, the selections are enough to search with.
+    // This runs again when they arrive.
+    if (Object.keys(searchAreas).length === 0) return;
+    populateMultiSelect("country", Object.keys(searchAreas).sort(), selectedCountries, onCountryChange);
+    updateMultiSelectDisplay("country", selectedCountries, "World (all countries)");
+    refreshStateDropdown();
+    refreshCountyDropdown();
+}
+
+function restoreDrivingArea(body, name) {
+    if (body.center_lat == null || body.center_lon == null) return;
+    centerLat = body.center_lat;
+    centerLon = body.center_lon;
+    const coordinates = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
+    locationName = name || coordinates; // older trips didn't save the name
+    locationInput.value = locationName;
+    locationSelected.textContent = coordinates;
+    document.getElementById("max-driving-minutes").value = body.max_driving_minutes;
 }
 
 function lockSidebar() {
@@ -372,8 +431,7 @@ function saveCurrentTrip(name) {
     const trip = buildTripSnapshot(name);
     activeTripId = trip.id;
     saveTripToStorage(trip);
-    tripDirty = false;
-    tripSaveBtn.disabled = true;
+    clearTripDirty();
     applySidebarFromTrip(trip);
     lockSidebar();
     updateTripSelectDisplay();
@@ -390,7 +448,7 @@ function showSaveTripDialog() {
 function toggleSeenSpecies(commonName) {
     if (seenSpecies.has(commonName)) seenSpecies.delete(commonName);
     else seenSpecies.add(commonName);
-    markTripDirty();
+    markItineraryDirty();
     renderResultsView();
     updateMap();
 }
@@ -546,6 +604,8 @@ fetch("/api/search-areas")
         populateMultiSelect("country", Object.keys(data).sort(), selectedCountries, onCountryChange);
         refreshStateDropdown();
         refreshCountyDropdown();
+        // A trip was loaded before the region lists were
+        if (activeTripId && searchMode === "region" && lastRequestBody) restoreRegionArea(lastRequestBody);
     });
 
 function onCountryChange() {
@@ -646,10 +706,13 @@ function populateMultiSelect(id, items, selectedSet, onChange) {
     const multiBtn = document.createElement("button");
     multiBtn.textContent = "Select Multiple";
     actions.appendChild(multiBtn);
-    dropdown.appendChild(actions);
+    const header = document.createElement("div");
+    header.className = "multi-select-header";
+    header.appendChild(actions);
+    dropdown.appendChild(header);
 
     const subActions = document.createElement("div");
-    subActions.className = "multi-select-actions multi-select-sub-actions";
+    subActions.className = "multi-select-actions";
     subActions.style.display = "none";
     const selectAllBtn = document.createElement("button");
     selectAllBtn.textContent = "Select All";
@@ -657,7 +720,7 @@ function populateMultiSelect(id, items, selectedSet, onChange) {
     clearBtn.textContent = "Clear Selection";
     subActions.appendChild(selectAllBtn);
     subActions.appendChild(clearBtn);
-    dropdown.appendChild(subActions);
+    header.appendChild(subActions);
 
     multiBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -845,7 +908,8 @@ function searchRegions(query, index) {
         if (lo[a.level] !== lo[b.level]) return lo[a.level] - lo[b.level];
         return a.name.localeCompare(b.name);
     });
-    return results.slice(0, 10);
+    // Show every exact match, however many places share the name
+    return results.filter((r, i) => i < 10 || r.score === -1);
 }
 
 function regionSearchContext(r) {
@@ -1138,7 +1202,6 @@ function addScrollWheel(id, min, max) {
     });
 }
 addScrollWheel("max-driving-minutes", 1, 480);
-addScrollWheel("k-input", 1, 20);
 document.getElementById("max-driving-minutes").addEventListener("input", updateOptimizeBtn);
 
 locationInput.addEventListener("blur", () => {
@@ -1455,6 +1518,15 @@ function updateLifeList() {
     status.className = "form-hint loaded";
 }
 
+// "lifers" only fits a whole life list: not a year list, and not one region's.
+// Set when a search runs and kept with its results, so changing the sidebar
+// doesn't relabel them.
+function targetNoun() {
+    const wholeLifeList = targetMode === "lifelist" && lifelistSource === "upload"
+        && listType === "life" && !document.getElementById("scope-country").value;
+    return wholeLifeList ? "lifers" : "targets";
+}
+
 function parseCSVLine(line) {
     const result = [];
     let current = "";
@@ -1488,13 +1560,15 @@ function parseCSVLine(line) {
 // Run optimization
 let lastRequestBody = null;
 let excludedLocalityIds = [];
+const RESULTS_PER_LOAD = 10;
+let newlyLoadedIds = new Set(); // hotspots added by the latest "load more"
 
 document.getElementById("optimize-btn").addEventListener("click", async () => {
     excludedLocalityIds = [];
     await runOptimization();
 });
 
-async function runOptimization() {
+async function runOptimization(k = RESULTS_PER_LOAD) {
     const btnLabel = activeTripId ? "Re-optimize Trip" : "Find Hotspots";
     resultsMode = "explore";
     const btn = document.getElementById("optimize-btn");
@@ -1511,11 +1585,11 @@ async function runOptimization() {
     const body = {
         start_date: getDateValue("start"),
         end_date: getDateValue("end"),
-        k: parseInt(document.getElementById("k-input").value) || 5,
+        k,
         confidence: getConfidence(),
     };
-    const kInput = document.getElementById("k-input");
-    if (!kInput.value) kInput.value = 5;
+    // A trip's life list is fixed, but its scope isn't restored to the sidebar
+    const noun = activeTripId ? lastResultsData?.noun || "targets" : targetNoun();
 
     if (targetMode === "search") {
         body.target_species = selectedSpeciesList.map(sp => sp.comName).filter(s => !seenSpecies.has(s));
@@ -1554,9 +1628,9 @@ async function runOptimization() {
             });
         } else if (states.length > 0) {
             body.states = states;
-            if (countries.length > 0) body.country = countries[0];
-        } else if (countries.length === 1) {
-            body.country = countries[0];
+            body.countries = countries; // some countries share state names
+        } else if (countries.length > 0) {
+            body.countries = countries;
         }
     }
 
@@ -1587,12 +1661,16 @@ async function runOptimization() {
             throw new Error(msg);
         }
         const data = await resp.json();
+        data.noun = noun;
+        data.next_offset = k;
+        newlyLoadedIds.clear();
         renderResults(data);
         markTripDirty();
     } catch (err) {
         const msg = err instanceof TypeError
             ? "Connection lost. Please check your internet and try again."
             : err.message;
+        setMapFullscreen(false);
         document.getElementById("results").innerHTML =
             `<div class="empty-state"><p>${msg}</p></div>`;
     } finally {
@@ -1601,12 +1679,64 @@ async function runOptimization() {
     }
 }
 
+// How many hotspots have been requested so far. Trips saved before "load more"
+// existed asked for all of theirs in one search.
+function nextResultsOffset(data) {
+    return data.next_offset ?? lastRequestBody?.k ?? data.hotspots.length;
+}
+
+async function loadMoreResults() {
+    const btn = document.getElementById("load-more-btn");
+    btn.disabled = true;
+    btn.textContent = "Loading...";
+
+    const results = lastResultsData;
+    const offset = nextResultsOffset(results);
+    let more;
+    try {
+        // Repeat the original search, not whatever the sidebar says now
+        const resp = await fetch("/api/optimize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...lastRequestBody, k: RESULTS_PER_LOAD, offset }),
+        });
+        if (!resp.ok) throw new Error(`Server error (${resp.status})`);
+        more = await resp.json();
+    } catch (err) {
+        console.error("Error loading more hotspots:", err);
+        btn.disabled = false;
+        btn.textContent = "Couldn't load more. Try again";
+        return;
+    }
+    // A new search or another trip replaced these results while waiting
+    if (lastResultsData !== results) return;
+
+    const loadedIds = new Set(results.hotspots.map(h => h.locality_id));
+    const added = more.hotspots.filter(h => !loadedIds.has(h.locality_id));
+    newlyLoadedIds = new Set(added.map(h => h.locality_id));
+    results.hotspots.push(...added);
+    results.next_offset = offset + RESULTS_PER_LOAD;
+    results.has_more = more.has_more;
+    results.total_expected_lifers = more.total_expected_lifers;
+    results.species_combined_probs = more.species_combined_probs;
+    markTripDirty();
+
+    // The user may have switched to Plan, or a new search may have failed
+    if (!document.getElementById("results-view-container")) return;
+    updateMap(true);
+    if (resultsMode !== "explore") return;
+    const openIds = [...document.querySelectorAll(".hotspot-card:has(.hotspot-body.open)")]
+        .map(card => card.dataset.localityId);
+    renderResultsView();
+    openIds.forEach(id => toggleHotspotBody(id));
+}
+
 function renderResults(data) {
+    setMapFullscreen(false);
     const el = document.getElementById("results");
     lastResultsData = data;
 
-    const isSearch = targetMode === "search";
-    const noun = (!isSearch && listType === "life") ? "lifers" : "targets";
+    const noun = data.noun || "targets";
 
     if (!data.hotspots || data.hotspots.length === 0) {
         el.innerHTML = `<div class="empty-state"><p>No potential ${noun} found for this area and date range.</p></div>`;
@@ -1623,11 +1753,18 @@ function renderResults(data) {
         <div id="metrics-container"></div>
         <div id="results-view-container"></div>
         </div>
-        <div class="results-map"><div id="map"></div></div>
+        <div class="results-map">
+            <div id="map"></div>
+            <button type="button" id="map-fullscreen-btn" aria-label="Full-screen map">${FULLSCREEN_ICON}</button>
+        </div>
         </div>
     `;
 
     el.innerHTML = html;
+
+    document.getElementById("map-fullscreen-btn").addEventListener("click", () => {
+        setMapFullscreen(!document.querySelector(".results-map").classList.contains("fullscreen"));
+    });
 
     // Wire up mode toggle
     document.querySelectorAll(".results-mode-btn").forEach(btn => {
@@ -1642,7 +1779,7 @@ function renderResults(data) {
     // Initialize map
     if (map) { map.remove(); map = null; }
 
-    map = L.map("map");
+    map = L.map("map", { zoomControl: false });
     const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
     const tiles = tileSets[theme];
     tileLayer = L.tileLayer(tiles.url, { attribution: tiles.attribution }).addTo(map);
@@ -1650,6 +1787,26 @@ function renderResults(data) {
     updateMap(true);
     renderResultsView();
 }
+
+// Full-screen map, offered on phones. Done with CSS because iPhones don't
+// support the Fullscreen API for page elements.
+const FULLSCREEN_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="14" x2="14" y2="2"/><polyline points="8.5,2 14,2 14,7.5"/><polyline points="7.5,14 2,14 2,8.5"/></svg>`;
+
+function setMapFullscreen(on) {
+    const mapEl = document.querySelector(".results-map");
+    if (!mapEl || mapEl.classList.contains("fullscreen") === on) return;
+    mapEl.classList.toggle("fullscreen", on);
+    if (on) lockPageScroll();
+    else unlockPageScroll();
+    const btn = document.getElementById("map-fullscreen-btn");
+    btn.innerHTML = on ? "&times;" : FULLSCREEN_ICON;
+    btn.setAttribute("aria-label", on ? "Exit full-screen map" : "Full-screen map");
+    if (map) map.invalidateSize({ animate: false });
+}
+window.matchMedia("(max-width: 768px)").addEventListener("change", () => setMapFullscreen(false));
+document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") setMapFullscreen(false);
+});
 
 // Adjust longitudes so markers cluster across the antimeridian.
 // Mutates entries in place. Sets mapLngBase and mapLngOffset for reuse.
@@ -1685,6 +1842,15 @@ function adjustLng(lng) {
     return adjusted - mapLngOffset;
 }
 
+// Itinerary stops are lettered: A-Z, then AA, AB, ...
+function stopLetter(index) {
+    let letters = "";
+    for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+        letters = String.fromCharCode(65 + (n - 1) % 26) + letters;
+    }
+    return letters;
+}
+
 function updateMap(fitToResults = false) {
     if (!map) return;
 
@@ -1716,7 +1882,7 @@ function updateMap(fitToResults = false) {
             const itineraryIdx = itinerary.findIndex(it => it.locality_id === h.locality_id);
             const inItinerary = itineraryIdx !== -1;
             const adjRank = rankMap[h.locality_id];
-            const label = inItinerary ? String(itineraryIdx + 1) : String.fromCharCode(65 + adjRank);
+            const label = inItinerary ? stopLetter(itineraryIdx) : String(adjRank + 1);
             const markerClass = inItinerary ? "map-marker-inner itinerary-marker" : "map-marker-inner";
             const order = inItinerary ? itineraryIdx : adjRank;
             markerEntries.push({ locality_id: h.locality_id, lat: h.latitude, lng: h.longitude, label, markerClass, inItinerary, order, isResult: true });
@@ -1725,7 +1891,7 @@ function updateMap(fitToResults = false) {
 
     itinerary.forEach((it, idx) => {
         if (resultIds.has(it.locality_id)) return;
-        markerEntries.push({ locality_id: it.locality_id, lat: it.latitude, lng: it.longitude, label: String(idx + 1), markerClass: "map-marker-inner itinerary-marker", inItinerary: true, order: idx, isResult: false });
+        markerEntries.push({ locality_id: it.locality_id, lat: it.latitude, lng: it.longitude, label: stopLetter(idx), markerClass: "map-marker-inner itinerary-marker", inItinerary: true, order: idx, isResult: false });
     });
 
     // Cluster longitudes so markers near the antimeridian group correctly
@@ -1753,7 +1919,10 @@ function updateMap(fitToResults = false) {
 
         marker.on("mouseover", () => highlightHotspot(e.locality_id, true));
         marker.on("mouseout", () => highlightHotspot(e.locality_id, false));
-        marker.on("click", () => toggleHotspotBody(e.locality_id, true));
+        marker.on("click", () => {
+            setMapFullscreen(false); // the card is behind it
+            toggleHotspotBody(e.locality_id, true);
+        });
     });
 
     // Remove old fit control and add new one
@@ -1855,7 +2024,7 @@ function renderMetrics() {
     const metricsEl = document.getElementById("metrics-container");
     if (!metricsEl) return;
     const isSearch = targetMode === "search";
-    const noun = (!isSearch && listType === "life") ? "lifers" : "targets";
+    const noun = data.noun || "targets";
 
     if (resultsMode === "explore") {
         const avgLifers = data.hotspots.length > 0
@@ -1917,12 +2086,67 @@ function renderResultsView() {
     }
 }
 
+const SPECIES_SHOWN = 25;
+
+// Whether a species was reported in the last 30 days. A cross would be
+// misleading when nobody has birded the hotspot, or when eBird didn't answer.
+// Trips saved before recently_birded existed don't have it.
+function recentIcon(h, sp) {
+    if (sp.recently_observed) return "\u2705";
+    if (h.recently_birded === false) return `<span class="recent-none">&ndash;</span>`;
+    if (h.recently_birded === null) return `<span class="recent-none">?</span>`;
+    return "\u274C";
+}
+
+function speciesRows(h, species) {
+    return species.map(sp => `
+        <tr>
+            <td>${sp.common_name}</td>
+            <td style="white-space:nowrap">
+                <span class="prob-bar" style="width: ${sp.probability * 100}px"></span>
+                ${(sp.probability * 100).toFixed(1)}%
+            </td>
+            <td style="text-align:center">${recentIcon(h, sp)}</td>
+        </tr>
+    `).join("");
+}
+
+function speciesTable(h) {
+    const total = h.target_species.length;
+    let note = "";
+    if (total > 0 && h.recently_birded === false) note = "No eBird sightings here in the last 30 days.";
+    else if (total > 0 && h.recently_birded === null) note = "Couldn't load recent sightings from eBird.";
+    return `
+        ${note ? `<div class="recent-note">${note}</div>` : ""}
+        <table>
+            <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
+            <tbody>${speciesRows(h, h.target_species.slice(0, SPECIES_SHOWN))}</tbody>
+        </table>
+        ${total > SPECIES_SHOWN ? `<button type="button" class="list-more-btn see-all-btn">See all ${total}</button>` : ""}
+    `;
+}
+
+function wireSeeAllButtons(container, hotspots) {
+    container.querySelectorAll(".see-all-btn").forEach(btn => {
+        const card = btn.closest(".hotspot-card");
+        const h = hotspots.find(h => String(h.locality_id) === card.dataset.localityId);
+        let showingAll = false;
+        btn.addEventListener("click", () => {
+            showingAll = !showingAll;
+            const species = showingAll ? h.target_species : h.target_species.slice(0, SPECIES_SHOWN);
+            card.querySelector("tbody").innerHTML = speciesRows(h, species);
+            btn.textContent = showingAll ? `Show top ${SPECIES_SHOWN}` : `See all ${h.target_species.length}`;
+            // Collapsing a long list would otherwise leave the user far below this card
+            if (!showingAll) card.scrollIntoView({ block: "start" });
+        });
+    });
+}
+
 function renderExploreView() {
     const data = lastResultsData;
     if (!data) return;
     const container = document.getElementById("results-view-container");
-    const isSearch = targetMode === "search";
-    const noun = (!isSearch && listType === "life") ? "lifers" : "targets";
+    const noun = data.noun || "targets";
 
     let html = `
         <div class="section-title-row">
@@ -1954,29 +2178,18 @@ function renderExploreView() {
 
     ranked.forEach((h, i) => {
         const inItinerary = itinerary.some(it => it.locality_id === h.locality_id);
-        const letter = String.fromCharCode(65 + i);
         const marginalGain = h.marginalGainAdj;
-        const speciesRows = h.target_species.slice(0, 25).map(sp => `
-            <tr>
-                <td>${sp.common_name}</td>
-                <td style="white-space:nowrap">
-                    <span class="prob-bar" style="width: ${sp.probability * 100}px"></span>
-                    ${(sp.probability * 100).toFixed(1)}%
-                </td>
-                <td style="text-align:center">${sp.recently_observed ? "\u2705" : "\u274C"}</td>
-            </tr>
-        `).join("");
 
         html += `
             <div class="hotspot-card" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
-                    <span class="rank">${letter}</span>
-                    <span class="name">${h.locality}${driveSummary(h)}</span>
+                    <span class="rank">${i + 1}</span>
+                    <span class="name">${h.locality}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.target_species.reduce((sum, sp) => sum + sp.probability, 0).toFixed(2)} ${noun}</span>
                         <span class="gain-marginal">+${marginalGain.toFixed(2)} marginal</span>
                     </span>
-                    <button class="${inItinerary ? "added-itinerary-btn" : "add-itinerary-btn"}" data-locality-id="${h.locality_id}" title="${inItinerary ? "Added to itinerary" : "Add to itinerary"}">
+                    <button class="${inItinerary ? "added-itinerary-btn" : "add-itinerary-btn"}" data-locality-id="${h.locality_id}" title="${inItinerary ? "Remove from itinerary" : "Add to itinerary"}">
                         ${inItinerary ? "&#10003;" : "+"}
                     </button>
                 </div>
@@ -1988,16 +2201,20 @@ function renderExploreView() {
                         <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a> &middot;
                         <a href="#" class="exclude-btn" data-locality-id="${h.locality_id}">Exclude &amp; Recalculate</a>
                     </div>
-                    <table>
-                        <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
-                        <tbody>${speciesRows}</tbody>
-                    </table>
+                    ${speciesTable(h)}
                 </div>
             </div>
         `;
     });
 
+    // The walkthrough's sample results have no search behind them
+    if (data.has_more !== false && lastRequestBody) {
+        html += `<button type="button" class="list-more-btn" id="load-more-btn">Load more</button>`;
+    }
+
     container.innerHTML = html;
+    document.getElementById("load-more-btn")?.addEventListener("click", loadMoreResults);
+    wireSeeAllButtons(container, data.hotspots);
 
     // Wire up hotspot card hover and click
     container.querySelectorAll(".hotspot-card[data-locality-id]").forEach(card => {
@@ -2012,21 +2229,23 @@ function renderExploreView() {
         card.addEventListener("mouseleave", () => highlightHotspot(locId, false));
     });
 
-    // Wire up add-to-itinerary buttons
-    container.querySelectorAll(".add-itinerary-btn").forEach(btn => {
+    // Wire up buttons that add to the itinerary, or remove if already added
+    container.querySelectorAll(".add-itinerary-btn, .added-itinerary-btn").forEach(btn => {
         btn.addEventListener("click", (e) => {
             e.stopPropagation();
             const localityId = parseInt(btn.dataset.localityId);
             const hotspot = data.hotspots.find(h => h.locality_id === localityId);
-            if (hotspot && !itinerary.some(it => it.locality_id === localityId)) {
+            if (hotspot) {
                 // FLIP: capture old positions
                 const oldPositions = {};
                 container.querySelectorAll(".hotspot-card[data-locality-id]").forEach(card => {
                     oldPositions[card.dataset.localityId] = card.getBoundingClientRect().top;
                 });
 
-                itinerary.push(hotspot);
-                markTripDirty();
+                const stopIndex = itinerary.findIndex(it => it.locality_id === localityId);
+                if (stopIndex === -1) itinerary.push(hotspot);
+                else itinerary.splice(stopIndex, 1);
+                markItineraryDirty();
                 renderResultsView();
                 updateMap();
 
@@ -2062,7 +2281,8 @@ function renderExploreView() {
             e.stopPropagation();
             const localityId = parseInt(btn.dataset.localityId);
             excludedLocalityIds.push(localityId);
-            runOptimization();
+            // Bring back as many results as were loaded
+            runOptimization(Math.max(RESULTS_PER_LOAD, nextResultsOffset(data)));
         });
     });
 
@@ -2084,8 +2304,9 @@ function getGeoFilterParams() {
             params.set("state_counties", counties.join(","));
         } else if (states.length > 0) {
             params.set("states", states.join(","));
-        } else if (countries.length === 1) {
-            params.set("country", countries[0]);
+            countries.forEach(c => params.append("countries", c)); // some countries share state names
+        } else if (countries.length > 0) {
+            countries.forEach(c => params.append("countries", c));
         }
     }
     return params;
@@ -2164,7 +2385,7 @@ async function selectHotspotFromSearch(summary) {
 
         if (!itinerary.some(it => it.locality_id === hotspot.locality_id)) {
             itinerary.push(hotspot);
-            markTripDirty();
+            markItineraryDirty();
             renderResultsView();
             updateMap();
         }
@@ -2224,8 +2445,7 @@ function wireHotspotSearch() {
 
 function renderPlanView() {
     const container = document.getElementById("results-view-container");
-    const isSearch = targetMode === "search";
-    const noun = (!isSearch && listType === "life") ? "lifers" : "targets";
+    const noun = lastResultsData?.noun || "targets";
 
     const searchHtml = `
         <div class="hotspot-search">
@@ -2269,23 +2489,12 @@ function renderPlanView() {
     });
 
     itinerary.forEach((h, i) => {
-        const rank = i + 1;
-        const speciesRows = h.target_species.slice(0, 25).map(sp => `
-            <tr>
-                <td>${sp.common_name}</td>
-                <td style="white-space:nowrap">
-                    <span class="prob-bar" style="width: ${sp.probability * 100}px"></span>
-                    ${(sp.probability * 100).toFixed(1)}%
-                </td>
-                <td style="text-align:center">${sp.recently_observed ? "\u2705" : "\u274C"}</td>
-            </tr>
-        `).join("");
 
         html += `
             <div class="hotspot-card plan-card" data-locality-id="${h.locality_id}" data-index="${i}">
                 <div class="hotspot-header">
                     <span class="drag-handle" title="Drag to reorder">&#9776;</span>
-                    <span class="rank">${rank}</span>
+                    <span class="rank">${stopLetter(i)}</span>
                     <span class="name">${h.locality}</span>
                     <span class="gain-group">
                         <span class="gain">+${marginalGains[i].toFixed(2)} marginal ${noun}</span>
@@ -2299,10 +2508,7 @@ function renderPlanView() {
                         <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
                         <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a>
                     </div>
-                    <table>
-                        <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
-                        <tbody>${speciesRows}</tbody>
-                    </table>
+                    ${speciesTable(h)}
                 </div>
             </div>
         `;
@@ -2343,7 +2549,7 @@ function renderPlanView() {
         const seenHeader = activeTripId ? "<th>Seen?</th>" : "";
 
         html += `
-            <div class="section-title" style="margin-top: 1.5rem;">All Potential ${isSearch ? "Targets" : "Lifers"}</div>
+            <div class="section-title" style="margin-top: 1.5rem;">All Potential ${noun === "lifers" ? "Lifers" : "Targets"}</div>
             <div class="hotspot-card">
                 <div style="padding: 1rem 1.25rem;">
                     <table>
@@ -2357,6 +2563,7 @@ function renderPlanView() {
 
     container.innerHTML = html;
     wireHotspotSearch();
+    wireSeeAllButtons(container, itinerary);
 
     // Wire up card interactions
     container.querySelectorAll(".plan-card").forEach(card => {
@@ -2385,7 +2592,7 @@ function renderPlanView() {
             e.stopPropagation();
             const idx = parseInt(btn.dataset.index);
             itinerary.splice(idx, 1);
-            markTripDirty();
+            markItineraryDirty();
             renderPlanView();
             updateMap();
         });
@@ -2522,7 +2729,7 @@ function renderPlanView() {
         if (srcIndex !== dropIndex) {
             const [moved] = itinerary.splice(srcIndex, 1);
             itinerary.splice(dropIndex, 0, moved);
-            markTripDirty();
+            markItineraryDirty();
             renderPlanView();
             updateMap();
         }
@@ -2905,7 +3112,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".add-itinerary-btn",
             title: "Build Your Itinerary",
-            desc: "Click + to add a hotspot to your trip. The blue marginal number on the other cards updates to show what each would still add.",
+            desc: "Click + to add a hotspot to your trip, or the check mark to remove it. The blue marginal number on the other cards updates to show what each would still add.",
             prefer: "left",
             onEnter: "switchToExplore"
         },
@@ -2938,7 +3145,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: "#map",
             title: "Interactive Map",
-            desc: "Letters are suggested hotspots and numbers are your stops in order. Click a marker to jump to its card.",
+            desc: "Numbers are suggested hotspots and letters are your stops in order. Click a marker to jump to its card.",
             prefer: "left"
         },
         {
@@ -3015,6 +3222,7 @@ speciesInput.addEventListener("focus", () => {
         mockResultsActive = false;
         lastResultsData = null;
         itinerary = [];
+        clearTripDirty(); // the sample hotspots can be added during the tour
         resultsMode = "explore";
         if (map) { map.remove(); map = null; }
         markers = {};
@@ -3140,6 +3348,7 @@ speciesInput.addEventListener("focus", () => {
                 b.classList.toggle("active", b.dataset.mode === "plan");
             });
             renderResultsView();
+            updateMap(); // letter the stops just added
         }
 
         const target = document.querySelector(step.selector);
@@ -3351,7 +3560,6 @@ speciesInput.addEventListener("focus", () => {
             if (!sidebar.classList.contains("collapsed")) sidebar.style.maxHeight = "";
             sidebar.removeEventListener("transitionend", handler);
         });
-        toggle.querySelector(".sidebar-toggle-label").textContent = "Filters";
     }
 
     function setCollapsed() {
@@ -3360,7 +3568,6 @@ speciesInput.addEventListener("focus", () => {
         sidebar.offsetHeight;
         sidebar.classList.add("collapsed");
         sidebar.style.maxHeight = "0";
-        toggle.querySelector(".sidebar-toggle-label").textContent = "Filters";
     }
 
     toggle.addEventListener("click", () => {

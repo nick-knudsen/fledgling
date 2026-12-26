@@ -9,12 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Literal, cast
+from typing import Annotated, Literal, cast
 from urllib.request import Request, urlopen
 
 import duckdb
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -29,7 +29,9 @@ from hotspot_optimizer import (
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = str(BASE_DIR / "data" / "combined.duckdb")
+# FLEDGLING_DB points the app at another database, such as the synthetic one in
+# sample_data/ that run.sh uses.
+DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
@@ -68,9 +70,12 @@ class OptimizeRequest(BaseModel):
     start_date: date
     end_date: date
     k: int = 5
+    # How many of the best hotspots to skip, for loading more results.
+    offset: int = Field(default=0, ge=0)
     state_counties: list[StateCounty] | None = None
     states: list[str] | None = None
     country: str | None = None
+    countries: list[str] | None = None  # takes precedence over country
     center_lat: float | None = None
     center_lon: float | None = None
     # Same range the UI allows (static/index.html #max-driving-minutes).
@@ -80,10 +85,10 @@ class OptimizeRequest(BaseModel):
     confidence: Confidence = DEFAULT_CONFIDENCE
 
 
-def fetch_recent_species(locality_id: int) -> set[str]:
+def fetch_recent_species(locality_id: int) -> set[str] | None:
     """Fetch species recently observed at a hotspot from the eBird API.
 
-    Returns a set of common names.
+    Returns a set of common names, or None if the lookup failed.
     """
     url = f"https://api.ebird.org/v2/data/obs/L{locality_id}/recent?back=30"
     req = Request(url, headers={"X-eBirdApiToken": EBIRD_API_KEY})
@@ -92,11 +97,15 @@ def fetch_recent_species(locality_id: int) -> set[str]:
             data = json.loads(resp.read())
             return {obs["comName"] for obs in data}
     except Exception:
-        return set()
+        return None
 
 
 def add_recent_observations(hotspots: list[dict]) -> list[dict]:
-    """For each hotspot, check which target species were recently observed."""
+    """For each hotspot, check which target species were recently observed.
+
+    Also sets recently_birded: whether anything was reported there at all, or
+    None if eBird couldn't be reached.
+    """
     locality_ids = [h["locality_id"] for h in hotspots]
 
     with ThreadPoolExecutor(max_workers=5) as pool:
@@ -105,7 +114,9 @@ def add_recent_observations(hotspots: list[dict]) -> list[dict]:
         )
 
     for h in hotspots:
-        recent = recent_by_hotspot.get(h["locality_id"], set())
+        found = recent_by_hotspot[h["locality_id"]]
+        h["recently_birded"] = None if found is None else bool(found)
+        recent = found or set()
         for sp in h["target_species"]:
             sp["recently_observed"] = sp["common_name"] in recent
 
@@ -116,7 +127,8 @@ def add_recent_observations(hotspots: list[dict]) -> list[dict]:
 def get_region_names():
     """Return a mapping of eBird region codes to display names."""
     lookup = {}
-    with open(BASE_DIR / "data" / "subnational1.csv", newline="", encoding="utf-8") as f:
+    # Kept in the same folder as the database
+    with open(Path(DB_PATH).parent / "subnational1.csv", newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             code = row["country_code"]
             lookup[code] = row["country_name"]
@@ -442,6 +454,7 @@ def run_optimization(req: OptimizeRequest):
                 "geographic_filter": f"Within {req.max_driving_minutes} min drive",
                 "hotspots": [],
                 "species_combined_probs": [],
+                "has_more": False,
             }
 
     con = get_cursor()
@@ -452,11 +465,12 @@ def run_optimization(req: OptimizeRequest):
             start_date=req.start_date,
             end_date=req.end_date,
             k=req.k,
+            offset=req.offset,
             state_counties=(
                 [(sc.state, sc.county) for sc in req.state_counties] if req.state_counties else None
             ),
             states=req.states,
-            country=req.country,
+            countries=req.countries or ([req.country] if req.country else None),
             locality_ids=locality_ids,
             target_species=req.target_species,
             exclude_locality_ids=req.exclude_locality_ids,
@@ -492,7 +506,7 @@ def run_optimization(req: OptimizeRequest):
 
     hotspots = [h for h in hotspots if h["target_species"]]
     for i, h in enumerate(hotspots):
-        h["rank"] = i + 1
+        h["rank"] = req.offset + i + 1
 
     hotspots = add_recent_observations(hotspots)
 
@@ -507,6 +521,7 @@ def run_optimization(req: OptimizeRequest):
             {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
             for sp in result.species_combined_probs
         ],
+        "has_more": result.has_more,
     }
 
 
@@ -514,14 +529,21 @@ def run_optimization(req: OptimizeRequest):
 def search_hotspots(
     q: str,
     country: str | None = None,
+    countries: Annotated[list[str] | None, Query()] = None,
     states: str | None = None,
     state_counties: str | None = None,
 ):
-    """Search hotspots by name for autocomplete."""
+    """Search hotspots by name for autocomplete.
+
+    Repeat countries to search several (some country names contain commas). It
+    takes precedence over country. states is comma-separated.
+    """
     if len(q) < 2:
         return []
 
     params = [f"%{q}%"]
+    country_list = countries or ([country] if country else [])
+    country_filter = f"country IN ({', '.join('?' for _ in country_list)})"
 
     geo_filter = "1=1"
     if state_counties:
@@ -538,12 +560,12 @@ def search_hotspots(
         placeholders = ", ".join("?" for _ in state_list)
         geo_filter = f"state IN ({placeholders})"
         params.extend(state_list)
-        if country:
-            geo_filter += " AND country = ?"
-            params.append(country)
-    elif country:
-        geo_filter = "country = ?"
-        params.append(country)
+        if country_list:
+            geo_filter += f" AND {country_filter}"
+            params.extend(country_list)
+    elif country_list:
+        geo_filter = country_filter
+        params.extend(country_list)
 
     con = get_cursor()
     try:

@@ -7,6 +7,39 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## 1.1.0 - 2026-12-26
+
+### Added
+- "Load more" button under the search results.
+- "See all" button on hotspots with more than 25 targets.
+- Full-screen map on phones.
+- Clicking a hotspot's check mark in Explore removes it from your plan.
+- A warning before you close or refresh the page with unsaved itinerary changes.
+
+### Changed
+- Searches always start with 10 hotspots, so the Number of Results setting is gone.
+- Suggested hotspots are now numbered, and the stops in your plan are lettered.
+- Hotspots nobody has birded in the last 30 days show a dash instead of a red X for each species.
+
+### Removed
+- The map's plus and minus buttons. Scroll, pinch or double-click to zoom.
+
+### Fixed
+- Selecting several countries searches those countries instead of the whole world.
+- Region search shows every place with an exact match, not just the first 10.
+- "Select All" and "Clear Selection" no longer scroll over "Select Multiple".
+- Re-optimizing a saved trip after reloading the page searches the trip's own area instead of the whole world.
+- The area around the map and the map's credits are dark in dark mode.
+- Cancelling the Save Trip dialog no longer turns off the Save button.
+- When recent sightings can't be loaded from eBird, species show a question mark instead of a red X.
+
+### Internal
+- `/api/optimize` accepts `offset` and `countries`, and returns `has_more` and a `recently_birded` for each hotspot.
+  `/api/hotspot-details` also returns `recently_birded`, and `/api/search-hotspots` accepts `countries`.
+- Removed a console error when the filters open or close on phones.
+- Added a synthetic database in `sample_data/` for development, which `run.sh` now uses. `FLEDGLING_DB` selects another.
+- `run.sh` accepts connections from other devices on the network, for testing on a phone.
+
 ## 1.0.1 - 2026-12-26
 
 ### Changed
