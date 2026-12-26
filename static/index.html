@@ -246,16 +246,22 @@
     </div>
 
     <div class="help-dialog-overlay" id="walkthrough-welcome-overlay">
-        <div class="help-dialog" style="max-width: 400px;">
+        <div class="help-dialog scroll-dialog" style="max-width: 400px;">
             <p style="font-size: 1.1rem; font-weight: 600; margin-bottom: 1rem;">Welcome to fledgling!</p>
-            <p style="text-align: left;">fledgling uses eBird data to help you:</p>
-            <ul style="text-align: left; font-size: 0.9rem; color: var(--text); line-height: 1.5; margin: 0 0 1rem 1.25rem; padding: 0;">
-                <li>Find hotspots with the highest detection probability for your target species</li>
-                <li>Build and reorder a custom birding itinerary</li>
-                <li>Explore results on an interactive map</li>
-            </ul>
-            <p style="text-align: left;">It is perfect for planning birding trips in your backyard or anywhere else you might want to explore, whether you're doing a big year or just looking for that one nemesis!</p>
-
+            <div class="scroll-dialog-body">
+                <p style="text-align: left;">fledgling uses years of eBird checklists to work out which hotspots give you the best chance at the birds you want. It answers questions that are tedious or impossible to answer using eBird. For example:</p>
+                <ul style="text-align: left; font-size: 0.9rem; color: var(--text); line-height: 1.5; margin: 0 0 1rem 1.25rem; padding: 0;">
+                    <li>I'm planning a trip. Where should I go to see as many new birds as possible?</li>
+                    <li>Which hotspots in this county give me the most lifers in the second week of May?</li>
+                    <li>Where should I go within an hour's drive to add to my year list?</li>
+                    <li>I want to see a particular species. Which hotspots give me the best odds?</li>
+                </ul>
+                <p style="text-align: left; font-weight: 600;">What fledgling isn't for</p>
+                <ul style="text-align: left; font-size: 0.9rem; color: var(--text); line-height: 1.5; margin: 0 0 0 1.25rem; padding: 0;">
+                    <li>Chasing rarities. Results come from past years, not live reports.</li>
+                    <li>Replacing local knowledge. It doesn't know about access, closures, tides or this week's weather. Check with local birders before you go.</li>
+                </ul>
+            </div>
             <div style="display: flex; gap: 0.5rem; justify-content: center;">
                 <button type="button" class="help-dialog-close" id="walkthrough-welcome-skip" style="background: var(--border); color: var(--text);">Start planning</button>
                 <button type="button" class="help-dialog-close" id="walkthrough-welcome-start">Take a tour</button>
@@ -264,9 +270,9 @@
     </div>
 
     <div class="help-dialog-overlay" id="changelog-overlay">
-        <div class="help-dialog changelog-dialog" role="dialog" aria-modal="true" aria-labelledby="changelog-title">
+        <div class="help-dialog scroll-dialog changelog-dialog" role="dialog" aria-modal="true" aria-labelledby="changelog-title">
             <p id="changelog-title" style="font-size: 1.1rem; font-weight: 600; text-align: center; margin-bottom: 0.75rem;">What's New</p>
-            <div id="changelog-entries"></div>
+            <div class="scroll-dialog-body" id="changelog-entries"></div>
             <button type="button" class="help-dialog-close" id="changelog-close">Got it</button>
         </div>
     </div>

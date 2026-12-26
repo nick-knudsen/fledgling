@@ -39,13 +39,24 @@ document.getElementById("theme-toggle").addEventListener("click", () => {
     applyTheme(isDark ? "light" : "dark");
 });
 
+// iOS Safari can scroll the page by touch despite overflow: hidden, so pin the
+// body in place while a dialog is open and restore the position on close.
+let lockedScrollY = null;
+
 function openHelpOverlay(id) {
     document.getElementById(id).classList.add("open");
-    document.body.style.overflow = "hidden";
+    if (lockedScrollY !== null) return;
+    lockedScrollY = window.scrollY;
+    document.body.style.top = `-${lockedScrollY}px`;
+    document.body.classList.add("scroll-locked");
 }
 function closeHelpOverlay(id) {
     document.getElementById(id).classList.remove("open");
-    document.body.style.overflow = "";
+    if (lockedScrollY === null || document.querySelector(".help-dialog-overlay.open")) return;
+    document.body.classList.remove("scroll-locked");
+    document.body.style.top = "";
+    window.scrollTo(0, lockedScrollY);
+    lockedScrollY = null;
 }
 
 // Upload help dialog
@@ -370,11 +381,9 @@ function saveCurrentTrip(name) {
 }
 
 function showSaveTripDialog() {
-    const overlay = document.getElementById("save-trip-overlay");
     const input = document.getElementById("save-trip-name");
     input.value = "";
-    overlay.classList.add("open");
-    document.body.style.overflow = "hidden";
+    openHelpOverlay("save-trip-overlay");
     setTimeout(() => input.focus(), 50);
 }
 
@@ -2805,7 +2814,6 @@ speciesInput.addEventListener("focus", () => {
 // ── Walkthrough ──────────────────────────────────────────────────────
 (function() {
     const STORAGE_KEY = "walkthrough-completed";
-    const FIRST_RESULTS_STEP = 6;
 
     const MOCK_DATA = {
         num_candidate_hotspots: 47,
@@ -2845,14 +2853,14 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".form-group:has(.target-mode-btn)",
             title: "Choose Your Targets",
-            desc: "Search for a specific species...",
+            desc: "Search for one or more species...",
             prefer: "right",
             onEnter: "switchToSearch"
         },
         {
             selector: ".form-group:has(.target-mode-btn)",
             title: "Choose Your Targets",
-            desc: "...or upload your eBird data to find birds you haven't seen yet.",
+            desc: "...or upload your eBird data to find birds you haven't seen yet, in your life or this year, anywhere or in one region.",
             prefer: "right",
             onEnter: "switchToLifelist"
         },
@@ -2866,21 +2874,20 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".form-group:has(.search-mode-btn)",
             title: "Set Your Search Area",
-            desc: "Search by geographic region or by driving time from a location.",
+            desc: "Pick countries, states or counties, or search by driving time from a starting point.",
             prefer: "right"
         },
         {
             selector: ".date-row",
             title: "Pick a Date Range",
-            desc: "Narrow results to a specific window. Detection probabilities are calculated from eBird checklists in this period.",
+            desc: "Choose when you're going. Probabilities come from checklists around these dates in all past years.",
             prefer: "right"
         },
         {
-            selector: "#optimize-btn",
-            title: "Find Hotspots",
-            desc: "Run the optimizer to find the best birding hotspots for your targets, area, and dates.",
-            prefer: "right",
-            mobilePrefer: "top"
+            selector: ".form-group:has(#confidence-select)",
+            title: "Set Your Confidence",
+            desc: "Conservative favors hotspots with lots of checklists. Optimistic gives lightly birded spots more of a chance, with less certain numbers.",
+            prefer: "right"
         },
         {
             selector: ".results-mode-toggle",
@@ -2891,40 +2898,47 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".hotspot-card",
             title: "Hotspot Cards",
-            desc: "Each card shows a hotspot's expected target species and detection probabilities. Click to expand and see details.",
+            desc: "The green number is how many targets to expect here. Open a card for each bird's odds, recent sighting status, and helpful links.",
             prefer: "left",
-            onEnter: "switchToExplore"
+            onEnter: "openFirstCard"
         },
         {
             selector: ".add-itinerary-btn",
             title: "Build Your Itinerary",
-            desc: "Click the + button to add a hotspot to your trip itinerary.",
+            desc: "Click + to add a hotspot to your trip. The blue marginal number on the other cards updates to show what each would still add.",
             prefer: "left",
             onEnter: "switchToExplore"
         },
         {
             selector: ".plan-card",
             title: "Your Itinerary",
-            desc: "Drag and drop cards to reorder your stops. The marginal gain updates based on visit order.",
+            desc: "Drag cards to reorder your stops, or click X to remove one. Each card shows what that stop adds to the ones before it.",
             prefer: "left",
             onEnter: "switchToPlan"
         },
         {
-            selector: ".remove-itinerary-btn",
-            title: "Remove a Stop",
-            desc: "Click the X button to remove a hotspot from your itinerary.",
+            selector: ".hotspot-search",
+            title: "Add Any Hotspot",
+            desc: "Already have a spot in mind? Search for it by name and add it to your plan.",
+            prefer: "left"
+        },
+        {
+            // Only Plan mode has the driving time, so this never matches the Explore metrics.
+            selector: ".metrics:has(#driving-time-value)",
+            title: "Your Trip at a Glance",
+            desc: "See how many targets to expect across the whole trip, and the driving time between stops.",
             prefer: "left"
         },
         {
             selector: "#trip-save-btn",
             title: "Save Your Trip",
-            desc: "Save your itinerary as a named trip. Load it later to track species seen and re-optimize on the go.",
+            desc: "Save your itinerary as a named trip, then load it later to check off birds and re-optimize as you go. Trips are saved in this browser only.",
             prefer: "right"
         },
         {
             selector: "#map",
             title: "Interactive Map",
-            desc: "Hotspots appear on the map with ranked markers. Click a marker to jump to that hotspot's card.",
+            desc: "Letters are suggested hotspots and numbers are your stops in order. Click a marker to jump to its card.",
             prefer: "left"
         },
         {
@@ -2936,7 +2950,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: "#learn-more-btn",
             title: "Learn More",
-            desc: "Curious about the math? Click here to learn how the optimizer picks the best hotspots.",
+            desc: "Curious about the math? See how fledgling estimates your odds and picks hotspots.",
             prefer: "right"
         },
         {
@@ -2945,11 +2959,30 @@ speciesInput.addEventListener("focus", () => {
             desc: "You can retake this tour any time by clicking this button.",
             prefer: "right"
         },
+        {
+            selector: "#discord-btn",
+            title: "Questions, comments, or feature requests?",
+            desc: "Join the Discord!",
+            prefer: "right"
+        },
     ];
+
+    // Steps from here on need search results on the page.
+    const FIRST_RESULTS_STEP = steps.findIndex(step => step.selector === ".results-mode-toggle");
 
     let currentStep = 0;
     let currentHighlight = null;
     let mockResultsActive = false;
+    let spotlight = null; // backdrop cutout in viewport coordinates, null until the first step shows
+    let animationFrame = null;
+
+    const SCROLL_MS = 600;
+    // The page scrolls on mobile; the sidebar and results scroll separately on desktop.
+    const scrollers = [
+        document.scrollingElement,
+        document.querySelector(".sidebar"),
+        document.getElementById("results"),
+    ];
 
     const overlay = document.getElementById("walkthrough-overlay");
     const backdrop = document.getElementById("walkthrough-backdrop");
@@ -2971,6 +3004,7 @@ speciesInput.addEventListener("focus", () => {
 
     function startWalkthrough() {
         currentStep = 0;
+        spotlight = null;
         overlay.classList.add("open");
         lockUserScroll();
         showStep();
@@ -2990,6 +3024,7 @@ speciesInput.addEventListener("focus", () => {
     }
 
     function endWalkthrough() {
+        cancelAnimationFrame(animationFrame);
         overlay.classList.remove("open");
         unlockUserScroll();
         if (currentHighlight) {
@@ -3027,20 +3062,21 @@ speciesInput.addEventListener("focus", () => {
         });
     }
 
-    function showStep() {
+    // direction is where to look for the next stop if this one's target is missing.
+    function showStep(direction = 1) {
         const step = steps[currentStep];
+        cancelAnimationFrame(animationFrame);
+        // Read before the step changes the page, which can clamp these.
+        const scrollStart = scrollers.map(el => el.scrollTop);
 
         // Remove previous highlight
         if (currentHighlight) {
             currentHighlight.classList.remove("walkthrough-target-highlight");
         }
 
-        // Inject mock results when we reach the results steps
-        if (currentStep >= FIRST_RESULTS_STEP) {
-            ensureMockResults();
-        } else if (mockResultsActive) {
-            cleanupMockResults();
-        }
+        // Inject mock results when we reach the results steps. They stay if the
+        // user goes back, since removing them shortens the page and makes it jump.
+        if (currentStep >= FIRST_RESULTS_STEP) ensureMockResults();
 
         // Run step actions
         if (step.onEnter === "switchToSearch") {
@@ -3076,7 +3112,7 @@ speciesInput.addEventListener("focus", () => {
             document.getElementById("target-lifelist-inputs").style.display = "";
             document.getElementById("lifelist-upload-inputs").style.display = "none";
             document.getElementById("lifelist-fresh-inputs").style.display = "";
-        } else if (step.onEnter === "switchToExplore" && mockResultsActive) {
+        } else if ((step.onEnter === "switchToExplore" || step.onEnter === "openFirstCard") && mockResultsActive) {
             if (resultsMode !== "explore") {
                 resultsMode = "explore";
                 document.querySelectorAll(".results-mode-btn").forEach(b => {
@@ -3088,6 +3124,9 @@ speciesInput.addEventListener("focus", () => {
                     btn.style.pointerEvents = "none";
                     btn.style.opacity = "0.4";
                 });
+            }
+            if (step.onEnter === "openFirstCard") {
+                document.querySelector(".hotspot-card .hotspot-body").classList.add("open");
             }
         } else if (step.onEnter === "switchToPlan" && mockResultsActive) {
             // Ensure hotspots in itinerary for the plan view
@@ -3107,74 +3146,105 @@ speciesInput.addEventListener("focus", () => {
 
         if (!target) {
             // Skip missing elements
-            if (currentStep < steps.length - 1) { currentStep++; showStep(); }
+            if (currentStep < steps.length - 1) { currentStep += direction; showStep(direction); }
             else endWalkthrough();
             return;
         }
 
-        // Scroll window so target is visible, then measure after paint settles
-        const targetTop = target.getBoundingClientRect().top + window.scrollY;
-        window.scrollTo({ top: Math.max(0, targetTop - window.innerHeight / 2 + target.offsetHeight / 2), behavior: "instant" });
-
-        // Double rAF ensures scroll has fully applied before measuring
-        requestAnimationFrame(() => { requestAnimationFrame(() => {
-            // Highlight target
-            target.classList.add("walkthrough-target-highlight");
-            currentHighlight = target;
-
-            // Cut out the target from the backdrop
-            const rect = target.getBoundingClientRect();
-            const pad = 8;
-            const cx = rect.left + rect.width / 2;
-            const cy = rect.top + rect.height / 2;
-            const rx = rect.width / 2 + pad;
-            const ry = rect.height / 2 + pad;
-            backdrop.style.clipPath = `polygon(
-                0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%,
-                ${cx - rx}px ${cy - ry}px,
-                ${cx - rx}px ${cy + ry}px,
-                ${cx + rx}px ${cy + ry}px,
-                ${cx + rx}px ${cy - ry}px,
-                ${cx - rx}px ${cy - ry}px
-            )`;
-
-            // Position bubble
-            positionBubble(rect, step.prefer, step.mobilePrefer);
-
-            // Content
-            titleEl.textContent = step.title;
-            descEl.textContent = step.desc;
-
-            // Step counter
-            dotsEl.textContent = `${currentStep + 1} / ${steps.length}`;
-
-            // Buttons
-            let btns = "";
-            if (currentStep === 0) {
-                btns += `<button class="walkthrough-btn skip" id="wt-skip">Skip</button>`;
-                btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
-            } else if (currentStep === steps.length - 1) {
-                btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
-                btns += `<button class="walkthrough-btn primary" id="wt-done">Done</button>`;
-            } else {
-                btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
-                btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
-            }
-            btnsEl.innerHTML = btns;
-
-            // Wire buttons
-            const skipBtn = document.getElementById("wt-skip");
-            const nextBtn = document.getElementById("wt-next");
-            const prevBtn = document.getElementById("wt-prev");
-            const doneBtn = document.getElementById("wt-done");
-            if (skipBtn) skipBtn.addEventListener("click", endWalkthrough);
-            if (nextBtn) nextBtn.addEventListener("click", () => { currentStep++; showStep(); });
-            if (prevBtn) prevBtn.addEventListener("click", () => { currentStep--; showStep(); });
-            if (doneBtn) doneBtn.addEventListener("click", endWalkthrough);
-        }); });
+        target.classList.add("walkthrough-target-highlight");
+        currentHighlight = target;
+        renderBubble(step);
+        moveToTarget(target, step, scrollStart);
     }
 
-    function positionBubble(targetRect, prefer, mobilePrefer) {
+    function renderBubble(step) {
+        titleEl.textContent = step.title;
+        descEl.textContent = step.desc;
+
+        // Step counter
+        dotsEl.textContent = `${currentStep + 1} / ${steps.length}`;
+
+        // Buttons
+        let btns = "";
+        if (currentStep === 0) {
+            btns += `<button class="walkthrough-btn skip" id="wt-skip">Skip</button>`;
+            btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
+        } else if (currentStep === steps.length - 1) {
+            btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
+            btns += `<button class="walkthrough-btn primary" id="wt-done">Done</button>`;
+        } else {
+            btns += `<button class="walkthrough-btn secondary" id="wt-prev">Back</button>`;
+            btns += `<button class="walkthrough-btn primary" id="wt-next">Next</button>`;
+        }
+        btnsEl.innerHTML = btns;
+
+        // Wire buttons
+        const skipBtn = document.getElementById("wt-skip");
+        const nextBtn = document.getElementById("wt-next");
+        const prevBtn = document.getElementById("wt-prev");
+        const doneBtn = document.getElementById("wt-done");
+        if (skipBtn) skipBtn.addEventListener("click", endWalkthrough);
+        if (nextBtn) nextBtn.addEventListener("click", () => { currentStep++; showStep(); });
+        if (prevBtn) prevBtn.addEventListener("click", () => { currentStep--; showStep(-1); });
+        if (doneBtn) doneBtn.addEventListener("click", endWalkthrough);
+    }
+
+    // Scroll to the target while the cutout and bubble glide over to it. One
+    // clock drives all three so the cutout stays on the target as it moves.
+    function moveToTarget(target, step, scrollStart) {
+        // Let the browser work out where each scroller should end up.
+        target.scrollIntoView({ block: "center", behavior: "instant" });
+        const scrollEnd = scrollers.map(el => el.scrollTop);
+        const bubbleEnd = getBubblePosition(target.getBoundingClientRect(), step.prefer, step.mobilePrefer);
+        const bubbleStart = spotlight
+            ? { top: parseFloat(bubble.style.top), left: parseFloat(bubble.style.left) }
+            : bubbleEnd;
+        const spotlightStart = spotlight;
+
+        const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : SCROLL_MS;
+        const startTime = performance.now();
+        const lerp = (from, to, t) => from + (to - from) * t;
+
+        function frame(now) {
+            const progress = duration ? Math.min(1, Math.max(0, (now - startTime) / duration)) : 1;
+            const t = progress < 0.5 ? 4 * progress ** 3 : 1 - (2 - 2 * progress) ** 3 / 2;
+
+            scrollers.forEach((el, i) => { el.scrollTop = lerp(scrollStart[i], scrollEnd[i], t); });
+
+            const rect = target.getBoundingClientRect();
+            const from = spotlightStart || rect;
+            spotlight = {
+                left: lerp(from.left, rect.left, t),
+                top: lerp(from.top, rect.top, t),
+                right: lerp(from.right, rect.right, t),
+                bottom: lerp(from.bottom, rect.bottom, t),
+            };
+            cutOutSpotlight();
+            bubble.style.top = lerp(bubbleStart.top, bubbleEnd.top, t) + "px";
+            bubble.style.left = lerp(bubbleStart.left, bubbleEnd.left, t) + "px";
+
+            if (progress < 1) animationFrame = requestAnimationFrame(frame);
+        }
+        frame(startTime);
+    }
+
+    function cutOutSpotlight() {
+        const pad = 8;
+        const left = spotlight.left - pad;
+        const top = spotlight.top - pad;
+        const right = spotlight.right + pad;
+        const bottom = spotlight.bottom + pad;
+        backdrop.style.clipPath = `polygon(
+            0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%,
+            ${left}px ${top}px,
+            ${left}px ${bottom}px,
+            ${right}px ${bottom}px,
+            ${right}px ${top}px,
+            ${left}px ${top}px
+        )`;
+    }
+
+    function getBubblePosition(targetRect, prefer, mobilePrefer) {
         const gap = 14;
         const vw = window.innerWidth;
         const vh = window.innerHeight;
@@ -3188,13 +3258,7 @@ speciesInput.addEventListener("focus", () => {
         // Reset
         bubble.style.maxWidth = bw + "px";
 
-        // Measure bubble height (render offscreen briefly)
-        bubble.style.visibility = "hidden";
-        bubble.style.top = "0px";
-        bubble.style.left = "0px";
-        document.body.offsetHeight;
         const bh = bubble.offsetHeight;
-        bubble.style.visibility = "";
 
         let top, left, arrow;
 
@@ -3224,9 +3288,8 @@ speciesInput.addEventListener("focus", () => {
         top = Math.max(8, Math.min(top, vh - bh - 8));
         left = Math.max(8, Math.min(left, vw - bw - 8));
 
-        bubble.style.top = top + "px";
-        bubble.style.left = left + "px";
         bubble.setAttribute("data-arrow", arrow);
+        return { top, left };
     }
 
     // Close button to dismiss
@@ -3238,17 +3301,17 @@ speciesInput.addEventListener("focus", () => {
     const welcomeStart = document.getElementById("walkthrough-welcome-start");
 
     function showWelcome() {
-        welcomeOverlay.classList.add("open");
+        openHelpOverlay(welcomeOverlay.id);
     }
 
     function dismissWelcome() {
-        welcomeOverlay.classList.remove("open");
+        closeHelpOverlay(welcomeOverlay.id);
         localStorage.setItem(STORAGE_KEY, "true");
     }
 
     welcomeSkip.addEventListener("click", dismissWelcome);
     welcomeStart.addEventListener("click", () => {
-        welcomeOverlay.classList.remove("open");
+        closeHelpOverlay(welcomeOverlay.id);
         startWalkthrough();
     });
     welcomeOverlay.addEventListener("click", (e) => {

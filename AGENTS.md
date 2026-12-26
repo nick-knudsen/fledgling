@@ -28,3 +28,21 @@ Start the `### Internal` bullet for a breaking API change with `**Breaking:**`.
   `### Internal`. The popup leaves these out. The heading must match exactly, including capitalization.
 - Split a change that has both a user-facing effect and technical detail into one entry in each section.
 - Every bullet must be under a `###` heading; the popup drops bullets placed directly under a release.
+
+## Walkthrough
+
+The site tour is the `steps` array in `static/app.js`. When you add, change or remove a user-facing feature, check
+whether the tour should change with it:
+
+- A new control or view may deserve its own stop, or a mention in an existing one.
+- A changed feature can leave a stop's wording, order or `selector` out of date. A stop whose selector matches nothing
+  is skipped without an error.
+- A removed feature needs its stop removed.
+
+Put the choice to Nick before you finish: name the stops affected, draft the wording for each, and recommend whether to
+add, change, remove or leave them. Don't change stops without an answer, except to update a `selector` you renamed. If
+no stop is affected, say so in one line.
+
+When stops change, keep the "Explore & Plan" stop first among those that need search results, or update
+`FIRST_RESULTS_STEP`, which finds it by its selector. Then run through the whole tour, forwards and back, at desktop and
+phone widths.
