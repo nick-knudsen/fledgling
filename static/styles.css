@@ -307,6 +307,8 @@ button.primary:disabled { background: var(--disabled); cursor: not-allowed; }
 .results-layout { display: flex; flex-direction: column; }
 .results-map { order: -1; position: sticky; top: 0; z-index: 2; background: var(--bg); padding-top: 1.5rem; }
 #map { height: 350px; border-radius: 8px; border: 1px solid var(--border); background: var(--map-bg); }
+html[data-theme="dark"] .leaflet-container .leaflet-control-attribution { background: var(--map-bg); color: var(--text-muted); }
+html[data-theme="dark"] .leaflet-container .leaflet-control-attribution a { color: var(--accent); }
 .results-list { padding-top: 1.5rem; padding-bottom: 40vh; }
 .map-marker { background: none; border: none; }
 .map-marker-inner {
