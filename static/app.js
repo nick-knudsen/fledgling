@@ -39,13 +39,24 @@ document.getElementById("theme-toggle").addEventListener("click", () => {
     applyTheme(isDark ? "light" : "dark");
 });
 
+// iOS Safari can scroll the page by touch despite overflow: hidden, so pin the
+// body in place while a dialog is open and restore the position on close.
+let lockedScrollY = null;
+
 function openHelpOverlay(id) {
     document.getElementById(id).classList.add("open");
-    document.body.style.overflow = "hidden";
+    if (lockedScrollY !== null) return;
+    lockedScrollY = window.scrollY;
+    document.body.style.top = `-${lockedScrollY}px`;
+    document.body.classList.add("scroll-locked");
 }
 function closeHelpOverlay(id) {
     document.getElementById(id).classList.remove("open");
-    document.body.style.overflow = "";
+    if (lockedScrollY === null || document.querySelector(".help-dialog-overlay.open")) return;
+    document.body.classList.remove("scroll-locked");
+    document.body.style.top = "";
+    window.scrollTo(0, lockedScrollY);
+    lockedScrollY = null;
 }
 
 // Upload help dialog
@@ -370,11 +381,9 @@ function saveCurrentTrip(name) {
 }
 
 function showSaveTripDialog() {
-    const overlay = document.getElementById("save-trip-overlay");
     const input = document.getElementById("save-trip-name");
     input.value = "";
-    overlay.classList.add("open");
-    document.body.style.overflow = "hidden";
+    openHelpOverlay("save-trip-overlay");
     setTimeout(() => input.focus(), 50);
 }
 

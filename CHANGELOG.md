@@ -16,7 +16,7 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Fixed
 - On short desktop windows, the walkthrough scrolls the sidebar to stops that were out of view.
-- The page behind the welcome panel no longer scrolls while the panel is open.
+- The page behind the welcome panel and other popups no longer scrolls while they are open, including on iPhones.
 - The walkthrough's Back button no longer gets stuck when a stop isn't on the page.
 
 ### Internal

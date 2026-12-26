@@ -247,9 +247,10 @@ html[data-theme="dark"] .theme-switch-knob { left: 23px; }
     z-index: 2000; align-items: center; justify-content: center;
 }
 .help-dialog-overlay.open { display: flex; }
+body.scroll-locked { position: fixed; left: 0; right: 0; overflow: hidden; }
 .help-dialog {
     background: var(--bg-surface); border: 1px solid var(--border); border-radius: 10px;
-    padding: 1.5rem; max-width: 360px; width: 90%; max-height: 85vh; overflow-y: auto;
+    padding: 1.5rem; max-width: 360px; width: 90%; max-height: 85vh; overflow-y: auto; overscroll-behavior: contain;
     box-shadow: 0 8px 30px rgba(0,0,0,0.2); text-align: center;
 }
 .help-dialog p { font-size: 0.9rem; color: var(--text); line-height: 1.5; margin-bottom: 1rem; }
@@ -265,7 +266,7 @@ html[data-theme="dark"] .theme-switch-knob { left: 23px; }
 .scroll-dialog { display: flex; flex-direction: column; overflow: hidden; }
 .scroll-dialog > :not(.scroll-dialog-body) { flex-shrink: 0; }
 /* Stretch over the dialog's padding so the scrollbar sits at its edge. */
-.scroll-dialog-body { min-height: 0; overflow-y: auto; margin: 0 -1.5rem; padding: 0 1.5rem; }
+.scroll-dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -1.5rem; padding: 0 1.5rem; }
 /* Fades cut-off text. At the end of the body it's the empty gap above the button. */
 .scroll-dialog-body::after {
     content: ""; display: block; position: sticky; bottom: 0; height: 2rem;
