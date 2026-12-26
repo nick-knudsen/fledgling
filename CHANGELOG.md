@@ -28,6 +28,7 @@ Entries from before 1.0.0 are grouped by date only.
 - Selecting several countries searches those countries instead of the whole world.
 - Region search shows every place with the exact name you typed, not just the first 10.
 - "Select All" and "Clear Selection" no longer scroll over "Select Multiple".
+- The walkthrough's map shows the sample itinerary's stops as stops, not as suggestions.
 - Cancelling the Save Trip dialog no longer turns off the Save button.
 - When recent sightings can't be loaded from eBird, species show a question mark instead of a red X.
 

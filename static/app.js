@@ -3304,6 +3304,7 @@ speciesInput.addEventListener("focus", () => {
                 b.classList.toggle("active", b.dataset.mode === "plan");
             });
             renderResultsView();
+            updateMap(); // letter the stops just added
         }
 
         const target = document.querySelector(step.selector);
