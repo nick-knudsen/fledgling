@@ -7,16 +7,16 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
-## Unreleased
+## 1.0.1 - 2026-12-26
 
 ### Changed
 - The walkthrough scrolls smoothly from stop to stop instead of jumping.
-- The walkthrough has new stops for confidence, adding any hotspot, trip totals and the Discord, and clearer wording throughout.
-- The welcome panel gives examples of questions fledgling can answer, and says what it isn't for.
+- The walkthrough has new stops for confidence, adding any hotspot, trip totals and the Discord.
+- Reworded the welcome panel.
 
 ### Fixed
 - On short desktop windows, the walkthrough scrolls the sidebar to stops that were out of view.
-- The page behind the welcome panel and other popups no longer scrolls while they are open, including on iPhones.
+- The page behind the welcome panel and other popups no longer scrolls while they are open.
 - The walkthrough's Back button no longer gets stuck when a stop isn't on the page.
 
 ### Internal
