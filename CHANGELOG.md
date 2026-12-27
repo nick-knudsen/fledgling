@@ -10,18 +10,10 @@ Entries from before 1.0.0 are grouped by date only.
 ## 1.1.2 - 2026-12-26
 
 ### Changed
-- Region search shows the first 10 matches again, plus every place with an exact match.
-
-### Fixed
-- New releases show up right away instead of the site sometimes running an old saved copy for a few hours.
+- Region search shows the first 10 matches, plus every place with an exact match.
 
 ### Internal
 - `/` adds a content hash to the `app.js` and `styles.css` URLs and is served with `Cache-Control: no-cache`.
-
-## 1.1.1 - 2026-12-26
-
-### Changed
-- Region search lists every place that starts with what you've typed, once you've typed three letters.
 
 ## 1.1.0 - 2026-12-26
 
