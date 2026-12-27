@@ -2916,7 +2916,14 @@ const speciesDropdown = document.getElementById("species-dropdown");
 
 function rankedSearch(query) {
     if (!speciesFuse) return [];
-    return speciesFuse.search(query, { limit: 20 }).map(r => r.item);
+    const code = query.toUpperCase();
+    // Exact banding codes first, then exact common name codes, then fuzzy matches.
+    // Sorting is stable, so Fuse's order holds within each group.
+    const rank = sp => sp.bandingCodes.includes(code) ? 0 : sp.comNameCodes.includes(code) ? 1 : 2;
+    return speciesFuse.search(query)
+        .map(r => r.item)
+        .sort((a, b) => rank(a) - rank(b))
+        .slice(0, 20);
 }
 
 function renderSpeciesDropdown(matches) {
