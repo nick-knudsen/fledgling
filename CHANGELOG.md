@@ -9,6 +9,9 @@ Entries from before 1.0.0 are grouped by date only.
 
 ## 1.1.2 - 2026-12-26
 
+### Changed
+- Region search shows the first 10 matches again, plus every place with an exact match.
+
 ### Fixed
 - New releases show up right away instead of the site sometimes running an old saved copy for a few hours.
 

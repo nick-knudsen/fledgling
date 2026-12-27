@@ -893,8 +893,6 @@ function buildScopeRegionIndex() {
 const REGION_SEARCH_MIN_LENGTH = 3;
 const regionCollator = new Intl.Collator();
 
-// Every region whose name starts with the query. Uncapped: many places share a
-// name, and a cap would hide some of them until the whole name is typed.
 function searchRegions(query, index) {
     const q = query.toLowerCase().trim();
     if (q.length < REGION_SEARCH_MIN_LENGTH || !index) return [];
@@ -914,7 +912,8 @@ function searchRegions(query, index) {
         return regionCollator.compare(a.name, b.name)
             || regionCollator.compare(regionSearchContext(a), regionSearchContext(b));
     });
-    return results;
+    // Show every exact match, however many places share the name
+    return results.filter((r, i) => i < 10 || r.score === -1);
 }
 
 function regionSearchContext(r) {
