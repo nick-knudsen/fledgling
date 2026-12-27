@@ -7,6 +7,11 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## 1.2.1 - 2026-12-27
+
+### Fixed
+- Searching for a species by banding code lists the exact match first.
+
 ## 1.2.0 - 2026-12-26
 
 ### Changed
