@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import hashlib
 import json
@@ -85,6 +86,17 @@ class OptimizeRequest(BaseModel):
     target_species: list[str] | None = None
     exclude_locality_ids: list[int] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
+    # False skips the eBird lookups, which can be slow. Fetch each hotspot's
+    # sightings from /api/hotspots/{locality_id}/recent-species instead.
+    include_recent: bool = True
+
+
+EBIRD_TIMEOUT_SECONDS = 30
+
+# The recent-species endpoint's eBird requests run in their own threads. In the
+# pool FastAPI runs the other endpoints in, a hanging eBird could use up every
+# thread and block searches too.
+_ebird_pool = ThreadPoolExecutor(max_workers=20, thread_name_prefix="ebird")
 
 
 def fetch_recent_species(locality_id: int) -> set[str] | None:
@@ -95,7 +107,7 @@ def fetch_recent_species(locality_id: int) -> set[str] | None:
     url = f"https://api.ebird.org/v2/data/obs/L{locality_id}/recent?back=30"
     req = Request(url, headers={"X-eBirdApiToken": EBIRD_API_KEY})
     try:
-        with urlopen(req, timeout=10) as resp:
+        with urlopen(req, timeout=EBIRD_TIMEOUT_SECONDS) as resp:
             data = json.loads(resp.read())
             return {obs["comName"] for obs in data}
     except Exception:
@@ -123,6 +135,25 @@ def add_recent_observations(hotspots: list[dict]) -> list[dict]:
             sp["recently_observed"] = sp["common_name"] in recent
 
     return hotspots
+
+
+class RecentSpecies(BaseModel):
+    species: list[str] | None  # None if eBird couldn't be reached
+
+
+@app.get("/api/hotspots/{locality_id}/recent-species")
+async def get_recent_species(locality_id: int) -> RecentSpecies:
+    """Common names of the species reported at a hotspot in the last 30 days."""
+    lookup = asyncio.get_running_loop().run_in_executor(
+        _ebird_pool, fetch_recent_species, locality_id
+    )
+    try:
+        # urlopen's timeout restarts whenever data arrives, so a response that
+        # trickles in needs an overall limit. This also covers waiting for a thread.
+        found = await asyncio.wait_for(lookup, EBIRD_TIMEOUT_SECONDS)
+    except TimeoutError:
+        found = None
+    return RecentSpecies(species=None if found is None else sorted(found))
 
 
 @app.get("/api/region-names")
@@ -510,7 +541,8 @@ def run_optimization(req: OptimizeRequest):
     for i, h in enumerate(hotspots):
         h["rank"] = req.offset + i + 1
 
-    hotspots = add_recent_observations(hotspots)
+    if req.include_recent:
+        hotspots = add_recent_observations(hotspots)
 
     return {
         "total_expected_lifers": round(result.total_expected_lifers, 2),
@@ -600,6 +632,7 @@ class HotspotDetailRequest(BaseModel):
     life_list: list[str] = []
     target_species: list[str] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
+    include_recent: bool = True  # as in OptimizeRequest
 
 
 @app.post("/api/hotspot-details")
@@ -657,7 +690,8 @@ def get_hotspot_details(req: HotspotDetailRequest):
         "target_species": target_species,
     }
 
-    result = add_recent_observations([result])[0]
+    if req.include_recent:
+        result = add_recent_observations([result])[0]
     return result
 
 
