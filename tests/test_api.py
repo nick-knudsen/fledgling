@@ -1,5 +1,6 @@
 import re
 import shutil
+import threading
 from typing import get_args
 
 import duckdb
@@ -436,6 +437,51 @@ def test_fetch_recent_species_is_none_when_ebird_fails(monkeypatch):
 
     monkeypatch.setattr(api, "urlopen", fail)
     assert api.fetch_recent_species(1) is None
+
+
+def _fail_if_called(*args):
+    raise AssertionError("looked up recent sightings")
+
+
+def test_optimize_can_skip_recent_sightings(client, monkeypatch):
+    monkeypatch.setattr(api, "fetch_recent_species", _fail_if_called)
+    hotspots = _optimize(client, k=3, include_recent=False)["hotspots"]
+    assert hotspots
+    for h in hotspots:
+        assert "recently_birded" not in h
+        assert all("recently_observed" not in sp for sp in h["target_species"])
+
+
+def test_hotspot_details_can_skip_recent_sightings(client, monkeypatch):
+    monkeypatch.setattr(api, "fetch_recent_species", _fail_if_called)
+    resp = client.post("/api/hotspot-details", json={
+        "locality_id": 1, "start_date": "2023-04-10", "end_date": "2023-04-10",
+        "include_recent": False,
+    })
+    assert resp.status_code == 200
+    assert resp.json()["target_species"]
+    assert "recently_birded" not in resp.json()
+
+
+@pytest.mark.parametrize(
+    ("found", "expected"),
+    [({"Wood Thrush", "Blue Jay"}, ["Blue Jay", "Wood Thrush"]), (set(), []), (None, None)],
+)
+def test_recent_species(client, monkeypatch, found, expected):
+    monkeypatch.setattr(api, "fetch_recent_species", {1: found}.get)
+    resp = client.get("/api/hotspots/1/recent-species")
+    assert resp.status_code == 200
+    assert resp.json() == {"species": expected}
+
+
+def test_recent_species_gives_up_on_a_slow_ebird(client, monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(api, "EBIRD_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(api, "fetch_recent_species", lambda locality_id: release.wait(10))
+    try:
+        assert client.get("/api/hotspots/1/recent-species").json() == {"species": None}
+    finally:
+        release.set()
 
 
 def test_search_hotspots_filters_by_multiple_countries(client, sample_db_path):

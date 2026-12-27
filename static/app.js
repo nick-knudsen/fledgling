@@ -281,6 +281,7 @@ function loadTrip(tripId) {
     applySidebarFromTrip(trip);
     lockSidebar();
     updateTripSelectDisplay();
+    loadRecentSightings([...(lastResultsData?.hotspots || []), ...itinerary]);
     renderResults(lastResultsData);
 }
 
@@ -1594,6 +1595,7 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
         end_date: getDateValue("end"),
         k,
         confidence: getConfidence(),
+        include_recent: false,
     };
     // A trip's life list is fixed, but its scope isn't restored to the sidebar
     const noun = activeTripId ? lastResultsData?.noun || "targets" : targetNoun();
@@ -1671,6 +1673,7 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
         data.noun = noun;
         data.next_offset = k;
         newlyLoadedIds.clear();
+        startRecentSightings(data.hotspots);
         renderResults(data);
         markTripDirty();
     } catch (err) {
@@ -1705,7 +1708,7 @@ async function loadMoreResults() {
         const resp = await fetch("/api/optimize", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...lastRequestBody, k: RESULTS_PER_LOAD, offset }),
+            body: JSON.stringify({ ...lastRequestBody, k: RESULTS_PER_LOAD, offset, include_recent: false }),
         });
         if (!resp.ok) throw new Error(`Server error (${resp.status})`);
         more = await resp.json();
@@ -1721,6 +1724,7 @@ async function loadMoreResults() {
     const loadedIds = new Set(results.hotspots.map(h => h.locality_id));
     const added = more.hotspots.filter(h => !loadedIds.has(h.locality_id));
     newlyLoadedIds = new Set(added.map(h => h.locality_id));
+    startRecentSightings(added);
     results.hotspots.push(...added);
     results.next_offset = offset + RESULTS_PER_LOAD;
     results.has_more = more.has_more;
@@ -2095,13 +2099,78 @@ function renderResultsView() {
 
 const SPECIES_SHOWN = 25;
 
+// Sightings from the last 30 days load after the results, since eBird can be
+// slow. Maps each hotspot still loading to the objects to fill in.
+const loadingRecent = new Map(); // locality_id -> hotspot objects
+
+// recently_birded is whether anything was reported at a hotspot, or null while
+// that isn't known. A trip saved before its sightings loaded gets them on reopening.
+function loadRecentSightings(hotspots) {
+    hotspots.filter(h => h.recently_birded === null).forEach(h => {
+        const waiting = loadingRecent.get(h.locality_id);
+        if (waiting) {
+            waiting.push(h);
+        } else {
+            loadingRecent.set(h.locality_id, [h]);
+            fetchRecentSightings(h.locality_id);
+        }
+    });
+}
+
+// For hotspots straight from the server, which come without sightings. Also
+// retries any stops in the plan whose sightings couldn't be loaded.
+function startRecentSightings(hotspots) {
+    hotspots.forEach(h => { h.recently_birded = null; });
+    loadRecentSightings([...hotspots, ...itinerary]);
+}
+
+async function fetchRecentSightings(localityId) {
+    let species = null;
+    try {
+        const resp = await fetch(`/api/hotspots/${localityId}/recent-species`);
+        if (resp.ok) species = (await resp.json()).species;
+    } catch (err) {
+        console.error("Error loading recent sightings:", err);
+    }
+    const hotspots = loadingRecent.get(localityId);
+    loadingRecent.delete(localityId);
+    if (species) {
+        const reported = new Set(species);
+        hotspots.forEach(h => {
+            h.recently_birded = reported.size > 0;
+            h.target_species.forEach(sp => { sp.recently_observed = reported.has(sp.common_name); });
+        });
+    }
+    showRecentSightings(localityId);
+}
+
+// Update only this hotspot's card, so nothing the user is doing gets interrupted.
+function showRecentSightings(localityId) {
+    const card = document.querySelector(`#results-view-container .hotspot-card[data-locality-id="${localityId}"]`);
+    const shown = resultsMode === "explore" ? lastResultsData?.hotspots : itinerary;
+    const h = shown?.find(h => h.locality_id === localityId);
+    if (!card || !h) return;
+    card.querySelector(".recent-note").textContent = recentNote(h);
+    const tbody = card.querySelector("tbody");
+    tbody.innerHTML = speciesRows(h, h.target_species.slice(0, tbody.rows.length));
+}
+
+function recentNote(h) {
+    if (h.target_species.length === 0) return "";
+    if (h.recently_birded === false) return "No eBird sightings here in the last 30 days.";
+    if (h.recently_birded !== null) return "";
+    return loadingRecent.has(h.locality_id)
+        ? "Loading recent sightings from eBird..."
+        : "Couldn't load recent sightings from eBird.";
+}
+
 // Whether a species was reported in the last 30 days. A cross would be
-// misleading when nobody has birded the hotspot, or when eBird didn't answer.
+// misleading when nobody has birded the hotspot, or when eBird hasn't answered.
 // Trips saved before recently_birded existed don't have it.
 function recentIcon(h, sp) {
     if (sp.recently_observed) return "\u2705";
     if (h.recently_birded === false) return `<span class="recent-none">&ndash;</span>`;
-    if (h.recently_birded === null) return `<span class="recent-none">?</span>`;
+    if (h.recently_birded === null) return `<span class="recent-none">${loadingRecent.has(h.locality_id) ? "..." : "?"}</span>`;
     return "\u274C";
 }
 
@@ -2120,11 +2189,8 @@ function speciesRows(h, species) {
 
 function speciesTable(h) {
     const total = h.target_species.length;
-    let note = "";
-    if (total > 0 && h.recently_birded === false) note = "No eBird sightings here in the last 30 days.";
-    else if (total > 0 && h.recently_birded === null) note = "Couldn't load recent sightings from eBird.";
     return `
-        ${note ? `<div class="recent-note">${note}</div>` : ""}
+        <div class="recent-note">${recentNote(h)}</div>
         <table>
             <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
             <tbody>${speciesRows(h, h.target_species.slice(0, SPECIES_SHOWN))}</tbody>
@@ -2373,6 +2439,7 @@ async function selectHotspotFromSearch(summary) {
         start_date: getDateValue("start"),
         end_date: getDateValue("end"),
         confidence: getConfidence(),
+        include_recent: false,
     };
 
     if (targetMode === "search" && selectedSpeciesList.length > 0) {
@@ -2391,6 +2458,7 @@ async function selectHotspotFromSearch(summary) {
         const hotspot = await resp.json();
 
         if (!itinerary.some(it => it.locality_id === hotspot.locality_id)) {
+            startRecentSightings([hotspot]);
             itinerary.push(hotspot);
             markItineraryDirty();
             renderResultsView();
