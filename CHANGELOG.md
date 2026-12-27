@@ -10,7 +10,7 @@ Entries from before 1.0.0 are grouped by date only.
 ## 1.2.1 - 2026-12-27
 
 ### Fixed
-- Searching for a species by banding code, like WIWA, lists the exact match first.
+- Searching for a species by banding code lists the exact match first.
 
 ## 1.2.0 - 2026-12-26
 
