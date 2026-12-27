@@ -10,7 +10,7 @@ Entries from before 1.0.0 are grouped by date only.
 ## 1.1.1 - 2026-12-26
 
 ### Changed
-- Region search lists every place that starts with what you've typed, instead of just the first 10.
+- Region search lists every place that starts with what you've typed, once you've typed three letters.
 
 ## 1.1.0 - 2026-12-26
 

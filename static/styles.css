@@ -482,8 +482,6 @@ td { padding: 0.4rem 0; border-bottom: 1px solid var(--border-light); }
 .region-search-item {
     padding: 0.45rem 0.75rem; cursor: pointer; font-size: 0.85rem;
     display: flex; align-items: center; justify-content: space-between;
-    /* Lists can run to thousands of rows; skip laying out the ones off screen */
-    content-visibility: auto; contain-intrinsic-size: auto 2rem;
 }
 .region-search-item:hover, .region-search-item.active { background: var(--hover); }
 .region-search-item .region-context {

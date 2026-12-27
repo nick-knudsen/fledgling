@@ -890,13 +890,14 @@ function buildScopeRegionIndex() {
     return index;
 }
 
+const REGION_SEARCH_MIN_LENGTH = 3;
 const regionCollator = new Intl.Collator();
 
 // Every region whose name starts with the query. Uncapped: many places share a
 // name, and a cap would hide some of them until the whole name is typed.
 function searchRegions(query, index) {
     const q = query.toLowerCase().trim();
-    if (!q || !index) return [];
+    if (q.length < REGION_SEARCH_MIN_LENGTH || !index) return [];
     const results = [];
     for (const item of index) {
         const name = item.name.toLowerCase();
