@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from urllib.request import Request, urlopen
 import duckdb
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -660,5 +662,24 @@ def get_hotspot_details(req: HotspotDetailRequest):
 
 
 # Serve the frontend
-app.mount("/", StaticFiles(directory=str(BASE_DIR / "static"), html=True), name="static")
+STATIC_DIR = BASE_DIR / "static"
+
+
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/index.html", methods=["GET", "HEAD"], include_in_schema=False)
+def index() -> HTMLResponse:
+    """The page, with a content hash in its script and stylesheet URLs.
+
+    Cloudflare and browsers keep copies of those files for hours. A changed file
+    gets a new URL, so a deploy never leaves anyone on the old one. The page
+    itself has to be checked on every visit for that to work.
+    """
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "styles.css"):
+        digest = hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:12]
+        html = html.replace(f'"/{name}"', f'"/{name}?v={digest}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+
+app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
 

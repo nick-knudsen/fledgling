@@ -7,10 +7,13 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
-## 1.1.1 - 2026-12-26
+## 1.1.2 - 2026-12-26
 
 ### Changed
-- Region search lists every place that starts with what you've typed, once you've typed three letters.
+- Region search shows the first 10 matches, plus every place with an exact match.
+
+### Internal
+- `/` adds a content hash to the `app.js` and `styles.css` URLs and is served with `Cache-Control: no-cache`.
 
 ## 1.1.0 - 2026-12-26
 

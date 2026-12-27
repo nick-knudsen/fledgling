@@ -1,4 +1,5 @@
 import re
+import shutil
 from typing import get_args
 
 import duckdb
@@ -621,6 +622,31 @@ def test_hotspot_details_applies_confidence(client):
         probs[confidence] = robin["probability"]
     assert probs[90] == pytest.approx(expected_prob(1, "American Robin", 90), abs=1e-4)
     assert probs[60] == pytest.approx(expected_prob(1, "American Robin", 60), abs=1e-4)
+
+
+# --- frontend --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/", "/index.html"])
+def test_page_links_change_when_assets_change(client, monkeypatch, tmp_path, path):
+    static = tmp_path / "static"
+    shutil.copytree(api.STATIC_DIR, static)
+    monkeypatch.setattr(api, "STATIC_DIR", static)
+
+    def asset_urls():
+        resp = client.get(path)
+        assert resp.headers["cache-control"] == "no-cache"
+        return re.findall(r'"(/(?:app\.js|styles\.css)[^"]*)"', resp.text)
+
+    before = asset_urls()
+    assert len(before) == 2
+    assert all("?v=" in url and client.get(url).status_code == 200 for url in before)
+
+    with open(static / "app.js", "a") as f:
+        f.write("// changed")
+    after = asset_urls()
+    assert after[0] == before[0]  # styles.css
+    assert after[1] != before[1]  # app.js
 
 
 # --- /api/dataset-info -----------------------------------------------------
