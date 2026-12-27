@@ -7,6 +7,14 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## 1.1.2 - 2026-12-26
+
+### Fixed
+- New releases show up right away instead of the site sometimes running an old saved copy for a few hours.
+
+### Internal
+- `/` adds a content hash to the `app.js` and `styles.css` URLs and is served with `Cache-Control: no-cache`.
+
 ## 1.1.1 - 2026-12-26
 
 ### Changed
