@@ -890,6 +890,10 @@ function buildScopeRegionIndex() {
     return index;
 }
 
+const regionCollator = new Intl.Collator();
+
+// Every region whose name starts with the query. Uncapped: many places share a
+// name, and a cap would hide some of them until the whole name is typed.
 function searchRegions(query, index) {
     const q = query.toLowerCase().trim();
     if (!q || !index) return [];
@@ -906,10 +910,10 @@ function searchRegions(query, index) {
         if (a.score !== b.score) return a.score - b.score;
         const lo = { country: 0, state: 1, county: 2 };
         if (lo[a.level] !== lo[b.level]) return lo[a.level] - lo[b.level];
-        return a.name.localeCompare(b.name);
+        return regionCollator.compare(a.name, b.name)
+            || regionCollator.compare(regionSearchContext(a), regionSearchContext(b));
     });
-    // Show every exact match, however many places share the name
-    return results.filter((r, i) => i < 10 || r.score === -1);
+    return results;
 }
 
 function regionSearchContext(r) {
@@ -921,6 +925,7 @@ function regionSearchContext(r) {
 function renderRegionDropdown(dropdown, results, onSelect) {
     dropdown.innerHTML = "";
     if (results.length === 0) { dropdown.classList.remove("open"); return; }
+    const items = document.createDocumentFragment();
     results.forEach(r => {
         const item = document.createElement("div");
         item.className = "region-search-item";
@@ -928,9 +933,11 @@ function renderRegionDropdown(dropdown, results, onSelect) {
         const levelLabel = r.level.charAt(0).toUpperCase() + r.level.slice(1);
         item.innerHTML = `<span>${r.name}${ctx ? `<span class="region-context">${ctx}</span>` : ""}</span><span class="region-level">${levelLabel}</span>`;
         item.addEventListener("mousedown", (e) => { e.preventDefault(); onSelect(r); });
-        dropdown.appendChild(item);
+        items.appendChild(item);
     });
+    dropdown.appendChild(items);
     dropdown.classList.add("open");
+    dropdown.scrollTop = 0;
 }
 
 function setupRegionSearchKeys(input, dropdown, getActiveIndex, setActiveIndex, onEnterImmediate) {

@@ -7,6 +7,11 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## 1.1.1 - 2026-12-26
+
+### Changed
+- Region search lists every place that starts with what you've typed, instead of just the first 10.
+
 ## 1.1.0 - 2026-12-26
 
 ### Added
