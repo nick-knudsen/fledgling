@@ -1,11 +1,16 @@
-"""Turn eBird Basic Dataset observations into per-hotspot detection counts.
+"""Turn eBird Basic Dataset observations into per-hotspot detection counts,
+plus region-level weekly frequencies (eBird bar chart style).
 
 Two stages:
 
 1. run_pipeline() processes one region's observations into a *staging*
    database: a `hotspots` table and a `region_counts` table of rolling 7-day
    detection counts (k = checklists detecting the species, n = checklists)
-   keyed by (locality_id, day_of_year, common_name).
+   keyed by (locality_id, day_of_year, common_name), and the region tables
+   (`region_names`, `region_checklists`, `region_detections`): k and n per
+   country, state and county for each of eBird's 48 bar chart weeks, counted
+   over every complete checklist (personal locations included), as eBird's
+   bar charts are.
 2. finalize_database() rewrites the accumulated staging data into the compact
    serving layout the app queries: integer surrogate keys for hotspots
    (assigned in geographic order) and species, sorted by
@@ -34,10 +39,11 @@ ROLLING_HALF_WINDOW = 3  # days either side of the target day: a 7-day window
 DAYS_IN_YEAR = 366  # DAYOFYEAR() ranges 1..366; the window wraps modulo this
 
 # Observation-level filters, applied while reading the raw EBD. Only complete
-# checklists at hotspots, countable taxa, and non-zero counts are useful.
+# checklists, countable taxa, and non-zero counts are useful. Personal
+# locations are kept for the region tables; the hotspot tables drop them in
+# build_region_tables.
 _EBD_FILTER = """
-    "LOCALITY TYPE" = 'H'
-    AND "CATEGORY" IN ('species', 'issf', 'form', 'domestic')
+    "CATEGORY" IN ('species', 'issf', 'form', 'domestic')
     AND TRY_CAST("ALL SPECIES REPORTED" AS BOOLEAN) IS TRUE
     AND "OBSERVATION COUNT" != '0'
     AND "COMMON NAME" NOT LIKE '% sp.%'
@@ -62,6 +68,7 @@ def ebd_source_sql(path: str | Path) -> str:
         "COUNTY" AS county,
         "COUNTY CODE" AS county_code,
         "LOCALITY" AS locality,
+        "LOCALITY TYPE" AS locality_type,
         TRY_CAST(REGEXP_EXTRACT("LOCALITY ID", '(\\d+)$') AS BIGINT) AS locality_id,
         TRY_CAST("LATITUDE" AS FLOAT) AS latitude,
         TRY_CAST("LONGITUDE" AS FLOAT) AS longitude,
@@ -111,7 +118,51 @@ STAGING_SCHEMA = """
         k UINTEGER,
         n UINTEGER
     );
+    CREATE TABLE IF NOT EXISTS {prefix}region_names (
+        region_code VARCHAR,
+        level VARCHAR,
+        name VARCHAR,
+        parent_code VARCHAR
+    );
+    CREATE TABLE IF NOT EXISTS {prefix}region_checklists (
+        region_code VARCHAR,
+        week UTINYINT,
+        n UINTEGER
+    );
+    CREATE TABLE IF NOT EXISTS {prefix}region_detections (
+        region_code VARCHAR,
+        week UTINYINT,
+        common_name VARCHAR,
+        k UINTEGER
+    );
 """
+
+# Columns the observation source must have. A world split written before the
+# region tables existed lacks locality_type (it only held hotspot rows).
+REQUIRED_SOURCE_COLUMNS = ("locality_type",)
+
+# eBird bar charts split each month into four "weeks": days 1-7, 8-14, 15-21
+# and 22 to the end of the month, so a year has 48 of them.
+WEEKS_PER_YEAR = 48
+
+
+def ebird_week_sql(date_expr: str) -> str:
+    """SQL for the 1-48 eBird bar chart week of a DATE expression."""
+    return f"((MONTH({date_expr}) - 1) * 4 + LEAST(3, (DAY({date_expr}) - 1) // 7) + 1)"
+
+
+def ebird_week(d) -> int:
+    """The 1-48 eBird bar chart week of a date (Python twin of ebird_week_sql)."""
+    return (d.month - 1) * 4 + min(3, (d.day - 1) // 7) + 1
+
+
+# Region levels, named as eBird names them, with the columns that hold each
+# level's code, its display name and its parent's code.
+REGION_LEVELS = (
+    ("country", "country_code", "country", "NULL"),
+    ("subnational1", "state_code", "state", "country_code"),
+    ("subnational2", "county_code", "county", "state_code"),
+)
 
 
 def run_pipeline(region_code, input_path, combined_db_path,
@@ -147,22 +198,36 @@ def run_pipeline(region_code, input_path, combined_db_path,
 def build_region_tables(con, source_sql: str) -> None:
     """Build `hotspots` and `region_counts` in `con` from an observation source."""
 
-    # Step 1: materialize the region's observations.
+    # Step 1: materialize the region's observations, every locality type.
     # Members of a group checklist (observers birding together, each with
     # their own copy of the checklist) collapse into one checklist id so the
     # outing counts once toward both n and k. Group ids are negated so they
     # can't collide with sampling event ids.
     log.info("  Reading observations...")
     con.execute(f"""--sql
-    CREATE OR REPLACE TABLE sightings AS
+    CREATE OR REPLACE TABLE observations AS
     SELECT
-        common_name, country, state, state_code, county, locality,
-        locality_id, latitude, longitude, observation_date,
+        common_name, country, country_code, state, state_code, county, county_code,
+        locality, locality_type, locality_id, latitude, longitude, observation_date,
         CASE WHEN group_id IS NOT NULL THEN -group_id ELSE sampling_id END
             AS checklist_id
     FROM ({source_sql})
-    WHERE locality_id IS NOT NULL AND observation_date IS NOT NULL
+    WHERE observation_date IS NOT NULL
     ;
+    """)
+
+    build_region_frequency_tables(con)
+
+    # Hotspot tables use hotspot checklists only.
+    con.execute("""--sql
+    CREATE OR REPLACE TABLE sightings AS
+    SELECT
+        common_name, country, state, state_code, county, locality,
+        locality_id, latitude, longitude, observation_date, checklist_id
+    FROM observations
+    WHERE locality_type = 'H' AND locality_id IS NOT NULL
+    ;
+    DROP TABLE observations;
     """)
 
     # Step 2: drop one-off vagrants - species seen at a hotspot in 2 or fewer
@@ -260,6 +325,68 @@ def build_region_tables(con, source_sql: str) -> None:
     """)
 
 
+def build_region_frequency_tables(con) -> None:
+    """Build `region_names`, `region_checklists` and `region_detections` in
+    `con` from its `observations` table.
+
+    Counts follow eBird's bar charts: n is the number of complete checklists in
+    the region and week (all years together), k the number of those reporting
+    the species, at any locality type. Unlike the hotspot tables no vagrant
+    filter applies: a species seen once in a region keeps its (tiny) frequency.
+
+    Counts are additive across disjoint sets of checklists, so a country
+    processed in several pieces (by state or county) yields partial rows that
+    finalize_database sums.
+    """
+    log.info("  Counting region checklists and detections by week...")
+    week = ebird_week_sql("observation_date")
+    con.execute(f"""--sql
+    CREATE OR REPLACE TABLE checklist_detections AS
+    SELECT DISTINCT
+        checklist_id, {week}::UTINYINT AS week, common_name,
+        country_code, state_code, county_code
+    FROM observations
+    WHERE checklist_id IS NOT NULL
+    ;
+    """)
+
+    def unpivot(columns: str) -> str:
+        return "\nUNION ALL\n".join(
+            f"SELECT {code_col} AS region_code, {columns} FROM checklist_detections "
+            f"WHERE NULLIF({code_col}, '') IS NOT NULL"
+            for _level, code_col, _name, _parent in REGION_LEVELS
+        )
+
+    con.execute(f"""--sql
+    CREATE OR REPLACE TABLE region_checklists AS
+    SELECT region_code, week, COUNT(DISTINCT checklist_id)::UINTEGER AS n
+    FROM ({unpivot("week, checklist_id")})
+    GROUP BY ALL
+    ;
+    CREATE OR REPLACE TABLE region_detections AS
+    SELECT region_code, week, common_name, COUNT(DISTINCT checklist_id)::UINTEGER AS k
+    FROM ({unpivot("week, common_name, checklist_id")})
+    GROUP BY ALL
+    ;
+    DROP TABLE checklist_detections;
+    """)
+
+    names = "\nUNION ALL\n".join(
+        f"SELECT DISTINCT {code_col} AS region_code, '{level}' AS level, "
+        f"{name_col} AS name, {parent_col} AS parent_code FROM observations "
+        f"WHERE NULLIF({code_col}, '') IS NOT NULL"
+        for level, code_col, name_col, parent_col in REGION_LEVELS
+    )
+    con.execute(f"""--sql
+    CREATE OR REPLACE TABLE region_names AS
+    SELECT region_code, ANY_VALUE(level) AS level, ANY_VALUE(name) AS name,
+        ANY_VALUE(parent_code) AS parent_code
+    FROM ({names})
+    GROUP BY region_code
+    ;
+    """)
+
+
 def count_rows(con, table: str) -> int:
     """Row count for `table`. COUNT(*) always returns exactly one row."""
     row = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
@@ -273,8 +400,13 @@ def _insert_into_combined(con, combined_db_path):
     con.execute(f"ATTACH '{combined_db_path}' AS combined")
     con.execute(STAGING_SCHEMA.format(prefix="combined."))
 
-    con.execute("INSERT INTO combined.hotspots SELECT * FROM hotspots")
-    con.execute("INSERT INTO combined.region_counts SELECT * FROM region_counts")
+    # One transaction, so a crash can't leave some of a region's tables in
+    # staging without the region being recorded as processed.
+    con.execute("BEGIN TRANSACTION")
+    for table in ("hotspots", "region_counts", "region_names", "region_checklists",
+                  "region_detections"):
+        con.execute(f"INSERT INTO combined.{table} SELECT * FROM {table}")
+    con.execute("COMMIT")
     stats = {
         "hotspots": count_rows(con, "hotspots"),
         "wilson_rows": count_rows(con, "region_counts"),
@@ -337,6 +469,32 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
                 "check for duplicate locality_ids in stg.hotspots"
             )
 
+        log.info("  Writing region frequency tables...")
+        # Sums, because a country processed in pieces stages partial rows.
+        con.execute("""--sql
+        CREATE TABLE regions AS
+        SELECT region_code, ANY_VALUE(level) AS level, ANY_VALUE(name) AS name,
+            ANY_VALUE(parent_code) AS parent_code
+        FROM stg.region_names
+        GROUP BY region_code
+        ORDER BY region_code;
+
+        CREATE TABLE region_checklists AS
+        SELECT region_code, week, SUM(n)::UINTEGER AS n
+        FROM stg.region_checklists
+        GROUP BY ALL
+        ORDER BY region_code, week;
+
+        CREATE TABLE region_detections AS
+        SELECT region_code, common_name, week, SUM(k)::UINTEGER AS k
+        FROM stg.region_detections
+        GROUP BY ALL
+        ORDER BY region_code, common_name, week;
+        """)
+        if count_rows(con, "region_checklists") == 0 and written > 0:
+            log.warning("  No region frequency rows: the staging DB predates the region "
+                        "tables. Re-run the pipeline from a fresh split to build them.")
+
         con.execute("""--sql
         CREATE TABLE processed_regions AS SELECT * FROM stg.processed_regions;
         CREATE TABLE dataset_info (key VARCHAR PRIMARY KEY, value VARCHAR);
@@ -351,12 +509,14 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
             "taxa": count_rows(con, "taxa"),
             "detection_rows": written,
             "regions": count_rows(con, "processed_regions"),
+            "region_frequency_rows": count_rows(con, "region_detections"),
         }
     finally:
         con.close()
     log.info(
         f"Final database: {stats['hotspots']:,} hotspots, {stats['taxa']:,} taxa, "
-        f"{stats['detection_rows']:,} detection rows, {stats['regions']} regions"
+        f"{stats['detection_rows']:,} detection rows, {stats['regions']} regions, "
+        f"{stats['region_frequency_rows']:,} region frequency rows"
     )
     return stats
 

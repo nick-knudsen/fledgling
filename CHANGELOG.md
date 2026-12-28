@@ -7,6 +7,18 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Internal
+- The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
+  and detections (k) per country, state and county for each of eBird's 48 bar chart weeks, counted over every
+  complete checklist like eBird's bar charts, personal locations included.
+- The world split now keeps personal-location rows (with a `locality_type` column) and the hotspot tables drop them
+  later, so an existing split must be redone. Resuming from an old split stops with instructions.
+- Each region's staging inserts run in one transaction.
+- New `region_snapshots.py` exports a versioned SQLite snapshot per state (with its counties) and per country, plus
+  a `manifest.json`, for Birdbrain. See `docs/region-snapshots.md`.
+
 ## 1.2.1 - 2026-12-27
 
 ### Fixed

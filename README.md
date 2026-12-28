@@ -68,6 +68,7 @@ uv run python ebird_pipeline.py --release relOct-2026   # full world build -> da
 uv run python ebird_pipeline.py --swap-only             # combined_new -> combined (keeps combined_old)
 uv run python frequency_data_pipeline.py <ebd_region.txt> [out.duckdb]  # small DB from one region
 uv run python fetch_taxonomy.py [db_path]               # (re)fetch the species taxonomy table
+uv run python region_snapshots.py [--region US-VT]      # per-region SQLite snapshots for Birdbrain
 ```
 
 Download the world tar yourself before the world build. Log into eBird in a browser, start
@@ -123,6 +124,14 @@ Serving schema (`combined.duckdb`):
 | `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n)`, sorted by `(day_of_year, hotspot_idx)` |
 | `species` | eBird taxonomy from the API (species picker, codes) |
 | `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
+| `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name and parent |
+| `region_checklists` | `(region_code, week, n)`: complete checklists per eBird bar chart week (1-48) |
+| `region_detections` | `(region_code, common_name, week, k)`: checklists reporting the species |
+
+The region tables count every complete checklist in the region, personal locations included,
+as eBird's bar charts do; the hotspot tables count hotspot checklists only. `region_snapshots.py`
+turns them into small per-region SQLite files for Birdbrain, described in
+[`docs/region-snapshots.md`](docs/region-snapshots.md).
 
 ### Drive-time graph (driving-time filtering)
 

@@ -2,10 +2,12 @@
 
 The pipeline's SQL is checked against a brute-force Python reference of the
 same rules: filters, group-checklist collapsing, vagrant removal, and the
-rolling 7-day window that wraps across the year boundary.
+rolling 7-day window that wraps across the year boundary; and, for the region
+tables, eBird's 48 bar chart weeks over every complete checklist.
 """
 
 import random
+import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
 
@@ -14,6 +16,7 @@ import pytest
 
 import ebird_pipeline as ep
 import frequency_data_pipeline as fdp
+import region_snapshots as rs
 from hotspot_optimizer import load_probability_matrix
 
 # Real EBD files have ~50 columns and a trailing tab; include a few unused ones
@@ -96,18 +99,40 @@ def _write_ebd(path, rows):
             f.write("\t".join(r[c] for c in EBD_COLUMNS) + "\t\n")
 
 
-def _reference_counts(rows):
-    """Brute-force {(locality_id, day_of_year, common_name): (k, n)}."""
-    obs = []
+def _kept_observations(rows, hotspots_only):
+    """[(row, checklist_id)] passing the observation filters."""
+    kept = []
     for r in rows:
-        if (r["LOCALITY TYPE"] != "H" or r["ALL SPECIES REPORTED"] != "1"
+        if ((hotspots_only and r["LOCALITY TYPE"] != "H") or r["ALL SPECIES REPORTED"] != "1"
                 or r["OBSERVATION COUNT"] == "0" or " sp." in r["COMMON NAME"]
                 or r["CATEGORY"] not in ("species", "issf", "form", "domestic")):
             continue
-        loc = int(r["LOCALITY ID"][1:])
-        day = date.fromisoformat(r["OBSERVATION DATE"])
         gid = r["GROUP IDENTIFIER"]
         checklist = -int(gid[1:]) if gid else int(r["SAMPLING EVENT IDENTIFIER"][1:])
+        kept.append((r, checklist))
+    return kept
+
+
+def _reference_region_counts(rows):
+    """Brute-force ({(region_code, week): n}, {(region_code, week, common_name): k})
+    over complete checklists at any locality type, with no vagrant filter."""
+    checklists = defaultdict(set)
+    detections = defaultdict(set)
+    for r, checklist in _kept_observations(rows, hotspots_only=False):
+        week = fdp.ebird_week(date.fromisoformat(r["OBSERVATION DATE"]))
+        for code in (r["COUNTRY CODE"], r["STATE CODE"], r["COUNTY CODE"]):
+            checklists[(code, week)].add(checklist)
+            detections[(code, week, r["COMMON NAME"])].add(checklist)
+    return ({key: len(v) for key, v in checklists.items()},
+            {key: len(v) for key, v in detections.items()})
+
+
+def _reference_counts(rows):
+    """Brute-force {(locality_id, day_of_year, common_name): (k, n)}."""
+    obs = []
+    for r, checklist in _kept_observations(rows, hotspots_only=True):
+        loc = int(r["LOCALITY ID"][1:])
+        day = date.fromisoformat(r["OBSERVATION DATE"])
         obs.append((loc, day, r["COMMON NAME"], checklist))
 
     years = defaultdict(set)
@@ -200,6 +225,112 @@ def test_pipeline_matches_reference(pipeline_env, max_rows):
         "relOct-2026"
     )
     con.close()
+
+
+@pytest.mark.parametrize("max_rows", [10_000_000, 1], ids=["whole-country", "subdivided"])
+def test_region_tables_match_reference(pipeline_env, max_rows):
+    # Subdividing by state then county stages partial country and state rows,
+    # which finalize must sum back to the same totals.
+    paths, world, rows = pipeline_env
+    _run(paths, world, max_rows)
+    expected_n, expected_k = _reference_region_counts(rows)
+
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    actual_n = {(code, week): n for code, week, n in con.execute(
+        "SELECT region_code, week, n FROM region_checklists").fetchall()}
+    actual_k = {(code, week, sp): k for code, week, sp, k in con.execute(
+        "SELECT region_code, week, common_name, k FROM region_detections").fetchall()}
+    regions = con.execute(
+        "SELECT region_code, level, name, parent_code FROM regions ORDER BY 1").fetchall()
+    con.close()
+
+    assert actual_n == expected_n
+    assert actual_k == expected_k
+    assert regions == [
+        ("CA", "country", "Canada", None),
+        ("CA-ON", "subnational1", "Ontario", "CA"),
+        ("CA-ON-TO", "subnational2", "Toronto", "CA-ON"),
+        ("US", "country", "United States", None),
+        ("US-NH", "subnational1", "New Hampshire", "US"),
+        ("US-NH-009", "subnational2", "Grafton", "US-NH"),
+        ("US-VT", "subnational1", "Vermont", "US"),
+        ("US-VT-001", "subnational2", "Addison", "US-VT"),
+        ("US-VT-007", "subnational2", "Chittenden", "US-VT"),
+    ]
+
+
+def test_region_tables_count_personal_locations_and_vagrants(pipeline_env):
+    paths, world, rows = pipeline_env
+    _run(paths, world, 10_000_000)
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    # Snowy Owl is a vagrant at every hotspot, but the region tables keep it.
+    assert con.execute(
+        "SELECT SUM(k) FROM region_detections WHERE region_code = 'US-VT-007' "
+        "AND common_name = 'Snowy Owl'").fetchone() == (2,)
+    # Each hotspot has one personal-location checklist on Jun 1 2022 (week 21),
+    # which the hotspot tables drop and the region tables count.
+    region_n = con.execute(
+        "SELECT n FROM region_checklists WHERE region_code = 'US-VT-007' AND week = 21"
+    ).fetchone()
+    con.close()
+    hotspot_only = {checklist for r, checklist in _kept_observations(rows, hotspots_only=True)
+                    if r["COUNTY CODE"] == "US-VT-007"
+                    and fdp.ebird_week(date.fromisoformat(r["OBSERVATION DATE"])) == 21}
+    assert region_n == (len(hotspot_only) + 1,)
+
+
+def test_snapshot_from_pipeline_output_matches_reference(pipeline_env, tmp_path):
+    paths, world, rows = pipeline_env
+    _run(paths, world, 10_000_000)
+    con = duckdb.connect(str(paths["COMBINED_NEW"]))
+    con.execute("CREATE TABLE species (species_code VARCHAR, common_name VARCHAR, "
+                "category VARCHAR)")
+    codes = {sp: f"sp{i}" for i, sp in enumerate(SPECIES)}
+    con.executemany("INSERT INTO species VALUES (?, ?, 'species')",
+                    [(code, sp) for sp, code in codes.items()])
+    con.close()
+
+    manifest = rs.export_all(paths["COMBINED_NEW"], tmp_path / "snapshots")
+    expected_n, expected_k = _reference_region_counts(rows)
+    lite = sqlite3.connect(manifest.parent / "US-VT.sqlite")
+    actual = {(code, sp): list(blob) for code, sp, blob in
+              lite.execute("SELECT region_code, species_code, weekly FROM frequency")}
+    lite.close()
+
+    expected: dict[tuple[str, str], list[int]] = {}
+    for (code, week, sp), k in expected_k.items():
+        if code.startswith("US-VT"):
+            weekly = expected.setdefault((code, codes[sp]), [0] * 48)
+            weekly[week - 1] = rs.encode_frequency(k, expected_n[(code, week)])
+    assert actual == expected
+
+
+@pytest.mark.parametrize("day,week", [
+    (date(2024, 1, 1), 1), (date(2024, 1, 7), 1), (date(2024, 1, 8), 2),
+    (date(2024, 1, 21), 3), (date(2024, 1, 22), 4), (date(2024, 1, 31), 4),
+    (date(2024, 2, 29), 8), (date(2024, 12, 31), 48),
+])
+def test_ebird_week(day, week):
+    assert fdp.ebird_week(day) == week
+    con = duckdb.connect()
+    sql = f"SELECT {fdp.ebird_week_sql('d')} FROM (SELECT ?::DATE AS d)"
+    assert con.execute(sql, [day]).fetchone() == (week,)
+
+
+def test_resume_refuses_a_split_without_locality_type(pipeline_env):
+    paths, world, _ = pipeline_env
+    regions = ep.split_world_file(world, "1GB")
+    con = duckdb.connect()
+    ep.check_split_columns(con, regions)  # a current split passes
+    _, part, _ = regions[0]
+    old = part / "old.parquet"
+    con.execute(f"COPY (SELECT * EXCLUDE (locality_type) FROM read_parquet('{part}/*.parquet', "
+                f"hive_partitioning = false)) TO '{old}' (FORMAT parquet)")
+    for f in part.glob("*.parquet"):
+        if f != old:
+            f.unlink()
+    with pytest.raises(SystemExit):
+        ep.check_split_columns(con, regions)
 
 
 def test_pipeline_output_layout(pipeline_env):

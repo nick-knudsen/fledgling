@@ -255,6 +255,25 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_par
     shutil.rmtree(bucket_dir)
 
 
+def check_split_columns(con, regions):
+    """Stop with instructions if a completed split predates a column the
+    pipeline needs (a split from before the region tables held hotspot rows
+    only, so it can't be patched up)."""
+    if not regions:
+        return
+    _, part, _ = regions[0]
+    columns = {c[0] for c in con.execute(
+        f"SELECT * FROM read_parquet('{part}/*.parquet', hive_partitioning = false) LIMIT 0"
+    ).description}
+    missing = [c for c in fdp.REQUIRED_SOURCE_COLUMNS if c not in columns]
+    if missing:
+        log.error(f"The split in {SPLIT_DIR} has no {', '.join(missing)} column: it was "
+                  "written by an older version of the pipeline.")
+        log.error(f"Delete {SPLIT_DIR} and {COMBINED_STAGING} and re-run to split the world "
+                  "file again.")
+        sys.exit(1)
+
+
 def list_partitions(con, parent_dir, column, parent_code=None):
     """[(region_code, partition_dir, row_count)] for a hive-partitioned dir."""
     regions = []
@@ -601,6 +620,7 @@ def main():
     if SPLIT_DONE_MARKER.exists():
         con = duckdb.connect()
         regions = list_partitions(con, SPLIT_DIR, "country_code")
+        check_split_columns(con, regions)
         con.close()
         log.info(f"Found completed split with {len(regions)} remaining countries in {SPLIT_DIR}")
     else:
