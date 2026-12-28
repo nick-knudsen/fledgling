@@ -46,7 +46,8 @@ def main() -> None:
 
     for run in (1, 2):
         t0 = time.perf_counter()
-        reach = graph.route_detours(*args.origin, *args.dest, args.minutes * 60, access)
+        (o_lat, o_lon), (d_lat, d_lon) = args.origin, args.dest
+        reach = graph.route_detours(o_lat, o_lon, d_lat, d_lon, args.minutes * 60, access)
         t1 = time.perf_counter()
         if reach is None:
             raise SystemExit("no drive between those points")
