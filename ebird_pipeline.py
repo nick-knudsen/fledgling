@@ -78,9 +78,10 @@ LARGE_PARTITION_ROWS = 20_000_000
 # LARGE_PARTITION_ROWS falls; only a speedup - a country missing from the list
 # still gets the LARGE_PARTITION_ROWS path, and a small one listed is harmless.
 LARGE_COUNTRIES = ("US", "CA", "AU", "GB", "IN", "ES")
-# Exotic codes dropped unless --exclude-exotic says otherwise. Empty until Nick
-# confirms the split (proposed: always drop X, keep N, P as a setting).
-DEFAULT_EXCLUDE_EXOTIC: tuple[str, ...] = ()
+# Exotic codes dropped unless --exclude-exotic says otherwise: escapees (X)
+# always; naturalized species (N) are kept. Provisional (P) is kept by default;
+# pass --exclude-exotic X,P to drop it too.
+DEFAULT_EXCLUDE_EXOTIC: tuple[str, ...] = ("X",)
 
 log = logging.getLogger("ebird_pipeline")
 

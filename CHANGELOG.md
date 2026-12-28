@@ -28,7 +28,8 @@ Entries from before 1.0.0 are grouped by date only.
   their own counts, or merges them into a nearby hotspot, depending on `--overlap-rule`. `hotspots.synthetic` and the
   API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.
 - `hotspot_checklists` keeps each hotspot checklist's date and effort for future insight histograms.
-- `--exclude-exotic` drops observations by eBird exotic code; the split now keeps that code.
+- Escapee observations (eBird exotic code X) are dropped by default; `--exclude-exotic X,P` also drops provisional
+  ones. The split now keeps the exotic code.
 - `hotspots.restricted_access` and `hotspots.stakeout`, matched from hotspot names in a stage of their own
   (`--hotspots-only` reruns it in seconds).
 - `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See

@@ -40,9 +40,9 @@ all years, so a species doesn't vanish from a recent window just for being rarer
 ## Exotic species
 
 `--exclude-exotic` drops observations with these eBird exotic codes everywhere (hotspot and
-region tables): X escapee, P provisional, N naturalized. The default is none yet. The proposal is
-`X` always and `P` as a choice, keeping naturalized species like House Sparrow. The code stays in
-the split, so the setting can change without a re-split.
+region tables): X escapee, P provisional, N naturalized. The default drops `X` only: escapees go,
+naturalized species like House Sparrow stay, and provisional ones stay unless you pass
+`--exclude-exotic X,P`. The code stays in the split, so the setting can change without a re-split.
 
 ## Synthetic hotspots
 
