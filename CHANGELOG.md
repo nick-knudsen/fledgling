@@ -32,6 +32,11 @@ Entries from before 1.0.0 are grouped by date only.
   ones. The split now keeps the exotic code.
 - `hotspots.restricted_access` and `hotspots.stakeout`, matched from hotspot names in a stage of their own
   (`--hotspots-only` reruns it in seconds).
+- A `regions` table built from the eBird data and `subnational1.csv` (which `/api/region-names` now reads), with
+  years of data per region; major regions of our own (Lower 48, ABA Area) in `major_regions` and
+  `major_region_members`, defined in `region_data/major_regions.csv`, with frequency rows summed from their members.
+- Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).
+- `hotspots.first_year` and `last_year`, for showing how much data is behind a number.
 - `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See
   `docs/pipeline-stages.md`.
 

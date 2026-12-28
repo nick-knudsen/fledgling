@@ -168,9 +168,22 @@ async def get_recent_species(locality_id: int) -> RecentSpecies:
 
 @app.get("/api/region-names")
 def get_region_names():
-    """Return a mapping of eBird region codes to display names."""
+    """Return a mapping of region codes to display names: eBird's countries
+    and states, and our own major regions (Lower 48, ABA Area)."""
+    con = get_cursor()
+    try:
+        if "name" in table_columns(con, "regions"):
+            rows = con.execute(
+                "SELECT region_code, name FROM regions "
+                "WHERE level IN ('country', 'subnational1')").fetchall()
+            if "name" in table_columns(con, "major_regions"):
+                rows += con.execute("SELECT major_code, name FROM major_regions").fetchall()
+            if rows:
+                return dict(rows)
+    finally:
+        con.close()
+    # Databases built before the regions table: the CSV kept in the database's folder.
     lookup = {}
-    # Kept in the same folder as the database
     with open(Path(DB_PATH).parent / "subnational1.csv", newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             code = row["country_code"]

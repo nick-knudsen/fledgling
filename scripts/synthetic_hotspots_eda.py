@@ -138,6 +138,24 @@ def name_flags(source_sql: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFram
     return restricted, stakeout, near_miss
 
 
+def missing_counties(source_sql: str) -> tuple[dict[str, int], pd.DataFrame]:
+    """Hotspots eBird gives no county, and what assign_missing_counties makes of them."""
+    con = duckdb.connect()
+    con.execute(f"""CREATE TABLE hotspots AS
+        SELECT ROW_NUMBER() OVER (ORDER BY locality_id) AS hotspot_idx, locality_id,
+            ANY_VALUE(locality) AS locality, AVG(latitude) AS latitude,
+            AVG(longitude) AS longitude, ANY_VALUE(state_code) AS state_code,
+            NULLIF(ANY_VALUE(county), '') AS county
+        FROM ({source_sql}) WHERE locality_type = 'H' GROUP BY locality_id""")
+    before = con.execute("SELECT COUNT(*) FROM hotspots WHERE county IS NULL").fetchone()
+    stats = fdp.assign_missing_counties(con)
+    assigned = con.execute("""SELECT locality, county, ROUND(latitude, 4) AS latitude,
+        ROUND(longitude, 4) AS longitude FROM hotspots WHERE county_inferred
+        ORDER BY locality""").fetchdf()
+    con.close()
+    return {"without_county": before[0] if before else 0, **stats}, assigned
+
+
 def write_geojson(clusters: pd.DataFrame, path: Path) -> None:
     features = []
     for _, c in clusters.iterrows():
@@ -252,6 +270,13 @@ def main() -> None:
               *[f"- {n}" for n in stakeout["locality"]], "",
               f"### Not flagged, but with access-like words ({len(near_miss)}): check for misses",
               "", *[f"- {n}" for n in near_miss["locality"]], ""]
+
+    county_stats, assigned = missing_counties(source)
+    lines += ["## Hotspots without a county", "",
+              f"- eBird gives no county for {county_stats['without_county']:,} hotspots",
+              f"- Assigned from the nearest hotspots in the state: {county_stats['assigned']:,}",
+              f"- Still without one (nothing within 50 km): {county_stats['still_missing']:,}",
+              "", table(assigned) if len(assigned) else "", ""]
 
     lines += ["## Size of the recent-years windows", "",
               "Rows this state's data makes, built the way the pipeline builds them:", "",

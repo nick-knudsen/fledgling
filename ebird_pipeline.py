@@ -34,6 +34,7 @@ from pathlib import Path
 import duckdb
 
 import frequency_data_pipeline as fdp
+import regions as regions_stage
 import synthetic_hotspots as syn
 from fetch_taxonomy import fetch_taxonomy, load_api_key
 
@@ -52,6 +53,8 @@ COMBINED_NEW = DATA_DIR / "combined_new.duckdb"
 COMBINED_LIVE = DATA_DIR / "combined.duckdb"
 COMBINED_OLD = DATA_DIR / "combined_old.duckdb"
 FAILED_LOG = DATA_DIR / "failed_regions.txt"
+# eBird's list of countries and states, kept next to the served database.
+SUBNATIONAL1_CSV = DATA_DIR / "subnational1.csv"
 SYNTHETIC_DIR = DATA_DIR / "synthetic"
 SYNTHETIC_DONE_MARKER = SYNTHETIC_DIR / "_SUCCESS"
 PIPELINE_LOG = DATA_DIR / "pipeline.log"
@@ -545,6 +548,7 @@ def finalize(release, memory_limit, build_info=None):
     fdp.finalize_database(
         COMBINED_STAGING, COMBINED_NEW, memory_limit=memory_limit, temp_dir=str(TEMP_DIR),
         dataset_info={"release": release, **(build_info or {})},
+        subnational1_csv=SUBNATIONAL1_CSV,
     )
     log.info(f"Finalize took {(time.time() - start) / 60:.0f} minutes")
 
@@ -607,9 +611,11 @@ def main():
                         help="Directory holding the served combined.duckdb, for "
                              f"--swap-only (default: {DATA_DIR})")
     parser.add_argument("--hotspots-only", metavar="DB", nargs="?", const=str(COMBINED_NEW),
-                        help="Only recompute hotspot flags (restricted access, stakeout) in "
-                             f"DB (default: {COMBINED_NEW}); stop the app first if DB is "
-                             "the one it serves")
+                        help="Only rerun the small stages in DB: hotspot flags (restricted "
+                             "access, stakeout), counties for hotspots eBird left without "
+                             "one, and the regions tables with major regions "
+                             f"(default: {COMBINED_NEW}); stop the app first if DB is the "
+                             "one it serves")
     parser.add_argument("--finalize-only", "--sort-only", action="store_true",
                         help="Only rebuild combined_new.duckdb from the staging DB")
     parser.add_argument("--dry-run", action="store_true",
@@ -664,6 +670,8 @@ def main():
         con = duckdb.connect(args.hotspots_only)
         try:
             fdp.apply_hotspot_flags(con)
+            fdp.assign_missing_counties(con)
+            regions_stage.build_regions(con, SUBNATIONAL1_CSV)
             flagged = con.execute(
                 "SELECT COUNT(*) FILTER (WHERE restricted_access), "
                 "COUNT(*) FILTER (WHERE stakeout) FROM hotspots").fetchone() or (0, 0)

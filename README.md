@@ -124,13 +124,14 @@ Serving schema (`combined.duckdb`):
 
 | table | contents |
 |---|---|
-| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic`, `restricted_access` and `stakeout` flags |
+| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic`, `restricted_access`, `stakeout` and `county_inferred` flags; `first_year`, `last_year` |
 | `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
 | `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n, window_years)`, sorted by `(window_years, day_of_year, hotspot_idx)`; `window_years` is 0 (all years), 10 or 5 |
 | `hotspot_checklists` | one row per hotspot checklist with its date and effort (start, duration, distance, protocol, party size) |
 | `species` | eBird taxonomy from the API (species picker, codes) |
 | `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
-| `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name and parent |
+| `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name, parent and years of data, from the eBird data and `subnational1.csv` |
+| `major_regions`, `major_region_members` | our own regions above countries (Lower 48, ABA Area) and the countries or states in each, from `region_data/major_regions.csv` |
 | `region_checklists` | `(region_code, window_years, week, n)`: complete checklists per eBird bar chart week (1-48) |
 | `region_detections` | `(region_code, window_years, common_name, week, k)`: checklists reporting the species |
 

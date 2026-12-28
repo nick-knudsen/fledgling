@@ -337,10 +337,25 @@ def test_region_tables_match_reference(pipeline_env, max_rows):
     actual_k = {(code, w, week, sp): k for code, w, week, sp, k in con.execute(
         "SELECT region_code, window_years, week, common_name, k FROM region_detections"
     ).fetchall()}
+    members = con.execute(
+        "SELECT major_code, member_code, member_level FROM major_region_members ORDER BY 1, 2"
+    ).fetchall()
     regions = con.execute(
         "SELECT region_code, level, name, parent_code FROM regions ORDER BY 1").fetchall()
+    years = con.execute(
+        "SELECT first_year, last_year FROM regions WHERE region_code = 'US-VT'").fetchone()
     con.close()
 
+    # Major regions are the sums of their members: Lower 48 is the US minus
+    # Alaska and Hawaii (here VT and NH), the ABA Area the US and Canada.
+    assert members == [("ABA", "CA", "country"), ("ABA", "PM", "country"),
+                       ("ABA", "US", "country"), ("L48", "US-NH", "subnational1"),
+                       ("L48", "US-VT", "subnational1")]
+    for major, parts in [("L48", ["US-VT", "US-NH"]), ("ABA", ["US", "CA"])]:
+        for key in {(w, week) for code, w, week in expected_n if code in parts}:
+            expected_n[(major, *key)] = sum(expected_n.get((p, *key), 0) for p in parts)
+        for kkey in {(w, week, sp) for code, w, week, sp in expected_k if code in parts}:
+            expected_k[(major, *kkey)] = sum(expected_k.get((p, *kkey), 0) for p in parts)
     assert actual_n == expected_n
     assert actual_k == expected_k
     assert regions == [
@@ -354,6 +369,7 @@ def test_region_tables_match_reference(pipeline_env, max_rows):
         ("US-VT-001", "subnational2", "Addison", "US-VT"),
         ("US-VT-007", "subnational2", "Chittenden", "US-VT"),
     ]
+    assert years == (2017, 2025)  # visits around New Year spill into 2017 and 2025
 
 
 def test_region_tables_count_personal_locations_and_vagrants(pipeline_env):
@@ -689,3 +705,27 @@ def test_split_moves_own_partitions_without_rewriting(pipeline_env, monkeypatch)
         "hive_partitioning = false) LIMIT 0"
     ).description
     assert "_bucket" not in [c[0] for c in cols] and "country_code" in [c[0] for c in cols]
+
+
+def test_hotspots_without_a_county_get_the_nearest_ones():
+    con = duckdb.connect()
+    con.execute("""CREATE TABLE hotspots (hotspot_idx INTEGER, latitude FLOAT, longitude FLOAT,
+                   state_code VARCHAR, county VARCHAR)""")
+    con.executemany("INSERT INTO hotspots VALUES (?, ?, ?, ?, ?)", [
+        (1, 44.50, -73.20, "US-VT", "Chittenden"),
+        (2, 44.51, -73.21, "US-VT", "Chittenden"),
+        (3, 44.52, -73.19, "US-VT", "Chittenden"),
+        (4, 44.60, -73.20, "US-VT", "Franklin"),
+        (5, 44.505, -73.20, "US-VT", None),   # straddles: most neighbours are Chittenden
+        (6, 44.505, -73.20, "US-NY", None),   # no NY hotspots nearby: stays empty
+        (7, 40.00, -60.00, "US-VT", ""),      # far offshore: stays empty
+    ])
+    stats = fdp.assign_missing_counties(con)
+    rows = con.execute("SELECT hotspot_idx, county, county_inferred FROM hotspots "
+                       "ORDER BY 1").fetchall()
+    assert rows[4] == (5, "Chittenden", True)
+    assert rows[5] == (6, None, False)
+    assert rows[6][1:] == (None, False) or rows[6][1:] == ("", False)
+    assert stats == {"assigned": 1, "still_missing": 2}
+    # A rerun starts over from what eBird gave, and lands in the same place.
+    assert fdp.assign_missing_counties(con) == stats

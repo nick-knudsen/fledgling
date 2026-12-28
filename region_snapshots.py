@@ -6,6 +6,7 @@ taxonomy) and writes one small SQLite file per region:
 
 - one per state/province (eBird "subnational1"): the state and its counties
 - one per country: the country-level rows only (its states have their own files)
+- one per major region of our own (Lower 48, ABA Area): its rows only
 
 and a manifest.json listing every file with its size and SHA-256, so an app can
 tell when a snapshot has changed. The SQLite schema, documented in
@@ -57,7 +58,7 @@ CREATE TABLE snapshot_info (
 
 CREATE TABLE regions (
     region_code TEXT PRIMARY KEY,
-    level TEXT NOT NULL CHECK (level IN ('country', 'subnational1', 'subnational2')),
+    level TEXT NOT NULL CHECK (level IN ('major', 'country', 'subnational1', 'subnational2')),
     name TEXT NOT NULL,
     parent_code TEXT
 ) WITHOUT ROWID;
@@ -93,15 +94,23 @@ def decode_frequency(q: int) -> float:
     return (q / 255) ** 2
 
 
+ALL_REGIONS_SQL = """
+    SELECT region_code, level, name, parent_code FROM regions
+    UNION ALL
+    SELECT major_code, 'major', name, NULL FROM major_regions
+"""
+
+
 def snapshot_regions(con, region_code: str) -> list[str]:
     """Region codes that go in region_code's snapshot: a state brings its
     counties; a country or county is on its own."""
-    row = con.execute("SELECT level FROM regions WHERE region_code = ?", [region_code]).fetchone()
+    row = con.execute("SELECT level FROM all_regions WHERE region_code = ?",
+                      [region_code]).fetchone()
     if row is None:
         raise ValueError(f"No region {region_code!r} in the database")
     if row[0] == "subnational1":
         children = con.execute(
-            "SELECT region_code FROM regions WHERE parent_code = ? AND level = 'subnational2' "
+            "SELECT region_code FROM all_regions WHERE parent_code = ? AND level = 'subnational2' "
             "ORDER BY region_code", [region_code]
         ).fetchall()
         return [region_code] + [c for (c,) in children]
@@ -151,7 +160,7 @@ def export_snapshot(con, region_code: str, out_path: Path, info: dict[str, str])
     """Write region_code's snapshot to out_path. Returns its manifest entry."""
     codes = snapshot_regions(con, region_code)
     regions = con.execute(
-        "SELECT region_code, level, name, parent_code FROM regions "
+        "SELECT region_code, level, name, parent_code FROM all_regions "
         "WHERE region_code IN (SELECT UNNEST(?::VARCHAR[])) ORDER BY region_code", [codes]
     ).fetchall()
     checklists = con.execute(
@@ -193,9 +202,9 @@ def export_snapshot(con, region_code: str, out_path: Path, info: dict[str, str])
 
 
 def snapshot_units(con) -> list[str]:
-    """Every region that gets its own file: countries and states."""
+    """Every region that gets its own file: major regions, countries and states."""
     return [code for (code,) in con.execute(
-        "SELECT region_code FROM regions WHERE level IN ('country', 'subnational1') "
+        "SELECT region_code FROM all_regions WHERE level IN ('major', 'country', 'subnational1') "
         "ORDER BY region_code"
     ).fetchall()]
 
@@ -213,6 +222,9 @@ def export_all(db_path: str | Path, out_dir: str | Path,
                              "with the current pipeline (and fetch_taxonomy.py for species).")
         dataset = dict(con.execute("SELECT key, value FROM dataset_info").fetchall()) \
             if "dataset_info" in tables else {}
+        con.execute("CREATE TEMP VIEW all_regions AS " + (
+            ALL_REGIONS_SQL if "major_regions" in tables
+            else "SELECT region_code, level, name, parent_code FROM regions"))
         release = dataset.get("release", "unknown")
         info = {
             "schema_version": str(SCHEMA_VERSION),

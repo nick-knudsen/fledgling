@@ -276,12 +276,18 @@ def build(out_dir: Path) -> Path:
         state_code, country, _ = REGIONS[state]
         hotspot_rows.append((
             locality_id, name, latitude, longitude, country, county, state, state_code,
-            checklists * 52, False,
+            checklists * 52, False, 2015, 2025,
         ))
         count_rows += add_hotspot_counts(rng, locality_id, hotspot)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     db_path = out_dir / DB_NAME
+    with open(out_dir / "subnational1.csv", "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(["country_code", "country_name", "subnational1_code", "subnational1_name"])
+        for state, (state_code, country, country_code) in REGIONS.items():
+            writer.writerow([country_code, country, state_code, state])
+
     with tempfile.TemporaryDirectory() as tmp:
         counts_csv = Path(tmp) / "counts.csv"
         with open(counts_csv, "w", newline="", encoding="utf-8") as f:
@@ -295,18 +301,14 @@ def build(out_dir: Path) -> Path:
                 "processed_at TIMESTAMP, hotspot_count BIGINT, wilson_row_count BIGINT)"
             )
             con.executemany(
-                "INSERT INTO hotspots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", hotspot_rows)
+                "INSERT INTO hotspots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", hotspot_rows)
             con.execute(f"COPY region_counts FROM '{counts_csv.as_posix()}' (HEADER false)")
         finally:
             con.close()
-        finalize_database(staging, db_path, temp_dir=tmp, dataset_info={"source": "synthetic"})
+        finalize_database(staging, db_path, temp_dir=tmp, dataset_info={"source": "synthetic"},
+                          subnational1_csv=out_dir / "subnational1.csv")
     write_species_table(db_path)
 
-    with open(out_dir / "subnational1.csv", "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(["country_code", "country_name", "subnational1_code", "subnational1_name"])
-        for state, (state_code, country, country_code) in REGIONS.items():
-            writer.writerow([country_code, country, state_code, state])
     return db_path
 
 

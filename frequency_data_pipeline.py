@@ -33,6 +33,8 @@ from pathlib import Path
 
 import duckdb as dk
 
+import regions as regions_stage
+
 log = logging.getLogger("ebird_pipeline")
 
 ROLLING_HALF_WINDOW = 3  # days either side of the target day: a 7-day window
@@ -117,7 +119,9 @@ STAGING_SCHEMA = """
         state VARCHAR,
         state_code VARCHAR,
         total_checklists BIGINT,
-        synthetic BOOLEAN
+        synthetic BOOLEAN,
+        first_year SMALLINT,
+        last_year SMALLINT
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_counts (
         locality_id BIGINT,
@@ -140,7 +144,9 @@ STAGING_SCHEMA = """
         region_code VARCHAR,
         level VARCHAR,
         name VARCHAR,
-        parent_code VARCHAR
+        parent_code VARCHAR,
+        first_year SMALLINT,
+        last_year SMALLINT
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_checklists (
         region_code VARCHAR,
@@ -409,7 +415,9 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         ANY_VALUE(s.state) AS state,
         ANY_VALUE(s.state_code) AS state_code,
         ANY_VALUE(c.total_checklists) AS total_checklists,
-        BOOL_OR(s.synthetic) AS synthetic
+        BOOL_OR(s.synthetic) AS synthetic,
+        MIN(YEAR(s.observation_date))::SMALLINT AS first_year,
+        MAX(YEAR(s.observation_date))::SMALLINT AS last_year
     FROM sightings s
     JOIN checklist_totals c USING (locality_id)
     GROUP BY s.locality_id
@@ -533,15 +541,17 @@ def build_region_frequency_tables(con, windows: str) -> None:
     """)
 
     names = "\nUNION ALL\n".join(
-        f"SELECT DISTINCT {code_col} AS region_code, '{level}' AS level, "
-        f"{name_col} AS name, {parent_col} AS parent_code FROM observations "
-        f"WHERE NULLIF({code_col}, '') IS NOT NULL"
+        f"SELECT {code_col} AS region_code, '{level}' AS level, "
+        f"ANY_VALUE({name_col}) AS name, ANY_VALUE({parent_col}) AS parent_code, "
+        f"MIN(YEAR(observation_date)) AS first_year, MAX(YEAR(observation_date)) AS last_year "
+        f"FROM observations WHERE NULLIF({code_col}, '') IS NOT NULL GROUP BY 1"
         for level, code_col, name_col, parent_col in REGION_LEVELS
     )
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE region_names AS
     SELECT region_code, ANY_VALUE(level) AS level, ANY_VALUE(name) AS name,
-        ANY_VALUE(parent_code) AS parent_code
+        ANY_VALUE(parent_code) AS parent_code,
+        MIN(first_year)::SMALLINT AS first_year, MAX(last_year)::SMALLINT AS last_year
     FROM ({names})
     GROUP BY region_code
     ;
@@ -564,6 +574,63 @@ def apply_hotspot_flags(con) -> None:
             restricted_access = {name_matches_sql("locality", RESTRICTED_ACCESS_PATTERNS)},
             stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)}
     """)
+
+
+def assign_missing_counties(con, neighbours: int = 5, max_km: float = 50.0) -> dict[str, int]:
+    """Fill in the county of hotspots eBird leaves without one (mostly large
+    hotspots that straddle counties) from the nearest hotspots in the same
+    state that have one: a vote of the `neighbours` nearest within `max_km`,
+    ties going to the closest. Such rows get county_inferred = true. Hotspots
+    with no neighbour that close (far offshore, say) keep no county.
+
+    Part of the hotspot stage, so it reruns with `--hotspots-only`; a rerun
+    first clears what an earlier run inferred."""
+    con.execute("ALTER TABLE hotspots ADD COLUMN IF NOT EXISTS county_inferred BOOLEAN")
+    con.execute("UPDATE hotspots SET county = NULL WHERE county_inferred")
+    con.execute("UPDATE hotspots SET county_inferred = false")
+    con.execute(f"""
+        WITH missing AS (
+            SELECT hotspot_idx, latitude, longitude, state_code FROM hotspots
+            WHERE NULLIF(county, '') IS NULL
+        ),
+        known AS (
+            SELECT latitude, longitude, state_code, county FROM hotspots
+            WHERE NULLIF(county, '') IS NOT NULL
+        ),
+        pairs AS (
+            SELECT m.hotspot_idx, k.county,
+                2 * 6371.0088 * ASIN(SQRT(
+                    POWER(SIN(RADIANS(k.latitude - m.latitude) / 2), 2)
+                    + COS(RADIANS(m.latitude)) * COS(RADIANS(k.latitude))
+                      * POWER(SIN(RADIANS(k.longitude - m.longitude) / 2), 2))) AS km
+            FROM missing m JOIN known k
+                ON k.state_code = m.state_code
+                AND ABS(k.latitude - m.latitude) < {max_km / 111:.4f}
+                AND ABS(k.longitude - m.longitude) < {max_km / 111 * 3:.4f}
+        ),
+        nearest AS (
+            SELECT * FROM pairs WHERE km <= {max_km}
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY hotspot_idx ORDER BY km) <= {neighbours}
+        ),
+        votes AS (
+            SELECT hotspot_idx, county, COUNT(*) AS n, MIN(km) AS closest
+            FROM nearest GROUP BY ALL
+        ),
+        best AS (
+            SELECT hotspot_idx, ARG_MAX(county, n * 1000000 - closest) AS county
+            FROM votes GROUP BY hotspot_idx
+        )
+        UPDATE hotspots SET county = best.county, county_inferred = true
+        FROM best WHERE hotspots.hotspot_idx = best.hotspot_idx
+    """)
+    row = con.execute("""
+        SELECT COUNT(*) FILTER (WHERE county_inferred),
+            COUNT(*) FILTER (WHERE NULLIF(county, '') IS NULL) FROM hotspots
+    """).fetchone() or (0, 0)
+    stats = {"assigned": row[0], "still_missing": row[1]}
+    log.info(f"  Hotspots without a county: {stats['assigned']:,} assigned from nearby "
+             f"hotspots, {stats['still_missing']:,} left without one")
+    return stats
 
 
 def count_rows(con, table: str) -> int:
@@ -595,7 +662,7 @@ def _insert_into_combined(con, combined_db_path):
 
 
 def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
-                      temp_dir="data/tmp", dataset_info=None):
+                      temp_dir="data/tmp", dataset_info=None, subnational1_csv=None):
     """Write the serving database from accumulated staging data.
 
     Builds into a fresh file (rather than sorting in place) so the result
@@ -630,6 +697,7 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         """)
 
         apply_hotspot_flags(con)
+        assign_missing_counties(con)
 
         log.info("  Writing sorted detection_counts (this may take a while)...")
         con.execute("PRAGMA enable_print_progress_bar;")
@@ -663,7 +731,8 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         con.execute("""--sql
         CREATE TABLE regions AS
         SELECT region_code, ANY_VALUE(level) AS level, ANY_VALUE(name) AS name,
-            ANY_VALUE(parent_code) AS parent_code
+            ANY_VALUE(parent_code) AS parent_code,
+            MIN(first_year)::SMALLINT AS first_year, MAX(last_year)::SMALLINT AS last_year
         FROM stg.region_names
         GROUP BY region_code
         ORDER BY region_code;
@@ -680,6 +749,8 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         GROUP BY ALL
         ORDER BY region_code, window_years, common_name, week;
         """)
+        # Names for every region, our own major regions, and their sums.
+        regions_stage.build_regions(con, subnational1_csv)
         if count_rows(con, "region_checklists") == 0 and written > 0:
             log.warning("  No region frequency rows. If the staging DB predates the region "
                         "tables, re-run the pipeline from a fresh split to build them.")

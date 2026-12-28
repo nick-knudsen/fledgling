@@ -1,0 +1,7 @@
+major_code,major_name,member_code,exclude
+L48,Lower 48,US,false
+L48,Lower 48,US-AK,true
+L48,Lower 48,US-HI,true
+ABA,ABA Area,US,false
+ABA,ABA Area,CA,false
+ABA,ABA Area,PM,false

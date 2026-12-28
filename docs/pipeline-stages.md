@@ -9,11 +9,11 @@ observation pass are cheap to rerun on their own.
 | 2. Synthetic hotspots | the split, personal locations only | `data/synthetic/` | delete `data/synthetic/` and the staging DB |
 | 3. Observations | each country (or state, or county) of the split | `data/combined_staging.duckdb` | (the long pass) |
 | 4. Finalize | staging | `data/combined_new.duckdb` | `--finalize-only` |
-| 5. Hotspot flags | the `hotspots` table | its `restricted_access` and `stakeout` columns | `--hotspots-only [DB]`, seconds |
+| 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | hotspot flags, inferred counties, `regions`, `major_regions`, `major_region_members`, major-region frequency rows | `--hotspots-only [DB]`, seconds |
 | 6. Snapshots | the serving DB's region tables | `data/region_snapshots/v1/` | `region_snapshots.py` |
 
-Stage 5 runs inside finalize too. Because it only reads hotspot names, new patterns apply with
-`--hotspots-only` without touching observations. It writes to the database it's given, so run it
+Stage 5 runs inside finalize too. It reads no observations, so new flag patterns, county fixes or
+major regions apply with `--hotspots-only` without touching observations. It writes to the database it's given, so run it
 on `combined_new.duckdb` before the swap, or stop the app first if you point it at the live one.
 
 ## What the split keeps
@@ -79,6 +79,54 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
 minute, duration, distance, protocol and party size. Raw rows rather than histogram counts, so the
 histogram bins can be chosen later without a rebuild. A group checklist keeps its first member's
 effort.
+
+## Regions and major regions
+
+`regions.py` builds `regions` (country, subnational1, subnational2, with name, parent, the first and
+last year of data, and where the row came from) from the regions in the eBird data plus eBird's
+`subnational1.csv` (kept at `data/subnational1.csv`, next to the served database), so every
+country and state has a name even with no data. `/api/region-names` now reads it, falling back to
+the CSV for an older database.
+
+Major regions sit above countries but don't nest them (Lower 48 is part of one country, the ABA
+Area spans three, and a state can be in both), so they get their own tables: `major_regions`
+(code, name) and `major_region_members` (major code, member code, member level). A member is a
+country or a state. They are defined in `region_data/major_regions.csv`, one row per region a
+major region includes or excludes:
+
+```
+major_code,major_name,member_code,exclude
+L48,Lower 48,US,false
+L48,Lower 48,US-AK,true
+L48,Lower 48,US-HI,true
+ABA,ABA Area,US,false
+ABA,ABA Area,CA,false
+ABA,ABA Area,PM,false
+```
+
+An included region with an excluded part is replaced by its children, so Lower 48 becomes 49
+states (DC included) and members never overlap. Major codes can't look like eBird codes (two
+letters, or a dash). Each major region also gets rows in `region_checklists` and
+`region_detections`, keyed by its code: the sums of its members' rows, which is exact because a
+checklist is in exactly one country and state. So they get snapshot files too.
+
+## Hotspots without a county
+
+eBird leaves the county blank on some hotspots, mostly large ones that straddle counties. The
+small stage fills it in from the 5 nearest hotspots in the same state that have a county, within
+50 km (a vote, ties to the closest), and sets `county_inferred`. Anything with no neighbour that
+close (far offshore, say) keeps no county. This uses data already in the pipeline and works the
+same everywhere. County polygons would be exact at borders, but no permissively licensed
+worldwide set uses eBird's county codes: US counties match by FIPS code (Census TIGER/Line,
+public domain), and elsewhere they'd have to be matched by name.
+
+## Data behind a number
+
+For the settings panel line "from 212 checklists, 2015 to 2025": `hotspots` and `regions` carry
+`first_year` and `last_year`; the exact number of checklists behind a hotspot search is a count of
+`hotspot_checklists` rows in the date range and window; for a region it's the sum of
+`region_checklists.n` over the weeks (weeks don't overlap, so the sum is exact). Detection counts
+keep their rolling-window n as before.
 
 ## Hotspot flags
 
