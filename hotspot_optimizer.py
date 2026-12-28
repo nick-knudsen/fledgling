@@ -299,13 +299,30 @@ def load_probability_matrix(
 
 
 def greedy_optimize(
-    prob_matrix: np.ndarray, k: int
+    prob_matrix: np.ndarray,
+    k: int,
+    costs: np.ndarray | None = None,
+    budget: float = float("inf"),
+    miss_prob: np.ndarray | None = None,
+    available: np.ndarray | None = None,
+    min_cost: float = 1.0,
 ) -> tuple[list[int], list[float], np.ndarray]:
     """Run greedy submodular optimization.
 
+    Each step adds the hotspot with the most expected new species given those
+    already picked: a species already missed with probability m adds p * m.
+
     Args:
         prob_matrix: shape (H, S), detection probabilities per hotspot/species
-        k: number of hotspots to select
+        k: most hotspots to select
+        costs: shape (H,), optional cost of each hotspot (e.g. detour seconds).
+            With costs, each step picks the best expected gain per unit cost
+            among hotspots that still fit in ``budget``, counting a cost below
+            ``min_cost`` as ``min_cost`` so free ones are ranked by gain.
+        budget: total cost allowed (only with costs)
+        miss_prob: shape (S,), miss probability of each species before any
+            pick, e.g. after stops the user already chose (default all 1)
+        available: shape (H,), hotspots that may be picked (default all)
 
     Returns:
         selected_indices: row indices into prob_matrix
@@ -315,24 +332,34 @@ def greedy_optimize(
     H, S = prob_matrix.shape
     k = min(k, H)
 
-    miss_prob = np.ones(S, dtype=np.float64)
+    miss_prob = np.ones(S, dtype=np.float64) if miss_prob is None else miss_prob.copy()
     selected = []
     gains = []
-    available_mask = np.ones(H, dtype=bool)
+    available_mask = np.ones(H, dtype=bool) if available is None else available.copy()
+    if costs is not None:
+        cost_floor = np.maximum(costs, min_cost)
+    remaining = budget
 
     for _ in range(k):
+        if costs is not None:
+            available_mask &= costs <= remaining
+        if not available_mask.any():
+            break
         candidate_gains = prob_matrix @ miss_prob
-        candidate_gains[~available_mask] = -1.0
-        best_idx = int(np.argmax(candidate_gains))
+        score = candidate_gains if costs is None else candidate_gains / cost_floor
+        score[~available_mask] = -1.0
+        best_idx = int(np.argmax(score))
         best_gain = candidate_gains[best_idx]
 
-        if best_gain <= 0:
+        if best_gain <= 0 or score[best_idx] < 0:
             break
 
         selected.append(best_idx)
         gains.append(float(best_gain))
         available_mask[best_idx] = False
         miss_prob *= 1.0 - prob_matrix[best_idx]
+        if costs is not None:
+            remaining -= costs[best_idx]
 
     return selected, gains, miss_prob
 

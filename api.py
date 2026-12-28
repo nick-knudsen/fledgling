@@ -28,6 +28,7 @@ from hotspot_optimizer import (
     load_probability_matrix,
     optimize_hotspots,
 )
+from route_planner import RouteStop, plan_route
 
 logger = logging.getLogger(__name__)
 
@@ -566,6 +567,158 @@ def run_optimization(req: OptimizeRequest):
             for sp in result.species_combined_probs
         ],
         "has_more": result.has_more,
+    }
+
+
+class RoutePlanRequest(BaseModel):
+    life_list: list[str] = []
+    start_date: date
+    end_date: date
+    origin_lat: float
+    origin_lon: float
+    destination_lat: float
+    destination_lon: float
+    # Total extra drive time for every stop together, on top of the direct drive.
+    extra_minutes: int = Field(ge=1, le=480)
+    max_stops: int = Field(default=5, ge=1, le=20)
+    # Stops the user kept (their detours come out of the budget first) and
+    # removed, for swapping stops in and out.
+    pinned_locality_ids: list[int] = []
+    exclude_locality_ids: list[int] = []
+    target_species: list[str] | None = None
+    confidence: Confidence = DEFAULT_CONFIDENCE
+    include_recent: bool = True  # as in OptimizeRequest; stops only, not alternatives
+
+
+@dataclass(frozen=True)
+class RouteDetours:
+    direct_seconds: float
+    # locality_id -> (detour seconds, seconds from the origin, how it's reached)
+    hotspots: dict[int, tuple[float, float, DriveInfo]]
+
+
+def route_detour_hotspots(
+    origin: tuple[float, float], destination: tuple[float, float], extra_minutes: int,
+) -> RouteDetours | None:
+    """Hotspots a stop at which adds at most ``extra_minutes`` to the drive.
+
+    None if either end isn't near a routable road or there's no drive between
+    them. Raises DriveTimeUnavailable if the region's graph isn't installed or
+    has no reversed graph.
+    """
+    region = driving_region(*origin)
+    if region is None:
+        return None
+    graph, ids, access = _get_hotspot_positions(region)
+    if not graph.has_reverse:
+        raise DriveTimeUnavailable(region.name)
+    reach = graph.route_detours(*origin, *destination, extra_minutes * 60, access)
+    if reach is None:
+        return None
+    out = {}
+    for i in np.flatnonzero(np.isfinite(reach.detour_seconds)):
+        km = float(reach.off_road_m[i]) / 1000
+        info = DriveInfo(
+            minutes=max(1, round(float(reach.from_origin_seconds[i]) / 60)),
+            off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
+            by_ferry=bool(reach.by_ferry[i]),
+            from_landing=bool(reach.via_landing[i]),
+        )
+        out[int(ids[i])] = (float(reach.detour_seconds[i]),
+                            float(reach.from_origin_seconds[i]), info)
+    return RouteDetours(reach.direct_seconds, out)
+
+
+def _route_stop_fields(s: RouteStop, info: DriveInfo) -> dict:
+    return {
+        "locality": s.locality,
+        "locality_id": s.locality_id,
+        "latitude": s.latitude,
+        "longitude": s.longitude,
+        "county": s.county,
+        "state": s.state,
+        "detour_minutes": round(s.detour_seconds / 60),
+        "minutes_from_start": round(s.from_origin_seconds / 60),
+        "added_expected": round(s.added_expected, 2),
+        "pinned": s.pinned,
+        "target_species": [
+            {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
+            for sp in s.target_species
+        ],
+        "off_road_km": info.off_road_km,
+        "by_ferry": info.by_ferry,
+        "from_landing": info.from_landing,
+    }
+
+
+@app.post("/api/route-plan")
+def run_route_plan(req: RoutePlanRequest):
+    """Suggest birding stops for a drive, within a total extra drive time.
+
+    Stops come back in driving order. To swap stops, send the ones to keep as
+    pinned_locality_ids and the ones to drop as exclude_locality_ids; the rest
+    of the plan is fitted around them. No user data is stored on the server.
+    """
+    origin = (req.origin_lat, req.origin_lon)
+    destination = (req.destination_lat, req.destination_lon)
+    region = driving_region(*origin)
+    if region is None or driving_region(*destination) != region:
+        raise HTTPException(
+            status_code=422,
+            detail="Route planning needs both ends in one supported area "
+                   f"(currently {_SUPPORTED_REGIONS_TEXT}).",
+        )
+    try:
+        found = route_detour_hotspots(origin, destination, req.extra_minutes)
+    except DriveTimeUnavailable:
+        raise HTTPException(
+            status_code=503, detail="Route planning is temporarily unavailable.",
+        ) from None
+    if found is None:
+        raise HTTPException(status_code=422, detail="Couldn't find a drive between those places.")
+
+    excluded = set(req.exclude_locality_ids) - set(req.pinned_locality_ids)
+    detours = {lid: (d, t) for lid, (d, t, _) in found.hotspots.items() if lid not in excluded}
+    result = None
+    if detours:
+        con = get_cursor()
+        try:
+            result = plan_route(
+                con, req.life_list, req.start_date, req.end_date, detours,
+                req.extra_minutes * 60, req.max_stops,
+                pinned_locality_ids=req.pinned_locality_ids,
+                target_species=req.target_species, confidence=req.confidence,
+            )
+        except Exception as e:
+            logger.exception("Route planning failed")
+            raise HTTPException(
+                status_code=500, detail="Route planning failed. Try a shorter extra time.",
+            ) from e
+        finally:
+            con.close()
+
+    def fields(s: RouteStop) -> dict:
+        return _route_stop_fields(s, found.hotspots[s.locality_id][2])
+
+    stops = [fields(s) for s in result.stops] if result else []
+    if req.include_recent and stops:
+        stops = add_recent_observations(stops)
+    return {
+        "direct_minutes": round(found.direct_seconds / 60),
+        "extra_minutes": req.extra_minutes,
+        "extra_minutes_used": round(result.detour_seconds / 60) if result else 0,
+        "total_expected_lifers": round(result.total_expected, 2) if result else 0,
+        "num_candidate_hotspots": result.num_candidate_hotspots if result else 0,
+        "num_potential_lifers": result.num_potential_lifers if result else 0,
+        "date_range": [req.start_date.isoformat(), req.end_date.isoformat()],
+        "stops": stops,
+        "alternatives": [
+            {**fields(s), "fits": s.fits} for s in result.alternatives
+        ] if result else [],
+        "species_combined_probs": [
+            {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
+            for sp in result.species_combined_probs
+        ] if result else [],
     }
 
 

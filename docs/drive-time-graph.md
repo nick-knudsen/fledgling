@@ -52,6 +52,22 @@ and stops at the limit.
   a 2-hour search from Midtown Manhattan and ~46MB at 8 hours (the old whole-graph array
   was 252MB, held for the life of the process).
 
+### Along-route search
+
+Birding along a route (`/api/route-plan`) needs each hotspot's *detour*: t(origin -> hotspot)
+\+ t(hotspot -> destination) - t(origin -> destination). `DriveTimeGraph.route_detours` gets the
+direct time with an A* search, then runs one search out from the origin and one back from the
+destination over the reversed graph (`rev_*.npy`, so one-ways count both ways), each limited to
+the direct time plus the budget. Both are *aimed* at the other end: straight-line distance at
+`GOAL_SPEED_KMH` (150 km/h, above any edge's speed) is a lower bound on the time still to go, so
+nodes that can't be on a route within the limit are skipped and the search covers an ellipse
+around the route instead of a disc. Every node it keeps still gets its exact time. A hotspot
+reached by its ferry landing in either direction uses the landing both ways; ferries are only
+reported for the way there (the reversed graph has no ferry flags). On a synthetic road grid at
+North America's average density (12M nodes, 1,800 x 2,400 km), a 7.6-hour route takes ~1.5s at
+a 30-minute budget and ~2.3s at 2 hours, each aimed search ~3x faster than an unaimed one.
+`scripts/time_route_plan.py` times it on a real graph and database.
+
 ### Speed model
 
 Per-highway-class default speeds where a road has no `maxspeed` tag, and the posted limit
