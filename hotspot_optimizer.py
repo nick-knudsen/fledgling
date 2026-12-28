@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from datetime import date, timedelta
 from statistics import NormalDist
@@ -6,6 +7,8 @@ from typing import Final
 import duckdb
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 # User-selectable confidence levels for the Wilson score lower bound, as
 # two-sided interval widths (90 -> z=1.645, i.e. a one-sided 95% lower bound).
@@ -68,6 +71,37 @@ class OptimizationResult:
     species_combined_probs: list[SpeciesProb]
     num_total_hotspots: int = 0
     has_more: bool = False  # another hotspot would still add expected species
+    num_qualifying_hotspots: int = 0  # hotspots with any wanted-species detection
+    picks_exact: bool = True  # False if the candidate limit may have changed the picks
+
+
+# Most hotspots loaded into the dense (hotspot x species) matrix at once. If
+# the greedy picks can't be shown exact with this many, the set is widened up
+# to MAX_HOTSPOTS_EXPANDED (see optimize_hotspots).
+MAX_HOTSPOTS: Final = 5000
+MAX_HOTSPOTS_EXPANDED: Final = 20000
+
+
+@dataclass
+class Candidates:
+    hotspot_info: pd.DataFrame
+    prob_matrix: np.ndarray
+    species_list: list[str]
+    num_qualifying: int  # hotspots with any wanted-species detection, before the limit
+    best_excluded_gain: float | None  # highest solo gain among hotspots left out
+
+
+def picks_are_exact(gains: list[float], wanted: int, best_excluded_gain: float | None) -> bool:
+    """Whether greedy picks over a limited candidate set match picks over all of them.
+
+    A left-out hotspot's marginal gain never exceeds its solo gain, and greedy
+    marginal gains never increase, so if the last pick gained at least the
+    best left-out solo gain, no left-out hotspot could have been picked at any
+    step.
+    """
+    if best_excluded_gain is None:
+        return True
+    return len(gains) >= wanted and gains[-1] >= best_excluded_gain
 
 
 class RecentDataUnavailable(ValueError):
@@ -97,7 +131,7 @@ def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
     return days
 
 
-def load_probability_matrix(
+def load_candidates(
     con: duckdb.DuckDBPyConnection,
     days_of_year: list[int],
     life_list_names: list[str],
@@ -108,8 +142,9 @@ def load_probability_matrix(
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
+    max_hotspots: int = MAX_HOTSPOTS,
     recent_years: int | None = None,
-) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
+) -> Candidates:
     """Load and prepare the probability matrix from the database.
 
     recent_years (5 or 10) uses only the last that many years of data; None
@@ -117,10 +152,10 @@ def load_probability_matrix(
 
     Registers life_list_names as a temporary view to avoid storing user data.
 
-    Returns:
-        hotspot_info: DataFrame with locality, locality_id, latitude, longitude, county
-        prob_matrix: numpy array shape (num_hotspots, num_species)
-        species_list: list of species names (columns of prob_matrix)
+    Only hotspots with a detection of a wanted species are candidates. When
+    more than max_hotspots qualify, the ones with the highest solo expected
+    gain are kept, and Candidates says how many qualified and the best solo
+    gain left out.
     """
     # For wide date ranges, sample every Nth day to reduce the scan size.
     # Rolling windows make adjacent days nearly identical, so the MAX()
@@ -191,22 +226,20 @@ def load_probability_matrix(
     synthetic_col = ("h.synthetic" if "synthetic" in table_columns(con, "hotspots")
                      else "false")
 
-    # Cap hotspots to prevent memory/timeout issues on broad queries.
-    # Keep only the most-observed hotspots when the candidate set is too large.
-    MAX_HOTSPOTS = 5000
-
+    # Species first: only (hotspot, species) pairs with a detection of a
+    # wanted species in the window are kept, so the limit below never spends a
+    # slot on a hotspot that can't add anything. When more than max_hotspots
+    # hotspots qualify, keep the ones with the highest solo expected gain (the
+    # sum of their wanted-species probabilities), not the most checklists.
+    #
     # hotspot_idx is assigned in geographic order and detection_counts is
-    # sorted by (window_years, day_of_year, hotspot_idx), so a regional candidate set covers
-    # a narrow hotspot_idx range and the scan skips most row groups.
+    # sorted by (window_years, day_of_year, hotspot_idx), so a regional filter covers a
+    # narrow hotspot_idx range and the scan skips most row groups.
     query = f"""
-    WITH candidate_hotspots AS (
-        SELECT h.hotspot_idx
-        FROM hotspots h
-        WHERE {geo_filter}
-        ORDER BY h.total_checklists DESC
-        LIMIT {MAX_HOTSPOTS}
+    WITH region_hotspots AS (
+        SELECT h.hotspot_idx FROM hotspots h WHERE {geo_filter}
     ),
-    filtered_freq AS (
+    filtered_freq AS MATERIALIZED (
         SELECT
             r.hotspot_idx,
             r.species_idx,
@@ -215,8 +248,17 @@ def load_probability_matrix(
         WHERE r.day_of_year IN ({day_list})
           {window_filter}
           AND {species_filter}
-          AND r.hotspot_idx IN (SELECT hotspot_idx FROM candidate_hotspots)
+          AND r.hotspot_idx IN (SELECT hotspot_idx FROM region_hotspots)
         GROUP BY r.hotspot_idx, r.species_idx
+        HAVING MAX(GREATEST({detection_prob}, 0)) > 0
+    ),
+    ranked AS MATERIALIZED (
+        SELECT
+            hotspot_idx,
+            SUM(detection_prob) AS solo_gain,
+            ROW_NUMBER() OVER (ORDER BY SUM(detection_prob) DESC, hotspot_idx) AS solo_rank
+        FROM filtered_freq
+        GROUP BY hotspot_idx
     )
     SELECT
         h.locality_id,
@@ -227,11 +269,15 @@ def load_probability_matrix(
         h.state,
         COALESCE({synthetic_col}, false) AS synthetic,
         t.common_name,
-        f.detection_prob
+        f.detection_prob,
+        (SELECT COUNT(*) FROM ranked) AS num_qualifying,
+        (SELECT MAX(solo_gain) FROM ranked WHERE solo_rank > {int(max_hotspots)})
+            AS best_excluded_gain
     FROM filtered_freq f
+    JOIN ranked USING (hotspot_idx)
     JOIN hotspots h ON f.hotspot_idx = h.hotspot_idx
     JOIN taxa t ON f.species_idx = t.species_idx
-    WHERE f.detection_prob > 0
+    WHERE ranked.solo_rank <= {int(max_hotspots)}
     ORDER BY h.locality_id, t.common_name
     """
 
@@ -244,7 +290,11 @@ def load_probability_matrix(
         empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state",
                          "synthetic"]
         empty_info = pd.DataFrame(columns=empty_columns)
-        return empty_info, np.empty((0, 0)), []
+        return Candidates(empty_info, np.empty((0, 0)), [], 0, None)
+
+    num_qualifying = int(df["num_qualifying"].iloc[0])
+    best_excluded = df["best_excluded_gain"].iloc[0]
+    best_excluded_gain = None if pd.isna(best_excluded) else float(best_excluded)
 
     # Dense (hotspot x species) matrix. Rows come back sorted by locality_id
     # and (locality_id, common_name) is unique, so scatter straight into numpy
@@ -262,7 +312,18 @@ def load_probability_matrix(
         .reset_index(drop=True)
     )
 
-    return hotspot_info, prob_matrix, species_list
+    return Candidates(hotspot_info, prob_matrix, species_list, num_qualifying, best_excluded_gain)
+
+
+def load_probability_matrix(
+    con: duckdb.DuckDBPyConnection,
+    days_of_year: list[int],
+    life_list_names: list[str],
+    **kwargs,
+) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
+    """load_candidates, returning only (hotspot_info, prob_matrix, species_list)."""
+    c = load_candidates(con, days_of_year, life_list_names, **kwargs)
+    return c.hotspot_info, c.prob_matrix, c.species_list
 
 
 def greedy_optimize(
@@ -339,19 +400,37 @@ def optimize_hotspots(
         geo_parts.append(", ".join(countries))
     geo_description = ", ".join(geo_parts) if geo_parts else "All areas"
 
+    wanted = offset + k
     owns_con = isinstance(db, str)
     con = duckdb.connect(db, read_only=True) if isinstance(db, str) else db
     try:
-        hotspot_info, prob_matrix, species_list = load_probability_matrix(
-            con, days_of_year, life_list_names,
-            state_counties=state_counties, states=states, countries=countries,
-            locality_ids=locality_ids, target_species=target_species,
-            exclude_locality_ids=exclude_locality_ids, confidence=confidence,
-            recent_years=recent_years,
-        )
+        # Greedy over the top hotspots by solo gain. If that can't be shown to
+        # match greedy over every qualifying hotspot, widen the set once.
+        max_hotspots = MAX_HOTSPOTS
+        while True:
+            cands = load_candidates(
+                con, days_of_year, life_list_names,
+                state_counties=state_counties, states=states, countries=countries,
+                locality_ids=locality_ids, target_species=target_species,
+                exclude_locality_ids=exclude_locality_ids, confidence=confidence,
+                max_hotspots=max_hotspots, recent_years=recent_years,
+            )
+            if cands.prob_matrix.size == 0:
+                break
+            selected_indices, marginal_gains, final_miss_probs = greedy_optimize(
+                cands.prob_matrix, wanted
+            )
+            exact = picks_are_exact(marginal_gains, wanted, cands.best_excluded_gain)
+            if exact or max_hotspots >= MAX_HOTSPOTS_EXPANDED:
+                break
+            max_hotspots = MAX_HOTSPOTS_EXPANDED
     finally:
         if owns_con:
             con.close()
+
+    hotspot_info, prob_matrix, species_list = (
+        cands.hotspot_info, cands.prob_matrix, cands.species_list
+    )
 
     if prob_matrix.size == 0:
         return OptimizationResult(
@@ -364,10 +443,16 @@ def optimize_hotspots(
             species_combined_probs=[],
         )
 
-    selected_indices, marginal_gains, final_miss_probs = greedy_optimize(prob_matrix, offset + k)
+    if not exact:
+        logger.warning(
+            "Greedy picks may not be exact: %d hotspots qualified, %d loaded",
+            cands.num_qualifying, len(hotspot_info),
+        )
     remaining_gains = prob_matrix @ final_miss_probs
     remaining_gains[selected_indices] = 0
-    has_more = bool((remaining_gains > 0).any())
+    # Left-out hotspots always have a positive solo gain, so one more hotspot
+    # would still add expected species.
+    has_more = bool((remaining_gains > 0).any()) or cands.best_excluded_gain is not None
 
     # Assemble results
     hotspots = []
@@ -416,4 +501,6 @@ def optimize_hotspots(
         geographic_filter=geo_description,
         species_combined_probs=combined_probs,
         has_more=has_more,
+        num_qualifying_hotspots=cands.num_qualifying,
+        picks_exact=exact,
     )
