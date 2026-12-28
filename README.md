@@ -69,7 +69,12 @@ uv run python ebird_pipeline.py --swap-only             # combined_new -> combin
 uv run python frequency_data_pipeline.py <ebd_region.txt> [out.duckdb]  # small DB from one region
 uv run python fetch_taxonomy.py [db_path]               # (re)fetch the species taxonomy table
 uv run python region_snapshots.py [--region US-VT]      # per-region SQLite snapshots for Birdbrain
+uv run python ebird_pipeline.py --hotspots-only [db]    # recompute hotspot flags only (seconds)
 ```
+
+The world build needs the `pipeline` dependency group (scikit-learn, for synthetic hotspots):
+`uv sync --group pipeline`. Its stages, flags and the state-file EDA script are described in
+[`docs/pipeline-stages.md`](docs/pipeline-stages.md).
 
 Download the world tar yourself before the world build. Log into eBird in a browser, start
 the world EBD download, copy its link from the browser's downloads list, cancel it, then:
@@ -119,14 +124,15 @@ Serving schema (`combined.duckdb`):
 
 | table | contents |
 |---|---|
-| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order |
+| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic`, `restricted_access` and `stakeout` flags |
 | `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
-| `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n)`, sorted by `(day_of_year, hotspot_idx)` |
+| `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n, window_years)`, sorted by `(window_years, day_of_year, hotspot_idx)`; `window_years` is 0 (all years), 10 or 5 |
+| `hotspot_checklists` | one row per hotspot checklist with its date and effort (start, duration, distance, protocol, party size) |
 | `species` | eBird taxonomy from the API (species picker, codes) |
 | `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
 | `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name and parent |
-| `region_checklists` | `(region_code, week, n)`: complete checklists per eBird bar chart week (1-48) |
-| `region_detections` | `(region_code, common_name, week, k)`: checklists reporting the species |
+| `region_checklists` | `(region_code, window_years, week, n)`: complete checklists per eBird bar chart week (1-48) |
+| `region_detections` | `(region_code, window_years, common_name, week, k)`: checklists reporting the species |
 
 The region tables count every complete checklist in the region, personal locations included,
 as eBird's bar charts do; the hotspot tables count hotspot checklists only. `region_snapshots.py`

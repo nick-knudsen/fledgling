@@ -1,0 +1,549 @@
+"""Synthetic hotspots: clusters of personal locations that behave like hotspots.
+
+The hotspot tables only use checklists from eBird hotspots, so birds seen
+mostly at personal locations disappear (Vermont's Upland Sandpipers along Gore
+Road in Highgate, for one). This stage finds places where many birders log
+their own personal locations close together and turns each into a synthetic
+hotspot with its own frequency numbers.
+
+1. Collapse personal-location checklists to one row per personal location,
+   with its coordinates, the name its owner typed and its observers.
+2. Cluster those locations with HDBSCAN (haversine distance), one county at a
+   time and in parallel. Clusters never cross a county line: the pipeline
+   processes regions in county-sized pieces at the finest, and a hotspot has
+   to live in one piece. So tiles need no overlap or stitching; a spot right on
+   a county line is split, and each side stands or falls on its own.
+3. Keep a cluster only if at least `min_observers` different observers logged
+   it (privacy, and signal), and only if it is compact (`max_radius_km`).
+4. Name it from the names birders typed when enough of them agree, else from
+   OpenStreetMap reverse geocoding when a geocoder is configured, else from its
+   coordinates. Every synthetic hotspot is flagged `synthetic` so the app can
+   tag it as unofficial.
+5. Compare each cluster with the nearest real hotspot in its county (distance,
+   and Jaccard overlap of their species lists) and apply `overlap_rule`:
+   keep it separate, merge it into that hotspot, or discard it.
+
+Output, in out_dir:
+- members.parquet: (member_locality_id, target_locality_id, target_locality,
+  target_latitude, target_longitude, synthetic) - which personal locations
+  frequency_data_pipeline folds into which hotspot
+- clusters.parquet: one row per cluster found, with the numbers behind every
+  decision (for EDA and for checking a build)
+
+A synthetic hotspot's locality_id is minus the smallest personal locality_id
+in it, so it is negative (never an eBird id) and mostly stable between builds.
+"""
+
+import logging
+import math
+import os
+import re
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+log = logging.getLogger("ebird_pipeline")
+
+EARTH_RADIUS_KM = 6371.0088
+OVERLAP_RULES = ("keep", "merge", "discard")
+
+
+@dataclass(frozen=True)
+class SyntheticConfig:
+    # A cluster needs this many distinct observers to become a hotspot.
+    min_observers: int = 5
+    # HDBSCAN settings, in distinct (rounded) coordinates.
+    min_cluster_size: int = 3
+    min_samples: int | None = None
+    # Clusters closer than this are merged rather than split further, so a
+    # tight group of pins isn't broken into pieces of three.
+    cluster_selection_epsilon_km: float = 0.25
+    # Locations farther than this from a cluster's median position are trimmed
+    # from it, then clusters whose 90th-percentile distance from their centre
+    # is still larger are dropped: a town's worth of backyards is not a
+    # birding spot.
+    max_radius_km: float = 1.5
+    # Coordinates are rounded to this many decimals before clustering, so
+    # several pins on one spot count once (4 decimals is ~10 m).
+    coord_decimals: int = 4
+    # What to do with a cluster whose nearest real hotspot is within
+    # overlap_km: keep it as its own synthetic hotspot, merge it into that
+    # hotspot (only if their species lists' Jaccard similarity is at least
+    # merge_min_jaccard; otherwise keep), or discard it. Open until the EDA.
+    overlap_rule: str = "keep"
+    overlap_km: float = 1.0
+    merge_min_jaccard: float = 0.5
+    # Jaccard similarity is computed for clusters with a hotspot this close,
+    # for the rule and for the EDA report.
+    jaccard_km: float = 2.0
+    # A typed name is used when this many observers, and this share of the
+    # cluster's observers, used it (after normalizing).
+    name_min_observers: int = 3
+    name_min_share: float = 0.4
+    # Process pool size for clustering; 1 runs in this process.
+    workers: int = max(1, (os.cpu_count() or 2) - 1)
+    # Locations clustered per batch (bounds memory for the world build).
+    batch_locations: int = 500_000
+
+    def __post_init__(self):
+        if self.overlap_rule not in OVERLAP_RULES:
+            raise ValueError(f"overlap_rule must be one of {OVERLAP_RULES}, "
+                             f"got {self.overlap_rule!r}")
+
+
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+
+# The tile a location is clustered in: its county, else its state, else its
+# country. It matches how ebird_pipeline subdivides regions, so a cluster and
+# any hotspot it merges into always land in the same piece.
+_TILE = ("COALESCE(NULLIF(ANY_VALUE(county_code), ''), NULLIF(ANY_VALUE(state_code), ''), "
+         "ANY_VALUE(country_code))")
+
+
+def personal_locations_sql(source_sql: str) -> str:
+    return f"""
+    SELECT
+        locality_id,
+        ANY_VALUE(latitude) AS latitude,
+        ANY_VALUE(longitude) AS longitude,
+        ANY_VALUE(locality) AS locality,
+        {_TILE} AS tile,
+        ANY_VALUE(country) AS country,
+        ANY_VALUE(state) AS state,
+        ANY_VALUE(county) AS county,
+        LIST(DISTINCT observer_id) FILTER (WHERE observer_id IS NOT NULL) AS observers,
+        COUNT(DISTINCT COALESCE(-group_id, sampling_id)) AS checklists
+    FROM ({source_sql})
+    WHERE locality_type = 'P' AND locality_id IS NOT NULL
+        AND latitude IS NOT NULL AND longitude IS NOT NULL
+    GROUP BY locality_id
+    """
+
+
+def hotspot_locations_sql(source_sql: str) -> str:
+    return f"""
+    SELECT
+        locality_id,
+        AVG(latitude)::DOUBLE AS latitude,
+        AVG(longitude)::DOUBLE AS longitude,
+        ANY_VALUE(locality) AS locality,
+        {_TILE} AS tile
+    FROM ({source_sql})
+    WHERE locality_type = 'H' AND locality_id IS NOT NULL
+        AND latitude IS NOT NULL AND longitude IS NOT NULL
+    GROUP BY locality_id
+    """
+
+
+# ---------------------------------------------------------------------------
+# Clustering
+# ---------------------------------------------------------------------------
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    """Great-circle distance in km (numpy-friendly)."""
+    lat1, lon1, lat2, lon2 = (np.radians(np.asarray(x, dtype=np.float64))
+                              for x in (lat1, lon1, lat2, lon2))
+    a = (np.sin((lat2 - lat1) / 2) ** 2
+         + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2)
+    return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+
+def cluster_points(lat: np.ndarray, lon: np.ndarray, config: SyntheticConfig) -> np.ndarray:
+    """HDBSCAN labels for points (-1 = noise)."""
+    if len(lat) < max(config.min_cluster_size, 2):
+        return np.full(len(lat), -1)
+    from sklearn.cluster import HDBSCAN  # pipeline-only dependency
+
+    model = HDBSCAN(
+        min_cluster_size=config.min_cluster_size,
+        min_samples=config.min_samples,
+        metric="haversine",
+        cluster_selection_epsilon=config.cluster_selection_epsilon_km / EARTH_RADIUS_KM,
+        allow_single_cluster=True,
+    )
+    return model.fit_predict(np.radians(np.column_stack([lat, lon])))
+
+
+def _cluster_tile(args: tuple[np.ndarray, np.ndarray, np.ndarray, SyntheticConfig]
+                  ) -> list[np.ndarray]:
+    """Cluster one tile's locations. Returns arrays of member locality_ids."""
+    ids, lat, lon, config = args
+    scale = 10 ** config.coord_decimals
+    keys = np.round(lat * scale).astype(np.int64) * 10_000_000 + np.round(lon * scale).astype(
+        np.int64)
+    uniq, inverse = np.unique(keys, return_inverse=True)
+    # One point per rounded coordinate, at the first location's position.
+    first = np.zeros(len(uniq), dtype=np.int64)
+    first[inverse[::-1]] = np.arange(len(keys))[::-1]
+    labels = cluster_points(lat[first], lon[first], config)
+    point_label = labels[inverse]
+    clusters = []
+    for label in np.unique(labels):
+        if label < 0:
+            continue
+        mask = point_label == label
+        # Trim stragglers HDBSCAN attached from far away.
+        dist = haversine_km(np.median(lat[mask]), np.median(lon[mask]), lat[mask], lon[mask])
+        members = ids[mask][dist <= config.max_radius_km]
+        if len(members):
+            clusters.append(members)
+    return clusters
+
+
+_PRIVATE_NAME = re.compile(
+    r"\b(home|house|yard|backyard|my|our|apartment|apt|condo|porch|deck|window|"
+    r"residence|property|parents?|mom|dad|grandma|grandpa)\b", re.IGNORECASE)
+_ADDRESS = re.compile(r"^\s*\d+[a-z]?\s+\w")  # "12 Main St": a street address
+_COORDS = re.compile(r"\(?\s*-?\d{1,3}\.\d+\s*,\s*-?\d{1,3}\.\d+\s*\)?")
+_ABBREVIATIONS = {
+    "road": "rd", "street": "st", "avenue": "ave", "drive": "dr", "lane": "ln",
+    "highway": "hwy", "route": "rt", "rte": "rt", "boulevard": "blvd", "court": "ct",
+    "north": "n", "south": "s", "east": "e", "west": "w", "mount": "mt", "saint": "st",
+    "and": "&",
+}
+
+
+def clean_name(name: str | None) -> str:
+    """A typed name without coordinates eBird or apps append."""
+    return re.sub(r"\s+", " ", _COORDS.sub("", name or "")).strip(" ,-")
+
+
+def normalize_name(name: str | None) -> str | None:
+    """A key under which spellings of one place name match, or None for a name
+    that shouldn't be shown (empty, an address, or about someone's home)."""
+    cleaned = clean_name(name)
+    if not cleaned or _PRIVATE_NAME.search(cleaned) or _ADDRESS.match(cleaned):
+        return None
+    words = re.sub(r"[^\w&]+", " ", cleaned.lower().replace("&", " & ")).split()
+    key = " ".join(_ABBREVIATIONS.get(w, w) for w in words)
+    return key or None
+
+
+def agreed_name(names: Iterable[str | None], observers: Iterable[Iterable[int]],
+                total_observers: int, config: SyntheticConfig) -> str | None:
+    """The typed name enough of a cluster's observers agree on, or None.
+
+    names[i] is the name of a member location and observers[i] its observers.
+    """
+    by_key: dict[str, set[int]] = {}
+    spellings: dict[str, Counter] = {}
+    for name, obs in zip(names, observers, strict=True):
+        key = normalize_name(name)
+        if key is None:
+            continue
+        obs_set = set(obs)
+        by_key.setdefault(key, set()).update(obs_set)
+        spellings.setdefault(key, Counter())[clean_name(name)] += max(1, len(obs_set))
+    if not by_key:
+        return None
+    key, obs = max(by_key.items(), key=lambda kv: (len(kv[1]), kv[0]))
+    if len(obs) < config.name_min_observers or len(obs) < config.name_min_share * total_observers:
+        return None
+    return spellings[key].most_common(1)[0][0]
+
+
+def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
+    """Numbers and name for one cluster's member locations."""
+    weights = members["checklists"].to_numpy(dtype=np.float64)
+    lat = float(np.average(members["latitude"], weights=weights))
+    lon = float(np.average(members["longitude"], weights=weights))
+    dist = haversine_km(lat, lon, members["latitude"], members["longitude"])
+    observers: set[int] = set()
+    for obs in members["observers"]:
+        observers.update(int(o) for o in obs)
+    first = members.iloc[0]
+    return {
+        "locality_id": -int(members["locality_id"].min()),
+        "latitude": lat,
+        "longitude": lon,
+        "tile": first["tile"],
+        "country": first["country"],
+        "state": first["state"],
+        "county": first["county"],
+        "n_locations": len(members),
+        "n_observers": len(observers),
+        "n_checklists": int(weights.sum()),
+        "radius_km": float(np.quantile(dist, 0.9)),
+        "typed_name": agreed_name(members["locality"], members["observers"], len(observers),
+                                  config),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Naming fallback
+# ---------------------------------------------------------------------------
+
+def nominatim_geocoder(url: str, min_interval_s: float = 1.0
+                       ) -> Callable[[float, float], str | None]:
+    """A reverse geocoder against a Nominatim-compatible /reverse endpoint.
+
+    The public nominatim.openstreetmap.org allows at most one request a second
+    and no bulk jobs, so a world build needs a self-hosted server or a paid
+    provider; pass its URL. Returns "<road or park>, <town>" or None.
+    """
+    import httpx
+
+    client = httpx.Client(headers={"User-Agent": "fledgling-pipeline"}, timeout=30)
+    last = [0.0]
+
+    def geocode(lat: float, lon: float) -> str | None:
+        wait = min_interval_s - (time.monotonic() - last[0])
+        if wait > 0:
+            time.sleep(wait)
+        last[0] = time.monotonic()
+        try:
+            resp = client.get(url, params={"lat": lat, "lon": lon, "format": "jsonv2",
+                                           "zoom": 17, "addressdetails": 1})
+            resp.raise_for_status()
+            address = resp.json().get("address", {})
+        except Exception as e:  # a failed lookup falls back to coordinates
+            log.warning(f"  Reverse geocoding {lat:.4f},{lon:.4f} failed: {e}")
+            return None
+        feature = next((address[k] for k in ("leisure", "park", "nature_reserve", "road")
+                        if address.get(k)), None)
+        town = next((address[k] for k in ("village", "town", "hamlet", "city", "municipality")
+                     if address.get(k)), None)
+        return ", ".join(p for p in (feature, town) if p) or None
+
+    return geocode
+
+
+def coordinate_name(lat: float, lon: float) -> str:
+    return f"Unnamed spot ({lat:.4f}, {lon:.4f})"
+
+
+# ---------------------------------------------------------------------------
+# Overlap with real hotspots
+# ---------------------------------------------------------------------------
+
+def nearest_hotspots(clusters: pd.DataFrame, hotspots: pd.DataFrame) -> pd.DataFrame:
+    """Add nearest_hotspot_id, nearest_hotspot and nearest_km: the closest real
+    hotspot in the same tile (county), if any."""
+    from sklearn.neighbors import BallTree
+
+    out = clusters.copy()
+    out["nearest_hotspot_id"] = pd.array([pd.NA] * len(out), dtype="Int64")
+    out["nearest_hotspot"] = pd.Series([None] * len(out), dtype=object)
+    out["nearest_km"] = np.nan
+    for tile, group in out.groupby("tile", sort=False):
+        candidates = hotspots[hotspots["tile"] == tile]
+        if candidates.empty:
+            continue
+        tree = BallTree(np.radians(candidates[["latitude", "longitude"]].to_numpy()),
+                        metric="haversine")
+        dist, idx = tree.query(np.radians(group[["latitude", "longitude"]].to_numpy()), k=1)
+        nearest = candidates.iloc[idx[:, 0]]
+        out.loc[group.index, "nearest_hotspot_id"] = nearest["locality_id"].to_numpy()
+        out.loc[group.index, "nearest_hotspot"] = nearest["locality"].to_numpy()
+        out.loc[group.index, "nearest_km"] = dist[:, 0] * EARTH_RADIUS_KM
+    return out
+
+
+def species_jaccard(con, source_sql: str, pairs: pd.DataFrame,
+                    members: pd.DataFrame) -> pd.Series:
+    """Jaccard similarity of each cluster's species list (from its member
+    locations) and its nearest hotspot's. pairs: (locality_id, nearest_hotspot_id)
+    of clusters; members: (cluster_id, member_locality_id). Indexed by cluster id."""
+    if pairs.empty:
+        return pd.Series(dtype=np.float64)
+    con.register("_pairs", pairs)
+    con.register("_members", members[members["cluster_id"].isin(pairs["locality_id"])])
+    try:
+        rows = con.execute(f"""
+            WITH obs AS (
+                SELECT DISTINCT locality_type, locality_id, common_name FROM ({source_sql})
+                WHERE locality_id IN (SELECT member_locality_id FROM _members)
+                   OR locality_id IN (SELECT nearest_hotspot_id FROM _pairs)
+            ),
+            cluster_species AS (
+                SELECT DISTINCT m.cluster_id, o.common_name
+                FROM obs o JOIN _members m ON o.locality_id = m.member_locality_id
+                WHERE o.locality_type = 'P'
+            ),
+            hotspot_species AS (
+                SELECT DISTINCT p.locality_id AS cluster_id, o.common_name
+                FROM obs o JOIN _pairs p ON o.locality_id = p.nearest_hotspot_id
+                WHERE o.locality_type = 'H'
+            ),
+            both_lists AS (
+                SELECT cluster_id, common_name, COUNT(*) AS lists
+                FROM (SELECT * FROM cluster_species UNION ALL SELECT * FROM hotspot_species)
+                GROUP BY ALL
+            )
+            SELECT cluster_id, COUNT(*) FILTER (WHERE lists = 2) / COUNT(*) AS jaccard
+            FROM both_lists GROUP BY cluster_id
+        """).fetchall()
+    finally:
+        con.unregister("_pairs")
+        con.unregister("_members")
+    return pd.Series({cid: j for cid, j in rows}, dtype=np.float64)
+
+
+def decide(row, config: SyntheticConfig) -> str:
+    """keep | merge | discard | too_few_observers | too_spread_out for one cluster."""
+    if row["n_observers"] < config.min_observers:
+        return "too_few_observers"
+    if row["radius_km"] > config.max_radius_km:
+        return "too_spread_out"
+    near = not math.isnan(row["nearest_km"]) and row["nearest_km"] <= config.overlap_km
+    if not near or config.overlap_rule == "keep":
+        return "keep"
+    if config.overlap_rule == "discard":
+        return "discard"
+    jaccard = row["jaccard"]
+    return "merge" if not math.isnan(jaccard) and jaccard >= config.merge_min_jaccard else "keep"
+
+
+# ---------------------------------------------------------------------------
+# Stage
+# ---------------------------------------------------------------------------
+
+def _tile_batches(tile_counts: list[tuple[str, int]], limit: int) -> list[list[str]]:
+    batches: list[list[str]] = [[]]
+    size = 0
+    for tile, count in tile_counts:
+        if batches[-1] and size + count > limit:
+            batches.append([])
+            size = 0
+        batches[-1].append(tile)
+        size += count
+    return [b for b in batches if b]
+
+
+def find_clusters(con, config: SyntheticConfig) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Cluster the `personal` table in con. Returns (clusters, members) where
+    members has (cluster_id, member_locality_id)."""
+    tile_counts = con.execute(
+        "SELECT tile, COUNT(*) FROM personal GROUP BY tile ORDER BY tile").fetchall()
+    batches = _tile_batches(tile_counts, config.batch_locations)
+    summaries, member_rows = [], []
+    pool = ProcessPoolExecutor(config.workers) if config.workers > 1 else None
+    try:
+        for b, tiles in enumerate(batches, 1):
+            df = con.execute(
+                "SELECT * FROM personal WHERE tile IN (SELECT UNNEST(?::VARCHAR[])) "
+                "ORDER BY tile, locality_id", [tiles]).fetchdf()
+            jobs = [(g["locality_id"].to_numpy(), g["latitude"].to_numpy(np.float64),
+                     g["longitude"].to_numpy(np.float64), config)
+                    for _, g in df.groupby("tile", sort=False)]
+            results = pool.map(_cluster_tile, jobs) if pool else map(_cluster_tile, jobs)
+            by_id = df.set_index("locality_id", drop=False)
+            for tile_clusters in results:
+                for ids in tile_clusters:
+                    summary = summarize_cluster(by_id.loc[ids], config)
+                    summaries.append(summary)
+                    member_rows += [(summary["locality_id"], int(i)) for i in ids]
+            log.info(f"  Clustered batch {b}/{len(batches)} ({len(tiles)} tiles, "
+                     f"{len(df):,} locations): {len(summaries):,} clusters so far")
+    finally:
+        if pool:
+            pool.shutdown()
+    clusters = pd.DataFrame(summaries, columns=[
+        "locality_id", "latitude", "longitude", "tile", "country", "state", "county",
+        "n_locations", "n_observers", "n_checklists", "radius_km", "typed_name"])
+    members = pd.DataFrame(member_rows, columns=["cluster_id", "member_locality_id"])
+    return clusters, members
+
+
+def build_synthetic_hotspots(
+    source_sql: str, out_dir: str | Path, config: SyntheticConfig | None = None,
+    geocoder: Callable[[float, float], str | None] | None = None,
+    memory_limit: str = "2GB", temp_dir: str = "data/tmp",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run the stage over an observation source and write members.parquet and
+    clusters.parquet to out_dir. Returns (clusters, members)."""
+    config = config or SyntheticConfig()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.makedirs(temp_dir, exist_ok=True)
+    scratch = Path(temp_dir) / "synthetic_scratch.duckdb"
+    scratch.unlink(missing_ok=True)
+    con = duckdb.connect(str(scratch))
+    try:
+        con.execute(f"SET temp_directory = '{temp_dir}'; SET memory_limit = '{memory_limit}';")
+        log.info("Synthetic hotspots: collecting personal locations...")
+        con.execute(f"CREATE TABLE personal AS {personal_locations_sql(source_sql)}")
+        con.execute(f"CREATE TABLE hotspot_locs AS {hotspot_locations_sql(source_sql)}")
+        n_personal = con.execute("SELECT COUNT(*) FROM personal").fetchone()
+        log.info(f"  {n_personal[0] if n_personal else 0:,} personal locations")
+
+        clusters, members = find_clusters(con, config)
+        hotspots = con.execute("SELECT * FROM hotspot_locs").fetchdf()
+        clusters = nearest_hotspots(clusters, hotspots)
+        close = clusters[clusters["nearest_km"] <= config.jaccard_km]
+        pairs = close[["locality_id", "nearest_hotspot_id"]].astype("int64")
+        jaccard = species_jaccard(con, source_sql, pairs, members)
+        clusters["jaccard"] = clusters["locality_id"].map(jaccard).astype(np.float64)
+        clusters["action"] = [decide(row, config) for _, row in clusters.iterrows()]
+
+        # Names, only for clusters that become synthetic hotspots.
+        clusters["name"] = clusters["typed_name"]
+        clusters["name_source"] = ["typed" if pd.notna(n) else None
+                                   for n in clusters["typed_name"]]
+        for i in clusters.index[(clusters["action"] == "keep") & clusters["name"].isna()]:
+            lat = float(clusters.at[i, "latitude"])  # type: ignore[arg-type]
+            lon = float(clusters.at[i, "longitude"])  # type: ignore[arg-type]
+            name = geocoder(lat, lon) if geocoder else None
+            clusters.at[i, "name"] = name or coordinate_name(lat, lon)
+            clusters.at[i, "name_source"] = "geocoded" if name else "coordinates"
+
+        mapping = _member_mapping(clusters, members, hotspots)
+        con.register("_clusters", clusters.drop(columns=["typed_name"]))
+        con.register("_mapping", mapping)
+        con.execute(f"COPY _clusters TO '{out_dir / 'clusters.parquet'}' (FORMAT parquet)")
+        con.execute(f"""COPY (
+            SELECT member_locality_id::BIGINT AS member_locality_id,
+                target_locality_id::BIGINT AS target_locality_id,
+                target_locality::VARCHAR AS target_locality,
+                target_latitude::FLOAT AS target_latitude,
+                target_longitude::FLOAT AS target_longitude,
+                synthetic::BOOLEAN AS synthetic
+            FROM _mapping
+        ) TO '{out_dir / 'members.parquet'}' (FORMAT parquet)""")
+        (out_dir / "config.txt").write_text(
+            "\n".join(f"{k} = {v}" for k, v in asdict(config).items()) + "\n")
+    finally:
+        con.close()
+        scratch.unlink(missing_ok=True)
+    counts = clusters["action"].value_counts().to_dict()
+    log.info(f"  Synthetic hotspots: {counts.get('keep', 0):,} kept, "
+             f"{counts.get('merge', 0):,} merged into hotspots, "
+             f"{counts.get('discard', 0):,} discarded near hotspots, "
+             f"{counts.get('too_few_observers', 0):,} with too few observers, "
+             f"{counts.get('too_spread_out', 0):,} too spread out")
+    return clusters, mapping
+
+
+def _member_mapping(clusters: pd.DataFrame, members: pd.DataFrame,
+                    hotspots: pd.DataFrame) -> pd.DataFrame:
+    kept = clusters[clusters["action"] == "keep"].assign(synthetic=True)[
+        ["locality_id", "locality_id", "name", "latitude", "longitude", "synthetic"]]
+    kept.columns = ["cluster_id", "target_locality_id", "target_locality", "target_latitude",
+                    "target_longitude", "synthetic"]
+    merged = clusters[clusters["action"] == "merge"][["locality_id", "nearest_hotspot_id"]]
+    merged = merged.merge(
+        hotspots.rename(columns={"locality_id": "nearest_hotspot_id"}), on="nearest_hotspot_id")
+    merged = pd.DataFrame({
+        "cluster_id": merged["locality_id"],
+        "target_locality_id": merged["nearest_hotspot_id"].astype("int64"),
+        "target_locality": merged["locality"],
+        "target_latitude": merged["latitude"],
+        "target_longitude": merged["longitude"],
+        "synthetic": False,
+    })
+    targets = pd.concat([kept, merged], ignore_index=True)
+    mapping = members.merge(targets, on="cluster_id")[[
+        "member_locality_id", "target_locality_id", "target_locality", "target_latitude",
+        "target_longitude", "synthetic"]]
+    return mapping.astype({"member_locality_id": "int64", "target_locality_id": "int64",
+                           "target_latitude": "float32", "target_longitude": "float32",
+                           "synthetic": bool})

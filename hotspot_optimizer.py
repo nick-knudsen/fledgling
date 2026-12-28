@@ -54,6 +54,7 @@ class HotspotResult:
     marginal_gain: float
     cumulative_expected: float
     target_species: list[SpeciesProb]
+    synthetic: bool = False  # built from personal locations, not an eBird hotspot
 
 
 @dataclass
@@ -67,6 +68,18 @@ class OptimizationResult:
     species_combined_probs: list[SpeciesProb]
     num_total_hotspots: int = 0
     has_more: bool = False  # another hotspot would still add expected species
+
+
+class RecentDataUnavailable(ValueError):
+    """The database was built before the recent-years windows existed."""
+
+
+def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
+    """Column names of `table`, so queries work on databases built before a
+    column was added (the app deploys before the new database is swapped in)."""
+    return {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]
+    ).fetchall()}
 
 
 def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
@@ -95,8 +108,12 @@ def load_probability_matrix(
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
+    recent_years: int | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
     """Load and prepare the probability matrix from the database.
+
+    recent_years (5 or 10) uses only the last that many years of data; None
+    uses all years.
 
     Registers life_list_names as a temporary view to avoid storing user data.
 
@@ -166,12 +183,20 @@ def load_probability_matrix(
 
     detection_prob = wilson_lower_bound_sql("r.k", "r.n", confidence_to_z(confidence))
 
+    window_filter = ""
+    if "window_years" in table_columns(con, "detection_counts"):
+        window_filter = f"AND r.window_years = {int(recent_years or 0)}"
+    elif recent_years:
+        raise RecentDataUnavailable("This database has no recent-years data")
+    synthetic_col = ("h.synthetic" if "synthetic" in table_columns(con, "hotspots")
+                     else "false")
+
     # Cap hotspots to prevent memory/timeout issues on broad queries.
     # Keep only the most-observed hotspots when the candidate set is too large.
     MAX_HOTSPOTS = 5000
 
     # hotspot_idx is assigned in geographic order and detection_counts is
-    # sorted by (day_of_year, hotspot_idx), so a regional candidate set covers
+    # sorted by (window_years, day_of_year, hotspot_idx), so a regional candidate set covers
     # a narrow hotspot_idx range and the scan skips most row groups.
     query = f"""
     WITH candidate_hotspots AS (
@@ -188,6 +213,7 @@ def load_probability_matrix(
             MAX(GREATEST({detection_prob}, 0)) AS detection_prob
         FROM detection_counts r
         WHERE r.day_of_year IN ({day_list})
+          {window_filter}
           AND {species_filter}
           AND r.hotspot_idx IN (SELECT hotspot_idx FROM candidate_hotspots)
         GROUP BY r.hotspot_idx, r.species_idx
@@ -199,6 +225,7 @@ def load_probability_matrix(
         h.longitude,
         h.county,
         h.state,
+        COALESCE({synthetic_col}, false) AS synthetic,
         t.common_name,
         f.detection_prob
     FROM filtered_freq f
@@ -214,7 +241,8 @@ def load_probability_matrix(
         con.unregister("life_list_view")
 
     if df.empty:
-        empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state"]
+        empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state",
+                         "synthetic"]
         empty_info = pd.DataFrame(columns=empty_columns)
         return empty_info, np.empty((0, 0)), []
 
@@ -228,7 +256,7 @@ def load_probability_matrix(
     prob_matrix[row_codes, col_codes] = df["detection_prob"].to_numpy(dtype=np.float64)
 
     hotspot_info = (
-        df[["locality_id", "locality", "latitude", "longitude", "county", "state"]]
+        df[["locality_id", "locality", "latitude", "longitude", "county", "state", "synthetic"]]
         .drop_duplicates(subset="locality_id")
         .sort_values("locality_id")
         .reset_index(drop=True)
@@ -290,6 +318,7 @@ def optimize_hotspots(
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
+    recent_years: int | None = None,
 ) -> OptimizationResult:
     """Main entry point for the hotspot optimizer.
 
@@ -318,6 +347,7 @@ def optimize_hotspots(
             state_counties=state_counties, states=states, countries=countries,
             locality_ids=locality_ids, target_species=target_species,
             exclude_locality_ids=exclude_locality_ids, confidence=confidence,
+            recent_years=recent_years,
         )
     finally:
         if owns_con:
@@ -366,6 +396,7 @@ def optimize_hotspots(
             marginal_gain=gain,
             cumulative_expected=cumulative,
             target_species=species_probs,
+            synthetic=bool(row["synthetic"]),
         ))
 
     # Combined probability for each species across all selected hotspots

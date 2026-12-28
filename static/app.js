@@ -2257,7 +2257,7 @@ function renderExploreView() {
             <div class="hotspot-card" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
                     <span class="rank">${i + 1}</span>
-                    <span class="name">${h.locality}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
+                    <span class="name">${h.locality}${h.synthetic ? '<span class="unofficial-tag" title="Not an eBird hotspot: a spot where several birders logged their own locations">Unofficial</span>' : ""}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.target_species.reduce((sum, sp) => sum + sp.probability, 0).toFixed(2)} ${noun}</span>
                         <span class="gain-marginal">+${marginalGain.toFixed(2)} marginal</span>

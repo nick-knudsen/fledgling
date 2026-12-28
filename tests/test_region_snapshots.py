@@ -51,16 +51,20 @@ def db(tmp_path):
     con.execute("""
         CREATE TABLE regions (region_code VARCHAR, level VARCHAR, name VARCHAR,
             parent_code VARCHAR);
-        CREATE TABLE region_checklists (region_code VARCHAR, week UTINYINT, n UINTEGER);
+        CREATE TABLE region_checklists (region_code VARCHAR, week UTINYINT, n UINTEGER,
+            window_years UTINYINT DEFAULT 0);
         CREATE TABLE region_detections (region_code VARCHAR, common_name VARCHAR,
-            week UTINYINT, k UINTEGER);
+            week UTINYINT, k UINTEGER, window_years UTINYINT DEFAULT 0);
         CREATE TABLE species (species_code VARCHAR, common_name VARCHAR, category VARCHAR);
         CREATE TABLE dataset_info (key VARCHAR, value VARCHAR);
         INSERT INTO dataset_info VALUES ('release', 'relOct-2026');
     """)
     con.executemany("INSERT INTO regions VALUES (?, ?, ?, ?)", REGIONS)
-    con.executemany("INSERT INTO region_checklists VALUES (?, ?, ?)", CHECKLISTS)
-    con.executemany("INSERT INTO region_detections VALUES (?, ?, ?, ?)", DETECTIONS)
+    con.executemany("INSERT INTO region_checklists VALUES (?, ?, ?, 0)", CHECKLISTS)
+    con.executemany("INSERT INTO region_detections VALUES (?, ?, ?, ?, 0)", DETECTIONS)
+    # The last 5 years: Vermont's robins only.
+    con.execute("INSERT INTO region_checklists VALUES ('US-VT', 21, 200, 5)")
+    con.execute("INSERT INTO region_detections VALUES ('US-VT', 'American Robin', 21, 150, 5)")
     con.executemany("INSERT INTO species VALUES (?, ?, ?)", SPECIES)
     con.close()
     return path
@@ -111,8 +115,8 @@ def test_exports_states_with_counties_and_countries_alone(db, tmp_path):
 def test_frequency_rows_are_sparse_48_byte_blobs(db, tmp_path):
     rs.export_all(db, tmp_path / "out")
     vt = tmp_path / "out" / f"v{rs.SCHEMA_VERSION}" / "US-VT.sqlite"
-    rows = {(code, sp): blob for code, sp, blob in
-            _read(vt, "SELECT region_code, species_code, weekly FROM frequency")}
+    rows = {(code, sp): blob for code, sp, blob in _read(
+        vt, "SELECT region_code, species_code, weekly FROM frequency WHERE window_years = 0")}
 
     # Only species seen in each region, and no non-species taxa.
     assert set(rows) == {
@@ -125,9 +129,14 @@ def test_frequency_rows_are_sparse_48_byte_blobs(db, tmp_path):
     assert sum(robin) == robin[20]  # every other week is 0
     assert rows[("US-VT", "snoowl1")][0] == rs.encode_frequency(1, 100)
 
-    assert _read(vt, "SELECT region_code, week, n FROM checklists ORDER BY 1, 2") == [
-        ("US-VT", 1, 100), ("US-VT", 21, 400), ("US-VT-001", 21, 50), ("US-VT-007", 21, 200),
+    assert _read(vt, "SELECT region_code, window_years, week, n FROM checklists "
+                     "ORDER BY 1, 2, 3") == [
+        ("US-VT", 0, 1, 100), ("US-VT", 0, 21, 400), ("US-VT", 5, 21, 200),
+        ("US-VT-001", 0, 21, 50), ("US-VT-007", 0, 21, 200),
     ]
+    recent = _read(vt, "SELECT species_code, weekly FROM frequency WHERE window_years = 5")
+    assert [(sp, blob[20]) for sp, blob in recent] == [
+        ("amerob", rs.encode_frequency(150, 200))]
 
 
 def test_manifest_lists_each_file_with_its_hash(db, tmp_path):

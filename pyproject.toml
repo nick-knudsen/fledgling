@@ -33,6 +33,9 @@ graph-build = [
     "osmium>=4.3,<5",
     "scipy>=1.18,<1.19",
 ]
+pipeline = [
+    "scikit-learn>=1.6,<2",
+]
 
 [tool.ruff]
 target-version = "py312"
@@ -66,5 +69,5 @@ check_untyped_defs = true
 # Third-party libs here don't ship types (or we haven't checked yet) — revisit
 # per-package as stubs become available instead of blanket-ignoring forever.
 [[tool.mypy.overrides]]
-module = ["duckdb.*", "scipy.*"]
+module = ["duckdb.*", "scipy.*", "sklearn.*"]
 ignore_missing_imports = true

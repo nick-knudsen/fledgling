@@ -75,7 +75,14 @@ def ebd_source_sql(path: str | Path) -> str:
         TRY_CAST("OBSERVATION DATE" AS DATE) AS observation_date,
         TRY_CAST(REGEXP_EXTRACT("SAMPLING EVENT IDENTIFIER", '(\\d+)$') AS BIGINT)
             AS sampling_id,
-        TRY_CAST(REGEXP_EXTRACT("GROUP IDENTIFIER", '(\\d+)$') AS BIGINT) AS group_id
+        TRY_CAST(REGEXP_EXTRACT("GROUP IDENTIFIER", '(\\d+)$') AS BIGINT) AS group_id,
+        TRY_CAST(REGEXP_EXTRACT("OBSERVER ID", '(\\d+)$') AS BIGINT) AS observer_id,
+        NULLIF("EXOTIC CODE", '') AS exotic_code,
+        NULLIF("PROTOCOL NAME", '') AS protocol,
+        TRY_CAST("TIME OBSERVATIONS STARTED" AS TIME) AS start_time,
+        TRY_CAST("DURATION MINUTES" AS FLOAT) AS duration_minutes,
+        TRY_CAST("EFFORT DISTANCE KM" AS FLOAT) AS distance_km,
+        TRY_CAST("NUMBER OBSERVERS" AS FLOAT) AS number_observers
     FROM read_csv('{path}',
         delim='\\t', quote='', escape='', header=true,
         all_varchar=true, ignore_errors=true)
@@ -109,14 +116,25 @@ STAGING_SCHEMA = """
         county VARCHAR,
         state VARCHAR,
         state_code VARCHAR,
-        total_checklists BIGINT
+        total_checklists BIGINT,
+        synthetic BOOLEAN
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_counts (
         locality_id BIGINT,
+        window_years UTINYINT,
         day_of_year USMALLINT,
         common_name VARCHAR,
         k UINTEGER,
         n UINTEGER
+    );
+    CREATE TABLE IF NOT EXISTS {prefix}hotspot_checklists (
+        locality_id BIGINT,
+        observation_date DATE,
+        start_minute USMALLINT,
+        duration_minutes USMALLINT,
+        distance_km FLOAT,
+        protocol VARCHAR,
+        number_observers UTINYINT
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_names (
         region_code VARCHAR,
@@ -126,11 +144,13 @@ STAGING_SCHEMA = """
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_checklists (
         region_code VARCHAR,
+        window_years UTINYINT,
         week UTINYINT,
         n UINTEGER
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_detections (
         region_code VARCHAR,
+        window_years UTINYINT,
         week UTINYINT,
         common_name VARCHAR,
         k UINTEGER
@@ -138,8 +158,75 @@ STAGING_SCHEMA = """
 """
 
 # Columns the observation source must have. A world split written before the
-# region tables existed lacks locality_type (it only held hotspot rows).
-REQUIRED_SOURCE_COLUMNS = ("locality_type",)
+# region tables existed lacks these (it only held hotspot rows).
+REQUIRED_SOURCE_COLUMNS = (
+    "locality_type", "observer_id", "exotic_code", "protocol", "start_time",
+    "duration_minutes", "distance_km", "number_observers",
+)
+
+# Every count table is built for all years (window_years = 0) and for the last
+# 10 and last 5 years, so the app can offer "recent data only" by filtering on
+# window_years rather than summing per-period rows on every query. A window
+# covers the latest year in the data (the EBD release's year) and the years
+# before it: with data through 2026, the 5-year window is 2022-2026.
+RECENT_WINDOWS = (10, 5)
+ALL_YEARS = 0
+
+
+EXOTIC_CODES = ("N", "P", "X")  # naturalized, provisional, escapee
+
+# Hotspot names that say access is restricted ("Smith Farm (restricted
+# access)"), matched case-insensitively. Flagged, not dropped.
+RESTRICTED_ACCESS_PATTERNS = (
+    r"\b(restricted|limited|private|no public|controlled)[\s-]+access\b",
+    r"\baccess[\s-]+(restricted|limited|by permission|by appointment|only with)",
+    r"\b(by|with)[\s-]+permission\b",
+    r"\bpermission[\s-]+(only|required|needed)\b",
+    r"\bpermit[\s-]+(only|required|needed)\b",
+    r"\bprivate[\s-]+(property|land|road|residence)\b",
+    r"\bclosed[\s-]+to[\s-]+(the[\s-]+)?public\b",
+    r"\bno[\s-]+(public[\s-]+)?(access|entry|trespassing)\b",
+    r"\bnot[\s-]+open[\s-]+to[\s-]+(the[\s-]+)?public\b",
+    r"\bresidents[\s-]+only\b",
+)
+# eBird's stakeout hotspots, made for one rare bird: "stakeout Snowy Owl, ...".
+STAKEOUT_PATTERNS = (r"\bstake[\s-]?out\b",)
+
+
+def name_matches_sql(column: str, patterns: tuple[str, ...]) -> str:
+    """SQL that is true when `column` matches any of the regex patterns."""
+    joined = "|".join(f"({p})" for p in patterns).replace("'", "''")
+    return f"COALESCE(REGEXP_MATCHES({column}, '{joined}', 'i'), false)"
+
+
+def exotic_filter(exclude: tuple[str, ...] | list[str]) -> str:
+    """An `AND ...` clause dropping observations with these eBird exotic codes.
+    Native observations (no code) always pass."""
+    bad = [c for c in exclude if c not in EXOTIC_CODES]
+    if bad:
+        raise ValueError(f"Unknown exotic codes {bad}; expected some of {EXOTIC_CODES}")
+    if not exclude:
+        return ""
+    codes = ", ".join(f"'{c}'" for c in exclude)
+    return f"AND (exotic_code IS NULL OR exotic_code NOT IN ({codes}))"
+
+
+def windows_sql(latest_year: int) -> str:
+    """A (window_years, first_year) relation: one row per window."""
+    rows = ", ".join([f"({ALL_YEARS}, 0)"] + [f"({w}, {latest_year - w + 1})"
+                                              for w in RECENT_WINDOWS])
+    return f"(SELECT * FROM (VALUES {rows}) t(window_years, first_year))"
+
+
+# Synthetic hotspot mapping rows (see synthetic_hotspots.py): personal
+# locations to fold into a hotspot, real or synthetic. An empty relation of the
+# same shape when there is no mapping.
+EMPTY_SYNTHETIC_MEMBERS_SQL = """
+    SELECT NULL::BIGINT AS member_locality_id, NULL::BIGINT AS target_locality_id,
+        NULL::VARCHAR AS target_locality, NULL::FLOAT AS target_latitude,
+        NULL::FLOAT AS target_longitude, NULL::BOOLEAN AS synthetic
+    WHERE false
+"""
 
 # eBird bar charts split each month into four "weeks": days 1-7, 8-14, 15-21
 # and 22 to the end of the month, so a year has 48 of them.
@@ -166,11 +253,17 @@ REGION_LEVELS = (
 
 
 def run_pipeline(region_code, input_path, combined_db_path,
-                 memory_limit="2GB", temp_dir="data/tmp"):
+                 memory_limit="2GB", temp_dir="data/tmp", latest_year=None,
+                 synthetic_members_path=None, exclude_exotic=()):
     """Process one region's observations and append them to the staging DB.
 
     Intermediate tables live in a per-region scratch DuckDB file; results are
-    inserted into `combined_db_path` via ATTACH.
+    inserted into `combined_db_path` via ATTACH. latest_year anchors the recent
+    windows (default: the latest year in this region's data, which is only
+    right for a single-region build). synthetic_members_path is a Parquet file
+    from synthetic_hotspots.py mapping personal locations to hotspots.
+    exclude_exotic lists eBird exotic codes whose observations are dropped
+    (X escapee, P provisional, N naturalized).
 
     Returns {"hotspots": int, "wilson_rows": int} on success.
     """
@@ -185,7 +278,10 @@ def run_pipeline(region_code, input_path, combined_db_path,
     configure(con, memory_limit, temp_dir)
 
     try:
-        build_region_tables(con, _source_sql(input_path))
+        members_sql = (f"SELECT * FROM read_parquet('{synthetic_members_path}')"
+                       if synthetic_members_path else None)
+        build_region_tables(con, _source_sql(input_path), latest_year, members_sql,
+                            exclude_exotic)
         stats = _insert_into_combined(con, combined_db_path)
     finally:
         con.close()
@@ -195,8 +291,11 @@ def run_pipeline(region_code, input_path, combined_db_path,
     return stats
 
 
-def build_region_tables(con, source_sql: str) -> None:
-    """Build `hotspots` and `region_counts` in `con` from an observation source."""
+def build_region_tables(con, source_sql: str, latest_year: int | None = None,
+                        synthetic_members_sql: str | None = None,
+                        exclude_exotic: tuple[str, ...] | list[str] = ()) -> None:
+    """Build `hotspots`, `region_counts` and the region frequency tables in
+    `con` from an observation source."""
 
     # Step 1: materialize the region's observations, every locality type.
     # Members of a group checklist (observers birding together, each with
@@ -210,24 +309,69 @@ def build_region_tables(con, source_sql: str) -> None:
         common_name, country, country_code, state, state_code, county, county_code,
         locality, locality_type, locality_id, latitude, longitude, observation_date,
         CASE WHEN group_id IS NOT NULL THEN -group_id ELSE sampling_id END
-            AS checklist_id
+            AS checklist_id,
+        sampling_id, protocol, start_time, duration_minutes, distance_km, number_observers
     FROM ({source_sql})
-    WHERE observation_date IS NOT NULL
+    WHERE observation_date IS NOT NULL {exotic_filter(exclude_exotic)}
     ;
     """)
+    if latest_year is None:
+        row = con.execute("SELECT MAX(YEAR(observation_date)) FROM observations").fetchone()
+        latest_year = row[0] if row and row[0] is not None else 0
+    windows = windows_sql(latest_year)
 
-    build_region_frequency_tables(con)
+    build_region_frequency_tables(con, windows)
 
-    # Hotspot tables use hotspot checklists only.
-    con.execute("""--sql
+    # Hotspot tables use hotspot checklists, plus personal-location checklists
+    # that the synthetic hotspot stage folded into a hotspot: a synthetic one
+    # (a cluster of personal locations), or a real one nearby (a merge). Such
+    # rows take their target's id, name and position.
+    con.execute(f"""--sql
     CREATE OR REPLACE TABLE sightings AS
     SELECT
-        common_name, country, state, state_code, county, locality,
-        locality_id, latitude, longitude, observation_date, checklist_id
-    FROM observations
-    WHERE locality_type = 'H' AND locality_id IS NOT NULL
+        o.common_name, o.country, o.state, o.state_code, o.county,
+        COALESCE(m.target_locality, o.locality) AS locality,
+        COALESCE(m.target_locality_id, o.locality_id) AS locality_id,
+        COALESCE(m.target_latitude, o.latitude) AS latitude,
+        COALESCE(m.target_longitude, o.longitude) AS longitude,
+        o.observation_date, o.checklist_id,
+        COALESCE(m.synthetic, false) AS synthetic, o.sampling_id,
+        o.protocol, o.start_time, o.duration_minutes, o.distance_km, o.number_observers
+    FROM observations o
+    LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
+        ON o.locality_type <> 'H' AND o.locality_id = m.member_locality_id
+    WHERE o.locality_id IS NOT NULL
+        AND (o.locality_type = 'H' OR m.target_locality_id IS NOT NULL)
     ;
     DROP TABLE observations;
+    """)
+
+    # One row per hotspot checklist with its effort (start time, duration,
+    # distance, protocol, party size), kept for hotspot insight histograms.
+    # Raw rows rather than pre-binned counts, so the bins can be chosen later
+    # without rebuilding. A group checklist keeps its first member's effort.
+    con.execute("""--sql
+    CREATE OR REPLACE TABLE hotspot_checklists AS
+    WITH effort AS (
+        SELECT locality_id, checklist_id,
+            ARG_MIN({
+                'observation_date': observation_date, 'start_time': start_time,
+                'duration_minutes': duration_minutes, 'distance_km': distance_km,
+                'protocol': protocol, 'number_observers': number_observers
+            }, sampling_id) AS e
+        FROM sightings
+        GROUP BY locality_id, checklist_id
+    )
+    SELECT
+        locality_id,
+        e.observation_date AS observation_date,
+        (HOUR(e.start_time) * 60 + MINUTE(e.start_time))::USMALLINT AS start_minute,
+        LEAST(e.duration_minutes, 65535)::USMALLINT AS duration_minutes,
+        e.distance_km::FLOAT AS distance_km,
+        e.protocol AS protocol,
+        LEAST(e.number_observers, 255)::UTINYINT AS number_observers
+    FROM effort
+    ;
     """)
 
     # Step 2: drop one-off vagrants - species seen at a hotspot in 2 or fewer
@@ -264,7 +408,8 @@ def build_region_tables(con, source_sql: str) -> None:
         ANY_VALUE(s.county) AS county,
         ANY_VALUE(s.state) AS state,
         ANY_VALUE(s.state_code) AS state_code,
-        ANY_VALUE(c.total_checklists) AS total_checklists
+        ANY_VALUE(c.total_checklists) AS total_checklists,
+        BOOL_OR(s.synthetic) AS synthetic
     FROM sightings s
     JOIN checklist_totals c USING (locality_id)
     GROUP BY s.locality_id
@@ -272,24 +417,33 @@ def build_region_tables(con, source_sql: str) -> None:
     DROP TABLE sightings;
     """)
 
-    # Step 4: rolling 7-day detection counts.
-    # Each per-day count is fanned out to the 7 target days whose window it
-    # falls in (wrapping across the year boundary) and summed - linear in the
-    # input, unlike a self-join on a day range. Output is limited to target
-    # days that had at least one checklist themselves.
+    # Step 4: rolling 7-day detection counts, for all years and each recent
+    # window. Each per-day count is fanned out to the 7 target days whose
+    # window it falls in (wrapping across the year boundary) and summed -
+    # linear in the input, unlike a self-join on a day range. Output is limited
+    # to target days that had at least one checklist themselves (in that
+    # window). The vagrant filter above looks at all years, so a species
+    # doesn't vanish from a recent window just for being rarer there.
     log.info("  Calculating rolling detection counts...")
     con.execute(f"""--sql
+    CREATE OR REPLACE TABLE sightings_windowed AS
+    SELECT s.locality_id, w.window_years, DAYOFYEAR(s.observation_date) AS doy,
+        s.common_name, s.checklist_id
+    FROM sightings_filtered s
+    JOIN {windows} w ON YEAR(s.observation_date) >= w.first_year
+    ;
+    DROP TABLE sightings_filtered;
+
     CREATE OR REPLACE TABLE region_counts AS
     WITH daily_checklists AS (
-        SELECT locality_id, DAYOFYEAR(observation_date) AS doy,
-            COUNT(DISTINCT checklist_id) AS c
-        FROM sightings_filtered
+        SELECT locality_id, window_years, doy, COUNT(DISTINCT checklist_id) AS c
+        FROM sightings_windowed
         GROUP BY ALL
     ),
     daily_detections AS (
-        SELECT locality_id, DAYOFYEAR(observation_date) AS doy, common_name,
+        SELECT locality_id, window_years, doy, common_name,
             COUNT(DISTINCT checklist_id) AS d
-        FROM sightings_filtered
+        FROM sightings_windowed
         GROUP BY ALL
     ),
     offsets AS (
@@ -297,14 +451,14 @@ def build_region_tables(con, source_sql: str) -> None:
         FROM range(-{ROLLING_HALF_WINDOW}, {ROLLING_HALF_WINDOW + 1})
     ),
     rolling_n AS (
-        SELECT c.locality_id,
+        SELECT c.locality_id, c.window_years,
             ((c.doy - 1 + o.off + {DAYS_IN_YEAR}) % {DAYS_IN_YEAR}) + 1 AS doy,
             SUM(c.c) AS n
         FROM daily_checklists c CROSS JOIN offsets o
         GROUP BY ALL
     ),
     rolling_k AS (
-        SELECT d.locality_id,
+        SELECT d.locality_id, d.window_years,
             ((d.doy - 1 + o.off + {DAYS_IN_YEAR}) % {DAYS_IN_YEAR}) + 1 AS doy,
             d.common_name,
             SUM(d.d) AS k
@@ -313,21 +467,23 @@ def build_region_tables(con, source_sql: str) -> None:
     )
     SELECT
         k.locality_id,
+        k.window_years::UTINYINT AS window_years,
         k.doy::USMALLINT AS day_of_year,
         k.common_name,
         k.k::UINTEGER AS k,
         n.n::UINTEGER AS n
     FROM rolling_k k
-    JOIN rolling_n n USING (locality_id, doy)
-    SEMI JOIN daily_checklists USING (locality_id, doy)
+    JOIN rolling_n n USING (locality_id, window_years, doy)
+    SEMI JOIN daily_checklists USING (locality_id, window_years, doy)
     ;
-    DROP TABLE sightings_filtered;
+    DROP TABLE sightings_windowed;
     """)
 
 
-def build_region_frequency_tables(con) -> None:
+def build_region_frequency_tables(con, windows: str) -> None:
     """Build `region_names`, `region_checklists` and `region_detections` in
-    `con` from its `observations` table.
+    `con` from its `observations` table, for each window in `windows` (see
+    windows_sql).
 
     Counts follow eBird's bar charts: n is the number of complete checklists in
     the region and week (all years together), k the number of those reporting
@@ -342,11 +498,15 @@ def build_region_frequency_tables(con) -> None:
     week = ebird_week_sql("observation_date")
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE checklist_detections AS
-    SELECT DISTINCT
-        checklist_id, {week}::UTINYINT AS week, common_name,
-        country_code, state_code, county_code
-    FROM observations
-    WHERE checklist_id IS NOT NULL
+    SELECT d.*, w.window_years::UTINYINT AS window_years
+    FROM (
+        SELECT DISTINCT
+            checklist_id, YEAR(observation_date) AS year, {week}::UTINYINT AS week,
+            common_name, country_code, state_code, county_code
+        FROM observations
+        WHERE checklist_id IS NOT NULL
+    ) d
+    JOIN {windows} w ON d.year >= w.first_year
     ;
     """)
 
@@ -359,13 +519,14 @@ def build_region_frequency_tables(con) -> None:
 
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE region_checklists AS
-    SELECT region_code, week, COUNT(DISTINCT checklist_id)::UINTEGER AS n
-    FROM ({unpivot("week, checklist_id")})
+    SELECT region_code, window_years, week, COUNT(DISTINCT checklist_id)::UINTEGER AS n
+    FROM ({unpivot("window_years, week, checklist_id")})
     GROUP BY ALL
     ;
     CREATE OR REPLACE TABLE region_detections AS
-    SELECT region_code, week, common_name, COUNT(DISTINCT checklist_id)::UINTEGER AS k
-    FROM ({unpivot("week, common_name, checklist_id")})
+    SELECT region_code, window_years, week, common_name,
+        COUNT(DISTINCT checklist_id)::UINTEGER AS k
+    FROM ({unpivot("window_years, week, common_name, checklist_id")})
     GROUP BY ALL
     ;
     DROP TABLE checklist_detections;
@@ -387,6 +548,24 @@ def build_region_frequency_tables(con) -> None:
     """)
 
 
+def apply_hotspot_flags(con) -> None:
+    """(Re)compute the hotspots table's name-based flags: restricted_access and
+    stakeout. The hotspot stage of the pipeline: it reads only the small
+    hotspots table, so new patterns apply in seconds with
+    `ebird_pipeline.py --hotspots-only`, without reprocessing observations."""
+    columns = {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'hotspots'"
+    ).fetchall()}
+    for column in ("restricted_access", "stakeout"):
+        if column not in columns:
+            con.execute(f"ALTER TABLE hotspots ADD COLUMN {column} BOOLEAN")
+    con.execute(f"""
+        UPDATE hotspots SET
+            restricted_access = {name_matches_sql("locality", RESTRICTED_ACCESS_PATTERNS)},
+            stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)}
+    """)
+
+
 def count_rows(con, table: str) -> int:
     """Row count for `table`. COUNT(*) always returns exactly one row."""
     row = con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
@@ -403,9 +582,9 @@ def _insert_into_combined(con, combined_db_path):
     # One transaction, so a crash can't leave some of a region's tables in
     # staging without the region being recorded as processed.
     con.execute("BEGIN TRANSACTION")
-    for table in ("hotspots", "region_counts", "region_names", "region_checklists",
-                  "region_detections"):
-        con.execute(f"INSERT INTO combined.{table} SELECT * FROM {table}")
+    for table in ("hotspots", "region_counts", "hotspot_checklists", "region_names",
+                  "region_checklists", "region_detections"):
+        con.execute(f"INSERT INTO combined.{table} BY NAME SELECT * FROM {table}")
     con.execute("COMMIT")
     stats = {
         "hotspots": count_rows(con, "hotspots"),
@@ -450,15 +629,25 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         FROM (SELECT DISTINCT common_name FROM stg.region_counts);
         """)
 
+        apply_hotspot_flags(con)
+
         log.info("  Writing sorted detection_counts (this may take a while)...")
         con.execute("PRAGMA enable_print_progress_bar;")
         con.execute("""--sql
         CREATE TABLE detection_counts AS
-        SELECT r.day_of_year, h.hotspot_idx, t.species_idx, r.k, r.n
+        SELECT r.day_of_year, h.hotspot_idx, t.species_idx, r.k, r.n, r.window_years
         FROM stg.region_counts r
         JOIN hotspots h USING (locality_id)
         JOIN taxa t USING (common_name)
-        ORDER BY r.day_of_year, h.hotspot_idx, t.species_idx;
+        ORDER BY r.window_years, r.day_of_year, h.hotspot_idx, t.species_idx;
+        """)
+
+        con.execute("""--sql
+        CREATE TABLE hotspot_checklists AS
+        SELECT h.hotspot_idx, c.* EXCLUDE (locality_id)
+        FROM stg.hotspot_checklists c
+        JOIN hotspots h USING (locality_id)
+        ORDER BY h.hotspot_idx, c.observation_date;
         """)
 
         staged = count_rows(con, "stg.region_counts")
@@ -480,20 +669,20 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         ORDER BY region_code;
 
         CREATE TABLE region_checklists AS
-        SELECT region_code, week, SUM(n)::UINTEGER AS n
+        SELECT region_code, window_years, week, SUM(n)::UINTEGER AS n
         FROM stg.region_checklists
         GROUP BY ALL
-        ORDER BY region_code, week;
+        ORDER BY region_code, window_years, week;
 
         CREATE TABLE region_detections AS
-        SELECT region_code, common_name, week, SUM(k)::UINTEGER AS k
+        SELECT region_code, window_years, common_name, week, SUM(k)::UINTEGER AS k
         FROM stg.region_detections
         GROUP BY ALL
-        ORDER BY region_code, common_name, week;
+        ORDER BY region_code, window_years, common_name, week;
         """)
         if count_rows(con, "region_checklists") == 0 and written > 0:
-            log.warning("  No region frequency rows: the staging DB predates the region "
-                        "tables. Re-run the pipeline from a fresh split to build them.")
+            log.warning("  No region frequency rows. If the staging DB predates the region "
+                        "tables, re-run the pipeline from a fresh split to build them.")
 
         con.execute("""--sql
         CREATE TABLE processed_regions AS SELECT * FROM stg.processed_regions;

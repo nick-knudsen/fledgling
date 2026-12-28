@@ -17,16 +17,18 @@ import pytest
 import ebird_pipeline as ep
 import frequency_data_pipeline as fdp
 import region_snapshots as rs
+import synthetic_hotspots as syn
 from hotspot_optimizer import load_probability_matrix
 
 # Real EBD files have ~50 columns and a trailing tab; include a few unused ones
 # so the reader has to project.
 EBD_COLUMNS = [
-    "GLOBAL UNIQUE IDENTIFIER", "CATEGORY", "COMMON NAME", "SCIENTIFIC NAME",
+    "GLOBAL UNIQUE IDENTIFIER", "CATEGORY", "COMMON NAME", "SCIENTIFIC NAME", "EXOTIC CODE",
     "OBSERVATION COUNT", "COUNTRY", "COUNTRY CODE", "STATE", "STATE CODE", "COUNTY",
     "COUNTY CODE", "LOCALITY", "LOCALITY ID", "LOCALITY TYPE", "LATITUDE", "LONGITUDE",
-    "OBSERVATION DATE", "SAMPLING EVENT IDENTIFIER", "ALL SPECIES REPORTED",
-    "GROUP IDENTIFIER", "SPECIES COMMENTS",
+    "OBSERVATION DATE", "TIME OBSERVATIONS STARTED", "OBSERVER ID", "SAMPLING EVENT IDENTIFIER",
+    "PROTOCOL NAME", "DURATION MINUTES", "EFFORT DISTANCE KM", "NUMBER OBSERVERS",
+    "ALL SPECIES REPORTED", "GROUP IDENTIFIER", "SPECIES COMMENTS",
 ]
 
 HOTSPOTS = {
@@ -36,7 +38,34 @@ HOTSPOTS = {
     103: ("United States", "US", "New Hampshire", "US-NH", "Grafton", "US-NH-009", 43.9, -71.8),
     201: ("Canada", "CA", "Ontario", "CA-ON", "Toronto", "CA-ON-TO", 43.7, -79.4),
 }
-SPECIES = ["American Robin", "Blue Jay", "Cedar Waxwing", "Snowy Owl"]
+SPECIES = ["American Robin", "Blue Jay", "Cedar Waxwing", "Snowy Owl", "Mute Swan",
+           "House Sparrow", "Upland Sandpiper"]
+LATEST_YEAR = 2026  # relOct-2026
+WINDOW_FIRST_YEAR = {0: 0, 10: LATEST_YEAR - 9, 5: LATEST_YEAR - 4}
+
+# Personal locations: (locality_id, name, lat, lon, observer, region from HOTSPOTS)
+GORE_ROAD = [  # 6 observers, most agreeing on a name: a synthetic hotspot
+    (5001, "Gore Rd, Highgate", 44.0500, -73.1000, 101, 102),
+    (5002, "Gore Road, Highgate", 44.0503, -73.1004, 102, 102),
+    (5003, "gore rd highgate", 44.0498, -73.0996, 103, 102),
+    (5004, "Gore Rd., Highgate", 44.0505, -73.1002, 104, 102),
+    (5005, "My yard", 44.0497, -73.1006, 105, 102),
+    (5006, "Spot", 44.0502, -73.0994, 106, 102),
+    (5007, "Gore Rd, Highgate (44.05, -73.10)", 44.0501, -73.0999, 101, 102),
+]
+FEW_OBSERVERS = [  # only 3 observers: dropped
+    (5101, "Spot A", 44.2000, -73.0000, 201, 102),
+    (5102, "Spot B", 44.2003, -73.0004, 202, 102),
+    (5103, "Spot C", 44.1998, -72.9996, 203, 102),
+    (5104, "Spot D", 44.2002, -73.0002, 201, 102),
+]
+NEAR_HOTSPOT_101 = [  # 5 observers ~200 m from hotspot 101, same birds: merged or kept
+    (5201, "Lake path", 44.5018, -73.2000, 301, 101),
+    (5202, "Lake path", 44.5021, -73.2004, 302, 101),
+    (5203, "Lake path", 44.5016, -73.1996, 303, 101),
+    (5204, "Lakeshore", 44.5020, -73.2002, 304, 101),
+    (5205, "Lake", 44.5019, -73.1998, 305, 101),
+]
 
 
 def _make_observations(seed=7):
@@ -46,24 +75,44 @@ def _make_observations(seed=7):
     sid = 1000
     gid = 1
 
-    def add_checklist(loc, day, species, group=None, complete="1", loc_type="H"):
+    def add_checklist(loc, day, species, group=None, complete="1", loc_type="H",
+                      place=None, observer=None):
+        """species: [(name, count)] or [(name, count, exotic_code)]."""
         nonlocal sid
         sid += 1
-        country, cc, state, sc, county, cnty, lat, lon = HOTSPOTS[loc]
-        for sp, count in species:
+        if place:
+            lid, locality, lat, lon, observer, region_loc = place
+            country, cc, state, sc, county, cnty, _, _ = HOTSPOTS[region_loc]
+            loc_type = "P"
+        else:
+            country, cc, state, sc, county, cnty, lat, lon = HOTSPOTS[loc]
+            lid, locality = loc, f"Hotspot {loc}"
+        traveling = rng.random() < 0.5
+        start = f"{rng.randint(5, 18):02d}:{rng.choice([0, 15, 30]):02d}:00"
+        effort = {
+            "TIME OBSERVATIONS STARTED": start,
+            "PROTOCOL NAME": "Traveling" if traveling else "Stationary",
+            "DURATION MINUTES": str(rng.randint(10, 240)),
+            "EFFORT DISTANCE KM": f"{rng.uniform(0.2, 5):.3f}" if traveling else "",
+            "NUMBER OBSERVERS": str(rng.randint(1, 3)),
+        }
+        observer = observer or rng.randint(1, 30)
+        for sp, count, *exotic in species:
             rows.append({
                 "GLOBAL UNIQUE IDENTIFIER": f"URN:{sid}:{sp}",
                 "CATEGORY": "spuh" if sp.endswith("sp.") else "species",
                 "COMMON NAME": sp, "SCIENTIFIC NAME": "x",
+                "EXOTIC CODE": exotic[0] if exotic else "",
                 "OBSERVATION COUNT": count, "COUNTRY": country, "COUNTRY CODE": cc,
                 "STATE": state, "STATE CODE": sc, "COUNTY": county, "COUNTY CODE": cnty,
-                "LOCALITY": f"Hotspot {loc}", "LOCALITY ID": f"L{loc}",
+                "LOCALITY": locality, "LOCALITY ID": f"L{lid}",
                 "LOCALITY TYPE": loc_type, "LATITUDE": str(lat), "LONGITUDE": str(lon),
-                "OBSERVATION DATE": day.isoformat(),
+                "OBSERVATION DATE": day.isoformat(), "OBSERVER ID": f"obsr{observer}",
                 "SAMPLING EVENT IDENTIFIER": f"S{sid}",
                 "ALL SPECIES REPORTED": complete,
                 "GROUP IDENTIFIER": f"G{group}" if group else "",
                 "SPECIES COMMENTS": "seen near the \"big\" oak",
+                **effort,
             })
 
     for loc in HOTSPOTS:
@@ -77,6 +126,9 @@ def _make_observations(seed=7):
                     seen = [(sp, str(rng.randint(1, 5))) for sp in SPECIES[:3]
                             if rng.random() < 0.6]
                     add_checklist(loc, day, seen or [("American Robin", "X")])
+            # An escapee and a naturalized species, every year.
+            add_checklist(loc, date(year, 6, 1), [("Mute Swan", "1", "X"),
+                                                  ("House Sparrow", "4", "N")])
         # Vagrant: Snowy Owl in only two distinct years at this hotspot.
         add_checklist(loc, date(2019, 1, 1), [("Snowy Owl", "1")])
         add_checklist(loc, date(2021, 1, 1), [("Snowy Owl", "1")])
@@ -89,6 +141,16 @@ def _make_observations(seed=7):
         add_checklist(loc, date(2022, 6, 1), [("Blue Jay", "1")], complete="0")
         add_checklist(loc, date(2022, 6, 1), [("Blue Jay", "1")], loc_type="P")
         add_checklist(loc, date(2022, 6, 1), [("Blue Jay", "0"), ("jay sp.", "1")])
+
+    for place in GORE_ROAD + FEW_OBSERVERS:
+        for year in range(2019, 2025):
+            add_checklist(None, date(year, 6, 10),
+                          [("Upland Sandpiper", "1"), ("American Robin", "2")], place=place)
+    for place in NEAR_HOTSPOT_101:
+        for year in range(2019, 2025):
+            add_checklist(None, date(year, 6, 1),
+                          [("American Robin", "1"), ("Blue Jay", "2"), ("Cedar Waxwing", "3")],
+                          place=place)
     return rows
 
 
@@ -99,64 +161,84 @@ def _write_ebd(path, rows):
             f.write("\t".join(r[c] for c in EBD_COLUMNS) + "\t\n")
 
 
-def _kept_observations(rows, hotspots_only):
-    """[(row, checklist_id)] passing the observation filters."""
+def _checklist_id(r):
+    gid = r["GROUP IDENTIFIER"]
+    return -int(gid[1:]) if gid else int(r["SAMPLING EVENT IDENTIFIER"][1:])
+
+
+def _kept_observations(rows, hotspots_only, mapping=None, exclude_exotic=("X",)):
+    """[(row, checklist_id, locality_id)] passing the observation filters. With
+    hotspots_only, personal locations count only where `mapping`
+    ({member_locality_id: target_locality_id}) folds them into a hotspot."""
+    mapping = mapping or {}
     kept = []
     for r in rows:
-        if ((hotspots_only and r["LOCALITY TYPE"] != "H") or r["ALL SPECIES REPORTED"] != "1"
-                or r["OBSERVATION COUNT"] == "0" or " sp." in r["COMMON NAME"]
+        if (r["ALL SPECIES REPORTED"] != "1" or r["OBSERVATION COUNT"] == "0"
+                or " sp." in r["COMMON NAME"] or r["EXOTIC CODE"] in exclude_exotic
                 or r["CATEGORY"] not in ("species", "issf", "form", "domestic")):
             continue
-        gid = r["GROUP IDENTIFIER"]
-        checklist = -int(gid[1:]) if gid else int(r["SAMPLING EVENT IDENTIFIER"][1:])
-        kept.append((r, checklist))
+        loc = int(r["LOCALITY ID"][1:])
+        if r["LOCALITY TYPE"] != "H":
+            if hotspots_only and loc not in mapping:
+                continue
+            loc = mapping.get(loc, loc)
+        kept.append((r, _checklist_id(r), loc))
     return kept
 
 
-def _reference_region_counts(rows):
-    """Brute-force ({(region_code, week): n}, {(region_code, week, common_name): k})
-    over complete checklists at any locality type, with no vagrant filter."""
+def _in_window(day, window):
+    return day.year >= WINDOW_FIRST_YEAR[window]
+
+
+def _reference_region_counts(rows, exclude_exotic=("X",)):
+    """Brute-force ({(region_code, window, week): n}, {(region_code, window, week,
+    common_name): k}) over complete checklists at any locality type, with no
+    vagrant filter."""
     checklists = defaultdict(set)
     detections = defaultdict(set)
-    for r, checklist in _kept_observations(rows, hotspots_only=False):
-        week = fdp.ebird_week(date.fromisoformat(r["OBSERVATION DATE"]))
-        for code in (r["COUNTRY CODE"], r["STATE CODE"], r["COUNTY CODE"]):
-            checklists[(code, week)].add(checklist)
-            detections[(code, week, r["COMMON NAME"])].add(checklist)
+    for r, checklist, _ in _kept_observations(rows, False, exclude_exotic=exclude_exotic):
+        day = date.fromisoformat(r["OBSERVATION DATE"])
+        week = fdp.ebird_week(day)
+        for window in WINDOW_FIRST_YEAR:
+            if not _in_window(day, window):
+                continue
+            for code in (r["COUNTRY CODE"], r["STATE CODE"], r["COUNTY CODE"]):
+                checklists[(code, window, week)].add(checklist)
+                detections[(code, window, week, r["COMMON NAME"])].add(checklist)
     return ({key: len(v) for key, v in checklists.items()},
             {key: len(v) for key, v in detections.items()})
 
 
-def _reference_counts(rows):
-    """Brute-force {(locality_id, day_of_year, common_name): (k, n)}."""
+def _reference_counts(rows, mapping=None, exclude_exotic=("X",)):
+    """Brute-force {(locality_id, window, day_of_year, common_name): (k, n)}."""
     obs = []
-    for r, checklist in _kept_observations(rows, hotspots_only=True):
-        loc = int(r["LOCALITY ID"][1:])
-        day = date.fromisoformat(r["OBSERVATION DATE"])
-        obs.append((loc, day, r["COMMON NAME"], checklist))
+    for r, checklist, loc in _kept_observations(rows, True, mapping, exclude_exotic):
+        obs.append((loc, date.fromisoformat(r["OBSERVATION DATE"]), r["COMMON NAME"], checklist))
 
     years = defaultdict(set)
     for loc, day, sp, _ in obs:
         years[(loc, sp)].add(day.year)
     obs = [o for o in obs if len(years[(o[0], o[2])]) > 2]
 
-    day_checklists = defaultdict(set)
-    day_detections = defaultdict(set)
-    for loc, day, sp, checklist in obs:
-        doy = day.timetuple().tm_yday
-        day_checklists[(loc, doy)].add(checklist)
-        day_detections[(loc, doy, sp)].add(checklist)
-
     def window(doy):
         return [((doy - 1 + off) % 366) + 1 for off in range(-3, 4)]
 
     expected = {}
-    for loc, t in day_checklists:
-        n = sum(len(day_checklists.get((loc, s), ())) for s in window(t))
-        for sp in SPECIES:
-            k = sum(len(day_detections.get((loc, s, sp), ())) for s in window(t))
-            if k:
-                expected[(loc, t, sp)] = (k, n)
+    for w in WINDOW_FIRST_YEAR:
+        day_checklists = defaultdict(set)
+        day_detections = defaultdict(set)
+        for loc, day, sp, checklist in obs:
+            if not _in_window(day, w):
+                continue
+            doy = day.timetuple().tm_yday
+            day_checklists[(loc, doy)].add(checklist)
+            day_detections[(loc, doy, sp)].add(checklist)
+        for loc, t in day_checklists:
+            n = sum(len(day_checklists.get((loc, s), ())) for s in window(t))
+            for sp in SPECIES:
+                k = sum(len(day_detections.get((loc, s, sp), ())) for s in window(t))
+                if k:
+                    expected[(loc, w, t, sp)] = (k, n)
     return expected
 
 
@@ -174,6 +256,8 @@ def pipeline_env(tmp_path, monkeypatch):
         "COMBINED_LIVE": data / "combined.duckdb",
         "COMBINED_OLD": data / "combined_old.duckdb",
         "FAILED_LOG": data / "failed_regions.txt",
+        "SYNTHETIC_DIR": data / "synthetic",
+        "SYNTHETIC_DONE_MARKER": data / "synthetic" / "_SUCCESS",
     }
     for name, value in paths.items():
         monkeypatch.setattr(ep, name, value)
@@ -185,15 +269,27 @@ def pipeline_env(tmp_path, monkeypatch):
     return paths, world, rows
 
 
-def _run(paths, world, max_rows):
+def _run(paths, world, max_rows, synthetic_rule=None, exclude_exotic=("X",)):
+    """Run the world pipeline. Returns the synthetic mapping {member: target}."""
     regions = ep.split_world_file(world, "1GB")
     ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
-    _, failed = ep.process_regions(regions, "1GB", max_rows)
+    options = {"latest_year": LATEST_YEAR, "exclude_exotic": exclude_exotic}
+    mapping = {}
+    if synthetic_rule:
+        ep.build_synthetic_stage(syn.SyntheticConfig(overlap_rule=synthetic_rule, workers=1),
+                                 None, "1GB")
+        members = paths["SYNTHETIC_DIR"] / "members.parquet"
+        options["synthetic_members_path"] = str(members)
+        mapping = dict(duckdb.connect().execute(
+            f"SELECT member_locality_id, target_locality_id FROM read_parquet('{members}')"
+        ).fetchall())
+    _, failed = ep.process_regions(regions, "1GB", max_rows, options=options)
     assert failed == []
     fdp.finalize_database(
         paths["COMBINED_STAGING"], paths["COMBINED_NEW"], "1GB", str(paths["TEMP_DIR"]),
         dataset_info={"release": "relOct-2026"},
     )
+    return mapping
 
 
 @pytest.mark.parametrize("max_rows", [10_000_000, 1], ids=["whole-country", "subdivided"])
@@ -204,9 +300,9 @@ def test_pipeline_matches_reference(pipeline_env, max_rows):
 
     con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
     actual = {
-        (loc, doy, sp): (k, n)
-        for loc, doy, sp, k, n in con.execute("""
-            SELECT h.locality_id, d.day_of_year, t.common_name, d.k, d.n
+        (loc, w, doy, sp): (k, n)
+        for loc, w, doy, sp, k, n in con.execute("""
+            SELECT h.locality_id, d.window_years, d.day_of_year, t.common_name, d.k, d.n
             FROM detection_counts d
             JOIN hotspots h USING (hotspot_idx)
             JOIN taxa t USING (species_idx)
@@ -236,10 +332,11 @@ def test_region_tables_match_reference(pipeline_env, max_rows):
     expected_n, expected_k = _reference_region_counts(rows)
 
     con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
-    actual_n = {(code, week): n for code, week, n in con.execute(
-        "SELECT region_code, week, n FROM region_checklists").fetchall()}
-    actual_k = {(code, week, sp): k for code, week, sp, k in con.execute(
-        "SELECT region_code, week, common_name, k FROM region_detections").fetchall()}
+    actual_n = {(code, w, week): n for code, w, week, n in con.execute(
+        "SELECT region_code, window_years, week, n FROM region_checklists").fetchall()}
+    actual_k = {(code, w, week, sp): k for code, w, week, sp, k in con.execute(
+        "SELECT region_code, window_years, week, common_name, k FROM region_detections"
+    ).fetchall()}
     regions = con.execute(
         "SELECT region_code, level, name, parent_code FROM regions ORDER BY 1").fetchall()
     con.close()
@@ -266,17 +363,21 @@ def test_region_tables_count_personal_locations_and_vagrants(pipeline_env):
     # Snowy Owl is a vagrant at every hotspot, but the region tables keep it.
     assert con.execute(
         "SELECT SUM(k) FROM region_detections WHERE region_code = 'US-VT-007' "
-        "AND common_name = 'Snowy Owl'").fetchone() == (2,)
+        "AND common_name = 'Snowy Owl' AND window_years = 0").fetchone() == (2,)
     # Each hotspot has one personal-location checklist on Jun 1 2022 (week 21),
     # which the hotspot tables drop and the region tables count.
     region_n = con.execute(
-        "SELECT n FROM region_checklists WHERE region_code = 'US-VT-007' AND week = 21"
+        "SELECT n FROM region_checklists WHERE region_code = 'US-VT-007' AND week = 21 "
+        "AND window_years = 0"
     ).fetchone()
     con.close()
-    hotspot_only = {checklist for r, checklist in _kept_observations(rows, hotspots_only=True)
-                    if r["COUNTY CODE"] == "US-VT-007"
-                    and fdp.ebird_week(date.fromisoformat(r["OBSERVATION DATE"])) == 21}
-    assert region_n == (len(hotspot_only) + 1,)
+    in_week = [(r, checklist) for r, checklist, _ in _kept_observations(rows, False)
+               if r["COUNTY CODE"] == "US-VT-007"
+               and fdp.ebird_week(date.fromisoformat(r["OBSERVATION DATE"])) == 21]
+    hotspot_only = {c for r, c in in_week if r["LOCALITY TYPE"] == "H"}
+    personal = {c for r, c in in_week if r["LOCALITY TYPE"] == "P"}
+    assert personal
+    assert region_n == (len(hotspot_only) + len(personal),)
 
 
 def test_snapshot_from_pipeline_output_matches_reference(pipeline_env, tmp_path):
@@ -293,15 +394,15 @@ def test_snapshot_from_pipeline_output_matches_reference(pipeline_env, tmp_path)
     manifest = rs.export_all(paths["COMBINED_NEW"], tmp_path / "snapshots")
     expected_n, expected_k = _reference_region_counts(rows)
     lite = sqlite3.connect(manifest.parent / "US-VT.sqlite")
-    actual = {(code, sp): list(blob) for code, sp, blob in
-              lite.execute("SELECT region_code, species_code, weekly FROM frequency")}
+    actual = {(code, w, sp): list(blob) for code, w, sp, blob in lite.execute(
+        "SELECT region_code, window_years, species_code, weekly FROM frequency")}
     lite.close()
 
-    expected: dict[tuple[str, str], list[int]] = {}
-    for (code, week, sp), k in expected_k.items():
+    expected: dict[tuple[str, int, str], list[int]] = {}
+    for (code, w, week, sp), k in expected_k.items():
         if code.startswith("US-VT"):
-            weekly = expected.setdefault((code, codes[sp]), [0] * 48)
-            weekly[week - 1] = rs.encode_frequency(k, expected_n[(code, week)])
+            weekly = expected.setdefault((code, w, codes[sp]), [0] * 48)
+            weekly[week - 1] = rs.encode_frequency(k, expected_n[(code, w, week)])
     assert actual == expected
 
 
@@ -342,18 +443,21 @@ def test_pipeline_output_layout(pipeline_env):
     assert con.execute("SELECT COUNT(*) FROM taxa WHERE common_name = 'Snowy Owl'").fetchone() == (
         0,
     )
-    # Filtered rows never reach the output.
+    # Filtered rows never reach the output: escapee Mute Swans are dropped,
+    # naturalized House Sparrows kept, personal locations left out.
     names = {r[0] for r in con.execute("SELECT common_name FROM taxa").fetchall()}
-    assert names == {"American Robin", "Blue Jay", "Cedar Waxwing"}
+    assert names == {"American Robin", "Blue Jay", "Cedar Waxwing", "House Sparrow"}
 
     # hotspot_idx follows geographic order (country, state, county, ...).
     ordered = [r[0] for r in con.execute(
         "SELECT locality_id FROM hotspots ORDER BY hotspot_idx").fetchall()]
     assert ordered == [201, 103, 102, 101]  # Canada; then US: NH, VT-Addison, VT-Chittenden
 
-    # Physically sorted by (day_of_year, hotspot_idx) for zone-map pruning.
-    keys = con.execute("SELECT day_of_year, hotspot_idx FROM detection_counts").fetchall()
+    # Physically sorted by (window_years, day_of_year, hotspot_idx) for zone-map pruning.
+    keys = con.execute(
+        "SELECT window_years, day_of_year, hotspot_idx FROM detection_counts").fetchall()
     assert keys == sorted(keys)
+    assert {k[0] for k in keys} == {0, 5, 10}
 
     # The serving DB answers optimizer queries.
     hotspot_info, prob_matrix, species_list = load_probability_matrix(
@@ -362,7 +466,118 @@ def test_pipeline_output_layout(pipeline_env):
     assert set(hotspot_info["locality_id"]) <= {101, 102}
     assert "Cedar Waxwing" not in species_list
     assert prob_matrix.shape[0] > 0 and (prob_matrix > 0).any()
+    _, recent_matrix, _ = load_probability_matrix(
+        con, days_of_year=[153], life_list_names=["Cedar Waxwing"], states=["Vermont"],
+        recent_years=5,
+    )
+    assert recent_matrix.shape[0] > 0
     con.close()
+
+
+def test_exotic_filter_is_a_setting(pipeline_env):
+    paths, world, rows = pipeline_env
+    _run(paths, world, 10_000_000, exclude_exotic=())
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    names = {r[0] for r in con.execute("SELECT common_name FROM taxa").fetchall()}
+    region_names = {r[0] for r in con.execute(
+        "SELECT DISTINCT common_name FROM region_detections").fetchall()}
+    con.close()
+    assert "Mute Swan" in names and "Mute Swan" in region_names
+    with pytest.raises(ValueError, match="Q"):
+        fdp.exotic_filter(("Q",))
+
+
+def test_hotspot_checklists_keep_effort(pipeline_env):
+    paths, world, rows = pipeline_env
+    _run(paths, world, 10_000_000)
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    counts = dict(con.execute("""
+        SELECT h.locality_id, COUNT(*) FROM hotspot_checklists c
+        JOIN hotspots h USING (hotspot_idx) GROUP BY 1
+    """).fetchall())
+    row = con.execute("""
+        SELECT start_minute, duration_minutes, distance_km, protocol, number_observers
+        FROM hotspot_checklists WHERE protocol = 'Traveling' LIMIT 1
+    """).fetchone()
+    stationary_distance = con.execute(
+        "SELECT COUNT(*) FROM hotspot_checklists WHERE protocol = 'Stationary' "
+        "AND distance_km IS NOT NULL").fetchone()
+    con.close()
+
+    expected = defaultdict(set)
+    for _, checklist, loc in _kept_observations(rows, True):
+        expected[loc].add(checklist)
+    assert counts == {loc: len(c) for loc, c in expected.items()}
+    assert row is not None
+    start, duration, distance, _, observers = row
+    assert 5 * 60 <= start <= 18 * 60 + 30 and 10 <= duration <= 240
+    assert 0.2 <= distance <= 5 and 1 <= observers <= 3
+    assert stationary_distance == (0,)
+
+
+def test_hotspot_name_flags():
+    con = duckdb.connect()
+
+    def flags(name):
+        return con.execute(
+            f"SELECT {fdp.name_matches_sql('x', fdp.RESTRICTED_ACCESS_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.STAKEOUT_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
+            [name]).fetchone()
+
+    assert flags("Smith Farm (restricted access)") == (True, False)
+    assert flags("Marsh--LIMITED ACCESS") == (True, False)
+    assert flags("Pond (private property, by permission only)") == (True, False)
+    assert flags("stakeout Snowy Owl, Burlington") == (False, True)
+    assert flags("Public Access Point") == (False, False)
+    assert flags("Limited Brook Park") == (False, False)
+    assert flags(None) == (False, False)
+
+
+@pytest.mark.parametrize("rule", ["keep", "merge"])
+def test_synthetic_hotspots_join_the_hotspot_tables(pipeline_env, rule):
+    paths, world, rows = pipeline_env
+    mapping = _run(paths, world, 1, synthetic_rule=rule)  # subdivided down to counties
+    gore_ids = {p[0] for p in GORE_ROAD}
+    near_ids = {p[0] for p in NEAR_HOTSPOT_101}
+    gore = {mapping.get(i) for i in gore_ids}
+    assert len(gore) == 1 and next(iter(gore)) == -min(gore_ids)
+    assert not {p[0] for p in FEW_OBSERVERS} & set(mapping)
+    near = {mapping.get(i) for i in near_ids}
+    # Hotspot 101's own stray personal-location checklist (LOCALITY ID L101,
+    # type P) sits inside this cluster too, so it gives the cluster its id.
+    near_id = -min(near_ids | {101})
+    assert near == ({101} if rule == "merge" else {near_id})
+
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    actual = {
+        (loc, w, doy, sp): (k, n)
+        for loc, w, doy, sp, k, n in con.execute("""
+            SELECT h.locality_id, d.window_years, d.day_of_year, t.common_name, d.k, d.n
+            FROM detection_counts d JOIN hotspots h USING (hotspot_idx)
+            JOIN taxa t USING (species_idx)
+        """).fetchall()
+    }
+    synthetic = con.execute(
+        "SELECT locality_id, locality, synthetic FROM hotspots WHERE locality_id < 0 "
+        "ORDER BY 1").fetchall()
+    real_101 = con.execute(
+        "SELECT locality, synthetic FROM hotspots WHERE locality_id = 101").fetchone()
+    con.close()
+    assert actual == _reference_counts(rows, mapping)
+    expected_synthetic = [(-min(gore_ids), "Gore Rd, Highgate", True)]
+    if rule == "keep":
+        expected_synthetic.insert(0, (near_id, "Lake path", True))
+    assert synthetic == sorted(expected_synthetic)
+    assert real_101 == ("Hotspot 101", False)  # a merge keeps the hotspot's own name
+
+
+def test_synthetic_stage_must_run_before_regions(pipeline_env):
+    paths, world, _ = pipeline_env
+    regions = ep.split_world_file(world, "1GB")
+    ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
+    ep.process_regions(regions[:1], "1GB", 10_000_000, options={"latest_year": LATEST_YEAR})
+    with pytest.raises(SystemExit, match="no-synthetic"):
+        ep.build_synthetic_stage(syn.SyntheticConfig(workers=1), None, "1GB")
 
 
 def test_init_staging_refuses_other_release(pipeline_env):

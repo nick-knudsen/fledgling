@@ -34,6 +34,7 @@ from pathlib import Path
 import duckdb
 
 import frequency_data_pipeline as fdp
+import synthetic_hotspots as syn
 from fetch_taxonomy import fetch_taxonomy, load_api_key
 
 # ---------------------------------------------------------------------------
@@ -51,6 +52,8 @@ COMBINED_NEW = DATA_DIR / "combined_new.duckdb"
 COMBINED_LIVE = DATA_DIR / "combined.duckdb"
 COMBINED_OLD = DATA_DIR / "combined_old.duckdb"
 FAILED_LOG = DATA_DIR / "failed_regions.txt"
+SYNTHETIC_DIR = DATA_DIR / "synthetic"
+SYNTHETIC_DONE_MARKER = SYNTHETIC_DIR / "_SUCCESS"
 PIPELINE_LOG = DATA_DIR / "pipeline.log"
 
 DEFAULT_MEMORY_LIMIT = "2GB"
@@ -75,6 +78,9 @@ LARGE_PARTITION_ROWS = 20_000_000
 # LARGE_PARTITION_ROWS falls; only a speedup - a country missing from the list
 # still gets the LARGE_PARTITION_ROWS path, and a small one listed is harmless.
 LARGE_COUNTRIES = ("US", "CA", "AU", "GB", "IN", "ES")
+# Exotic codes dropped unless --exclude-exotic says otherwise. Empty until Nick
+# confirms the split (proposed: always drop X, keep N, P as a setting).
+DEFAULT_EXCLUDE_EXOTIC: tuple[str, ...] = ()
 
 log = logging.getLogger("ebird_pipeline")
 
@@ -255,6 +261,31 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_par
     shutil.rmtree(bucket_dir)
 
 
+def release_year(release):
+    """relOct-2026 -> 2026: the latest year in that release's data."""
+    return int(release[-4:])
+
+
+def build_synthetic_stage(config, geocode_url, memory_limit):
+    """Cluster personal locations across the whole split into synthetic
+    hotspots (see synthetic_hotspots.py). Runs before any region is processed,
+    because every region reads its mapping."""
+    if SYNTHETIC_DONE_MARKER.exists():
+        log.info(f"Synthetic hotspots already built in {SYNTHETIC_DIR}")
+        return
+    if get_processed_regions(COMBINED_STAGING):
+        raise SystemExit(
+            f"{COMBINED_STAGING} already has processed regions but {SYNTHETIC_DIR} is not "
+            "complete. Delete the staging DB to rebuild with synthetic hotspots, or pass "
+            "--no-synthetic.")
+    source = (f"SELECT * FROM read_parquet('{SPLIT_DIR}/*/*.parquet', "
+              "hive_partitioning = false)")
+    geocoder = syn.nominatim_geocoder(geocode_url) if geocode_url else None
+    syn.build_synthetic_hotspots(source, SYNTHETIC_DIR, config, geocoder,
+                                 memory_limit=memory_limit, temp_dir=str(TEMP_DIR))
+    SYNTHETIC_DONE_MARKER.touch()
+
+
 def check_split_columns(con, regions):
     """Stop with instructions if a completed split predates a column the
     pipeline needs (a split from before the region tables held hotspot rows
@@ -379,8 +410,11 @@ def record_success(db_path, region_code, stats):
 # Processing
 # ---------------------------------------------------------------------------
 
-def process_region(region_code, data_path, memory_limit):
-    """Run the frequency pipeline for one region. Returns stats or None."""
+def process_region(region_code, data_path, memory_limit, options=None):
+    """Run the frequency pipeline for one region. Returns stats or None.
+
+    options: extra run_pipeline arguments shared by every region (latest_year,
+    synthetic_members_path, exclude_exotic)."""
     try:
         stats = fdp.run_pipeline(
             region_code=region_code,
@@ -388,6 +422,7 @@ def process_region(region_code, data_path, memory_limit):
             combined_db_path=str(COMBINED_STAGING),
             memory_limit=memory_limit,
             temp_dir=str(TEMP_DIR),
+            **(options or {}),
         )
         return stats
     except Exception as e:
@@ -405,7 +440,7 @@ def log_failure(region_code, reason):
 SUBDIVISION_COLUMNS = ("state_code", "county_code")
 
 
-def process_regions(regions, memory_limit, max_rows, depth=0):
+def process_regions(regions, memory_limit, max_rows, depth=0, options=None):
     """Process [(code, partition_dir, rows)], subdividing oversized regions.
 
     Records each processed leaf region, skips ones already recorded (resume),
@@ -446,7 +481,8 @@ def process_regions(regions, memory_limit, max_rows, depth=0):
                 failed.append(code)
                 continue
             shutil.rmtree(path, ignore_errors=True)
-            sub_stats, sub_failed = process_regions(sub_regions, memory_limit, max_rows, depth + 1)
+            sub_stats, sub_failed = process_regions(sub_regions, memory_limit, max_rows,
+                                                    depth + 1, options)
             shutil.rmtree(sub_dir, ignore_errors=True)
             totals["hotspots"] += sub_stats["hotspots"]
             totals["wilson_rows"] += sub_stats["wilson_rows"]
@@ -454,7 +490,7 @@ def process_regions(regions, memory_limit, max_rows, depth=0):
             continue
 
         log.info(f"{prefix}: processing...")
-        stats = process_region(code, path, memory_limit)
+        stats = process_region(code, path, memory_limit, options)
         elapsed = time.time() - start
         if stats:
             record_success(COMBINED_STAGING, code, stats)
@@ -497,8 +533,9 @@ def check_taxonomy_coverage(db_path):
         log.info("All observed taxa found in the eBird taxonomy.")
 
 
-def finalize(release, memory_limit):
-    """Build combined_new.duckdb from staging, then add the current taxonomy."""
+def finalize(release, memory_limit, build_info=None):
+    """Build combined_new.duckdb from staging, then add the current taxonomy.
+    build_info is extra dataset_info (how the build was configured)."""
     if not COMBINED_STAGING.exists():
         log.error(f"{COMBINED_STAGING} does not exist; nothing to finalize.")
         sys.exit(1)
@@ -506,7 +543,7 @@ def finalize(release, memory_limit):
     start = time.time()
     fdp.finalize_database(
         COMBINED_STAGING, COMBINED_NEW, memory_limit=memory_limit, temp_dir=str(TEMP_DIR),
-        dataset_info={"release": release},
+        dataset_info={"release": release, **(build_info or {})},
     )
     log.info(f"Finalize took {(time.time() - start) / 60:.0f} minutes")
 
@@ -568,6 +605,10 @@ def main():
     parser.add_argument("--live-dir",
                         help="Directory holding the served combined.duckdb, for "
                              f"--swap-only (default: {DATA_DIR})")
+    parser.add_argument("--hotspots-only", metavar="DB", nargs="?", const=str(COMBINED_NEW),
+                        help="Only recompute hotspot flags (restricted access, stakeout) in "
+                             f"DB (default: {COMBINED_NEW}); stop the app first if DB is "
+                             "the one it serves")
     parser.add_argument("--finalize-only", "--sort-only", action="store_true",
                         help="Only rebuild combined_new.duckdb from the staging DB")
     parser.add_argument("--dry-run", action="store_true",
@@ -577,9 +618,25 @@ def main():
     parser.add_argument("--max-region-rows", type=int, default=DEFAULT_MAX_REGION_ROWS,
                         help="Subdivide regions with more observations than this "
                              f"(default: {DEFAULT_MAX_REGION_ROWS:,})")
+    parser.add_argument("--no-synthetic", action="store_true",
+                        help="Don't build synthetic hotspots from personal locations")
+    parser.add_argument("--overlap-rule", choices=syn.OVERLAP_RULES,
+                        default=syn.SyntheticConfig.overlap_rule,
+                        help="Synthetic clusters near a real hotspot: keep them separate, "
+                             "merge similar ones into it, or discard them "
+                             f"(default: {syn.SyntheticConfig.overlap_rule})")
+    parser.add_argument("--geocode-url",
+                        help="Nominatim-compatible /reverse URL for naming synthetic hotspots "
+                             "no typed name fits (default: name them by coordinates)")
+    parser.add_argument("--workers", type=int, default=syn.SyntheticConfig.workers,
+                        help="Processes for clustering synthetic hotspots")
+    parser.add_argument("--exclude-exotic", default=",".join(DEFAULT_EXCLUDE_EXOTIC),
+                        help="Comma-separated eBird exotic codes to drop (X escapee, "
+                             "P provisional, N naturalized); empty keeps all "
+                             f"(default: {','.join(DEFAULT_EXCLUDE_EXOTIC) or 'none'})")
     args = parser.parse_args()
 
-    if not args.swap_only:
+    if not args.swap_only and not args.hotspots_only:
         if not args.release:
             parser.error("--release is required (e.g. --release relOct-2026)")
         if not RELEASE_PATTERN.match(args.release):
@@ -600,6 +657,19 @@ def main():
 
     if args.swap_only:
         swap_databases(args.live_dir)
+        return
+
+    if args.hotspots_only:
+        con = duckdb.connect(args.hotspots_only)
+        try:
+            fdp.apply_hotspot_flags(con)
+            flagged = con.execute(
+                "SELECT COUNT(*) FILTER (WHERE restricted_access), "
+                "COUNT(*) FILTER (WHERE stakeout) FROM hotspots").fetchone() or (0, 0)
+        finally:
+            con.close()
+        log.info(f"Hotspot flags updated in {args.hotspots_only}: {flagged[0]:,} restricted "
+                 f"access, {flagged[1]:,} stakeouts")
         return
 
     if args.finalize_only:
@@ -632,6 +702,14 @@ def main():
         log.info(f"{world_file} is no longer needed; delete it to reclaim disk space.")
 
     init_staging_db(COMBINED_STAGING, release)
+    exclude_exotic = tuple(c.strip().upper() for c in args.exclude_exotic.split(",") if c.strip())
+    fdp.exotic_filter(exclude_exotic)  # validates the codes before hours of work
+    options = {"latest_year": release_year(release), "exclude_exotic": exclude_exotic}
+    if not args.no_synthetic:
+        build_synthetic_stage(
+            syn.SyntheticConfig(overlap_rule=args.overlap_rule, workers=args.workers),
+            args.geocode_url, memory_limit)
+        options["synthetic_members_path"] = str(SYNTHETIC_DIR / "members.parquet")
     already_done = get_processed_regions(COMBINED_STAGING)
     to_process = [r for r in regions if r[0] not in already_done]
     log.info(f"Already processed: {len(already_done)}")
@@ -646,7 +724,8 @@ def main():
 
     if to_process:
         total_start = time.time()
-        totals, failed = process_regions(to_process, memory_limit, args.max_region_rows)
+        totals, failed = process_regions(to_process, memory_limit, args.max_region_rows,
+                                         options=options)
         total_elapsed = time.time() - total_start
         log.info(f"\nProcessing complete in {int(total_elapsed // 60)}m "
                  f"{int(total_elapsed % 60)}s: {totals['hotspots']:,} hotspots, "
@@ -659,7 +738,12 @@ def main():
     else:
         log.info("All regions already processed.")
 
-    finalize(release, memory_limit)
+    finalize(release, memory_limit, {
+        "recent_windows": ",".join(str(w) for w in fdp.RECENT_WINDOWS),
+        "latest_year": str(release_year(release)),
+        "exclude_exotic": ",".join(exclude_exotic),
+        "synthetic_hotspots": "off" if args.no_synthetic else args.overlap_rule,
+    })
 
     log.info(f"\nNew database ready at {COMBINED_NEW}")
     log.info("To swap it in:")

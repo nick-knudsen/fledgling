@@ -220,8 +220,9 @@ def add_hotspot_counts(rng: random.Random, locality_id: int, hotspot: tuple) -> 
             k = min(n, round(n * rate * rng.uniform(0.85, 1.15)))
             if k:
                 last_day = min(first_day + 6, DAYS_IN_YEAR)
+                # All years only (window_years 0): the sample has no recent windows.
                 rows += [
-                    (locality_id, day, name, k, n) for day in range(first_day, last_day + 1)
+                    (locality_id, 0, day, name, k, n) for day in range(first_day, last_day + 1)
                 ]
     return rows
 
@@ -275,7 +276,7 @@ def build(out_dir: Path) -> Path:
         state_code, country, _ = REGIONS[state]
         hotspot_rows.append((
             locality_id, name, latitude, longitude, country, county, state, state_code,
-            checklists * 52,
+            checklists * 52, False,
         ))
         count_rows += add_hotspot_counts(rng, locality_id, hotspot)
 
@@ -293,7 +294,8 @@ def build(out_dir: Path) -> Path:
                 "CREATE TABLE processed_regions (region_code TEXT PRIMARY KEY, "
                 "processed_at TIMESTAMP, hotspot_count BIGINT, wilson_row_count BIGINT)"
             )
-            con.executemany("INSERT INTO hotspots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", hotspot_rows)
+            con.executemany(
+                "INSERT INTO hotspots VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", hotspot_rows)
             con.execute(f"COPY region_counts FROM '{counts_csv.as_posix()}' (HEADER false)")
         finally:
             con.close()

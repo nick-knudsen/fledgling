@@ -64,16 +64,18 @@ CREATE TABLE regions (
 
 CREATE TABLE checklists (
     region_code TEXT NOT NULL REFERENCES regions,
+    window_years INTEGER NOT NULL,
     week INTEGER NOT NULL CHECK (week BETWEEN 1 AND {WEEKS_PER_YEAR}),
     n INTEGER NOT NULL CHECK (n > 0),
-    PRIMARY KEY (region_code, week)
+    PRIMARY KEY (region_code, window_years, week)
 ) WITHOUT ROWID;
 
 CREATE TABLE frequency (
     region_code TEXT NOT NULL REFERENCES regions,
+    window_years INTEGER NOT NULL,
     species_code TEXT NOT NULL,
     weekly BLOB NOT NULL CHECK (length(weekly) = {WEEKS_PER_YEAR}),
-    PRIMARY KEY (region_code, species_code)
+    PRIMARY KEY (region_code, window_years, species_code)
 ) WITHOUT ROWID;
 """
 
@@ -106,29 +108,30 @@ def snapshot_regions(con, region_code: str) -> list[str]:
     return [region_code]
 
 
-def _frequency_rows(con, codes: list[str]) -> list[tuple[str, str, bytes]]:
-    """(region_code, species_code, 48-byte weekly frequency) for each species
-    seen in each region. Weeks without checklists or detections are 0."""
+def _frequency_rows(con, codes: list[str]) -> list[tuple[str, int, str, bytes]]:
+    """(region_code, window_years, species_code, 48-byte weekly frequency) for
+    each species seen in each region and window. Weeks without checklists or
+    detections are 0."""
     return con.execute(f"""--sql
         WITH encoded AS (
-            SELECT d.region_code, s.species_code, d.week,
+            SELECT d.region_code, d.window_years, s.species_code, d.week,
                 CASE WHEN d.k = 0 THEN 0
                      ELSE GREATEST(1, LEAST(255, FLOOR(255 * SQRT(d.k / c.n) + 0.5)))
                 END::UTINYINT AS q
             FROM region_detections d
-            JOIN region_checklists c USING (region_code, week)
+            JOIN region_checklists c USING (region_code, window_years, week)
             JOIN species s ON s.common_name = d.common_name AND s.category = 'species'
             WHERE d.region_code IN (SELECT UNNEST(?::VARCHAR[]))
         ),
-        seen AS (SELECT DISTINCT region_code, species_code FROM encoded),
+        seen AS (SELECT DISTINCT region_code, window_years, species_code FROM encoded),
         weeks AS (SELECT range::UTINYINT AS week FROM range(1, {WEEKS_PER_YEAR + 1}))
-        SELECT seen.region_code, seen.species_code,
+        SELECT seen.region_code, seen.window_years, seen.species_code,
             UNHEX(STRING_AGG(LPAD(HEX(COALESCE(e.q, 0)), 2, '0'), '' ORDER BY weeks.week))
         FROM seen
         CROSS JOIN weeks
-        LEFT JOIN encoded e USING (region_code, species_code, week)
+        LEFT JOIN encoded e USING (region_code, window_years, species_code, week)
         GROUP BY ALL
-        ORDER BY 1, 2
+        ORDER BY 1, 2, 3
     """, [codes]).fetchall()
 
 
@@ -152,9 +155,9 @@ def export_snapshot(con, region_code: str, out_path: Path, info: dict[str, str])
         "WHERE region_code IN (SELECT UNNEST(?::VARCHAR[])) ORDER BY region_code", [codes]
     ).fetchall()
     checklists = con.execute(
-        "SELECT region_code, week, n FROM region_checklists "
+        "SELECT region_code, window_years, week, n FROM region_checklists "
         "WHERE region_code IN (SELECT UNNEST(?::VARCHAR[])) AND n > 0 "
-        "ORDER BY region_code, week", [codes]
+        "ORDER BY region_code, window_years, week", [codes]
     ).fetchall()
     frequency = _frequency_rows(con, codes)
 
@@ -167,8 +170,8 @@ def export_snapshot(con, region_code: str, out_path: Path, info: dict[str, str])
         snapshot_info = {**info, "region_code": region_code}
         lite.executemany("INSERT INTO snapshot_info VALUES (?, ?)", sorted(snapshot_info.items()))
         lite.executemany("INSERT INTO regions VALUES (?, ?, ?, ?)", regions)
-        lite.executemany("INSERT INTO checklists VALUES (?, ?, ?)", checklists)
-        lite.executemany("INSERT INTO frequency VALUES (?, ?, ?)", frequency)
+        lite.executemany("INSERT INTO checklists VALUES (?, ?, ?, ?)", checklists)
+        lite.executemany("INSERT INTO frequency VALUES (?, ?, ?, ?)", frequency)
         lite.commit()
         lite.execute("VACUUM")
     finally:
@@ -185,7 +188,7 @@ def export_snapshot(con, region_code: str, out_path: Path, info: dict[str, str])
         "bytes": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
         "regions": len(regions),
-        "species": len({species for code, species, _ in frequency if code == region_code}),
+        "species": len({species for code, _, species, _ in frequency if code == region_code}),
     }
 
 
@@ -218,6 +221,8 @@ def export_all(db_path: str | Path, out_dir: str | Path,
             "frequency_encoding": FREQUENCY_ENCODING,
             "weeks": f"{WEEKS_PER_YEAR}: days 1-7, 8-14, 15-21 and 22-end of each month",
             "source": "eBird Basic Dataset, Cornell Lab of Ornithology",
+            "window_years": "0 = all years; 10 and 5 = only the latest that many years "
+                            f"(through {dataset.get('latest_year', 'the release year')})",
         }
 
         missing_names = unmatched_species(con)

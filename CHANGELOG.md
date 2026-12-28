@@ -9,6 +9,10 @@ Entries from before 1.0.0 are grouped by date only.
 
 ## Unreleased
 
+### Added
+- Search results can include unofficial spots: places where several birders log their own
+  locations, which aren't eBird hotspots. They're tagged "Unofficial".
+
 ### Internal
 - The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
   and detections (k) per country, state and county for each of eBird's 48 bar chart weeks, counted over every
@@ -18,6 +22,17 @@ Entries from before 1.0.0 are grouped by date only.
 - Each region's staging inserts run in one transaction.
 - New `region_snapshots.py` exports a versioned SQLite snapshot per state (with its counties) and per country, plus
   a `manifest.json`, for Birdbrain. See `docs/region-snapshots.md`.
+- Every count table also holds the latest 10 and 5 years (`window_years`). `/api/optimize` and `/api/hotspot-details`
+  take an optional `recent_years` (5 or 10), and return 422 for it on a database built before this.
+- Synthetic hotspots: a pipeline stage clusters personal-location checklists (HDBSCAN, per county) into hotspots with
+  their own counts, or merges them into a nearby hotspot, depending on `--overlap-rule`. `hotspots.synthetic` and the
+  API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.
+- `hotspot_checklists` keeps each hotspot checklist's date and effort for future insight histograms.
+- `--exclude-exotic` drops observations by eBird exotic code; the split now keeps that code.
+- `hotspots.restricted_access` and `hotspots.stakeout`, matched from hotspot names in a stage of their own
+  (`--hotspots-only` reruns it in seconds).
+- `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See
+  `docs/pipeline-stages.md`.
 
 ## 1.2.1 - 2026-12-27
 

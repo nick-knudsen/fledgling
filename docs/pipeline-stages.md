@@ -1,0 +1,105 @@
+# Pipeline stages
+
+`ebird_pipeline.py` runs these stages in order. Each one resumes, and the ones after the
+observation pass are cheap to rerun on their own.
+
+| stage | reads | writes | rerun alone |
+|---|---|---|---|
+| 1. Split | the world EBD file | `data/raw/split/` Parquet by country | delete the split |
+| 2. Synthetic hotspots | the split, personal locations only | `data/synthetic/` | delete `data/synthetic/` and the staging DB |
+| 3. Observations | each country (or state, or county) of the split | `data/combined_staging.duckdb` | (the long pass) |
+| 4. Finalize | staging | `data/combined_new.duckdb` | `--finalize-only` |
+| 5. Hotspot flags | the `hotspots` table | its `restricted_access` and `stakeout` columns | `--hotspots-only [DB]`, seconds |
+| 6. Snapshots | the serving DB's region tables | `data/region_snapshots/v1/` | `region_snapshots.py` |
+
+Stage 5 runs inside finalize too. Because it only reads hotspot names, new patterns apply with
+`--hotspots-only` without touching observations. It writes to the database it's given, so run it
+on `combined_new.duckdb` before the swap, or stop the app first if you point it at the live one.
+
+## What the split keeps
+
+Complete checklists only, at every locality type (hotspots and personal locations), with:
+species, exotic code, region codes and names, locality id, name, type and position, date, start
+time, observer, checklist and group ids, protocol, duration, distance and party size. An older
+split lacks some of these, and resuming from one stops with instructions to redo it.
+
+## Recent years
+
+Every count table (`detection_counts`, `region_checklists`, `region_detections`) holds each count
+for all years (`window_years = 0`) and for only the latest 10 and 5 years (10, 5). The windows end
+at the release's year: with relOct-2026, "5 years" is 2022 to 2026. The app filters on one window,
+so a query scans no more rows than before; the API's `recent_years` (5 or 10) picks the window.
+
+The alternative was per-period rows (e.g. 5-year bins) summed at query time. It allows any span,
+but every all-years query would then sum several rows per hotspot, species and day. Windows keep
+the default query as fast as today and offer exactly the two spans planned.
+
+The hotspot vagrant filter (a species seen at a hotspot in 2 or fewer years is dropped) looks at
+all years, so a species doesn't vanish from a recent window just for being rarer in it.
+
+## Exotic species
+
+`--exclude-exotic` drops observations with these eBird exotic codes everywhere (hotspot and
+region tables): X escapee, P provisional, N naturalized. The default is none yet. The proposal is
+`X` always and `P` as a choice, keeping naturalized species like House Sparrow. The code stays in
+the split, so the setting can change without a re-split.
+
+## Synthetic hotspots
+
+Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into synthetic hotspots:
+
+- One row per personal location (position, typed name, observers, checklists), clustered with
+  HDBSCAN on haversine distance, one county at a time, in a process pool (`--workers`).
+- Tiles are counties, not a grid: the observation pass works in county-sized pieces at the finest,
+  and a hotspot must live in one piece. So there is no overlap or stitching; a spot right on a
+  county line is split, and each side stands or falls on its own.
+- Coordinates are rounded to ~10 m first, so many pins on one spot count once. Clusters closer
+  than 250 m are merged, locations over 1.5 km from a cluster's median are trimmed, and a cluster
+  must have at least 5 distinct observers and a 90th-percentile radius of at most 1.5 km.
+- Name: the typed name at least 3 observers (and 40% of the cluster's) agree on, after
+  normalizing ("Gore Road" = "Gore Rd."). Names that look like a home ("my yard", "Mom's house")
+  or a street address are never used. Otherwise `--geocode-url`, a Nominatim-compatible
+  `/reverse` endpoint, gives "road or park, town"; without one the name is "Unnamed spot (lat,
+  lon)". The public Nominatim server doesn't allow bulk jobs, so a world build needs a
+  self-hosted server or a paid provider.
+- Overlap (`--overlap-rule`): each cluster is compared with the nearest real hotspot in its county
+  (distance, and Jaccard similarity of their species lists). `keep` (default for now) keeps every
+  cluster separate; `merge` folds a cluster within 1 km whose Jaccard is at least 0.5 into that
+  hotspot; `discard` drops clusters within 1 km. Open until the EDA.
+- A synthetic hotspot's `locality_id` is minus the smallest personal locality id in it: negative,
+  never an eBird id, and mostly stable between builds. `hotspots.synthetic` is true for them, the
+  API returns `synthetic` per hotspot, the result cards tag them "Unofficial", and the recent
+  sightings lookup skips them (they aren't on eBird).
+
+`data/synthetic/clusters.parquet` keeps every cluster with the numbers behind its outcome.
+
+## Hotspot insight data
+
+`hotspot_checklists` keeps one row per hotspot checklist (synthetic ones included): date, start
+minute, duration, distance, protocol and party size. Raw rows rather than histogram counts, so the
+histogram bins can be chosen later without a rebuild. A group checklist keeps its first member's
+effort.
+
+## Hotspot flags
+
+`restricted_access` and `stakeout` are matched case-insensitively against hotspot names. Patterns
+are in `frequency_data_pipeline.py` (`RESTRICTED_ACCESS_PATTERNS`, `STAKEOUT_PATTERNS`): things
+like "restricted access", "limited access", "private property", "by permission", "permit
+required", "closed to the public", "no trespassing", and "stakeout" or "stake-out". The flags are
+data only: nothing filters on them yet.
+
+## EDA on a state file
+
+Before the world build, run `scripts/synthetic_hotspots_eda.py` on a state's EBD download (it
+reads `.txt` or `.txt.gz` and converts it to Parquet once):
+
+```bash
+uv run --group pipeline python scripts/synthetic_hotspots_eda.py \
+    data/raw/ebd_US-VT_relNov-2026.txt.gz --out data/eda/US-VT --check-name gore
+```
+
+Its `report.md` has the synthetic hotspot numbers (distance to the nearest hotspot, Jaccard by
+distance, what each overlap rule would do, names, the most-birded clusters, and any `--check
+LAT,LON` or `--check-name` you ask for), every name each hotspot flag matches plus near misses to
+check, the rows the recent-years windows add for that state, and the file's columns (to spot an
+access or locality-feature column in a new release). `clusters.geojson` puts the clusters on a map.

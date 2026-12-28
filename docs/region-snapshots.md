@@ -13,8 +13,13 @@ downloads other regions when needed. This schema is the only thing the two apps 
 
 over every complete checklist at any locality type, hotspots and personal locations alike, which
 is how eBird's own bar charts count. Members of a group checklist count once. Spuhs, slashes and
-hybrids are left out; subspecies groups count toward their species. There is no vagrant filter:
+hybrids are left out; subspecies groups count toward their species. Observations with an exotic
+code chosen at build time (`--exclude-exotic`) are left out. There is no vagrant filter:
 a species reported once keeps its small frequency. Frequency is k / n.
+
+Each count exists three times, in `window_years`: 0 for all years, 10 and 5 for only the latest
+10 or 5 years of data (through the year of the eBird release, so with relOct-2026 the 5-year
+window is 2022-2026).
 
 Weeks follow eBird's bar charts: each month has four, days 1-7, 8-14, 15-21 and 22 to the end of
 the month, so week 1 is Jan 1-7 and week 48 is Dec 22-31.
@@ -45,20 +50,22 @@ CREATE TABLE regions (
 ) WITHOUT ROWID;
 CREATE TABLE checklists (
     region_code TEXT NOT NULL,
+    window_years INTEGER NOT NULL,         -- 0 all years, 10 or 5 the latest years
     week INTEGER NOT NULL,                 -- 1-48
     n INTEGER NOT NULL,                    -- complete checklists that week
-    PRIMARY KEY (region_code, week)
+    PRIMARY KEY (region_code, window_years, week)
 ) WITHOUT ROWID;
 CREATE TABLE frequency (
     region_code TEXT NOT NULL,
+    window_years INTEGER NOT NULL,
     species_code TEXT NOT NULL,            -- eBird species code, e.g. amerob
     weekly BLOB NOT NULL,                  -- 48 bytes, byte i is week i + 1
-    PRIMARY KEY (region_code, species_code)
+    PRIMARY KEY (region_code, window_years, species_code)
 ) WITHOUT ROWID;
 ```
 
 `snapshot_info` keys: `schema_version`, `region_code`, `ebd_release`, `built_at`,
-`frequency_encoding`, `weeks`, `source`.
+`frequency_encoding`, `weeks`, `source`, `window_years`.
 
 Storage is sparse: `frequency` has a row only for species reported in that region, and
 `checklists` has a row only for weeks with at least one checklist. A week missing from

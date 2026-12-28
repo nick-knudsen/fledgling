@@ -24,9 +24,11 @@ from pydantic import BaseModel, Field
 from drive_time import DriveTimeGraph, HotspotAccess, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
+    RecentDataUnavailable,
     date_range_to_days_of_year,
     load_probability_matrix,
     optimize_hotspots,
+    table_columns,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,6 +65,9 @@ def get_cursor() -> duckdb.DuckDBPyConnection:
         return _db.cursor()
 
 
+RecentYears = Literal[5, 10]
+
+
 class StateCounty(BaseModel):
     state: str
     county: str
@@ -86,6 +91,8 @@ class OptimizeRequest(BaseModel):
     target_species: list[str] | None = None
     exclude_locality_ids: list[int] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
+    # Only the last 5 or 10 years of data; None uses all years.
+    recent_years: RecentYears | None = None
     # False skips the eBird lookups, which can be slow. Fetch each hotspot's
     # sightings from /api/hotspots/{locality_id}/recent-species instead.
     include_recent: bool = True
@@ -102,8 +109,11 @@ _ebird_pool = ThreadPoolExecutor(max_workers=20, thread_name_prefix="ebird")
 def fetch_recent_species(locality_id: int) -> set[str] | None:
     """Fetch species recently observed at a hotspot from the eBird API.
 
-    Returns a set of common names, or None if the lookup failed.
+    Returns a set of common names, or None if the lookup failed. Synthetic
+    hotspots (negative ids) aren't on eBird, so they always return None.
     """
+    if locality_id < 0:
+        return None
     url = f"https://api.ebird.org/v2/data/obs/L{locality_id}/recent?back=30"
     req = Request(url, headers={"X-eBirdApiToken": EBIRD_API_KEY})
     try:
@@ -508,7 +518,10 @@ def run_optimization(req: OptimizeRequest):
             target_species=req.target_species,
             exclude_locality_ids=req.exclude_locality_ids,
             confidence=req.confidence,
+            recent_years=req.recent_years,
         )
+    except RecentDataUnavailable as e:
+        raise HTTPException(status_code=422, detail="Recent-years data isn't available yet.") from e
     except Exception as e:
         logger.exception("Optimization failed")
         raise HTTPException(
@@ -526,6 +539,7 @@ def run_optimization(req: OptimizeRequest):
             "longitude": h.longitude,
             "county": h.county,
             "state": h.state,
+            "synthetic": h.synthetic,
             "marginal_gain": round(h.marginal_gain, 2),
             "cumulative_expected": round(h.cumulative_expected, 2),
             "target_species": [
@@ -632,6 +646,7 @@ class HotspotDetailRequest(BaseModel):
     life_list: list[str] = []
     target_species: list[str] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
+    recent_years: RecentYears | None = None  # as in OptimizeRequest
     include_recent: bool = True  # as in OptimizeRequest
 
 
@@ -642,17 +657,23 @@ def get_hotspot_details(req: HotspotDetailRequest):
 
     con = get_cursor()
     try:
-        hotspot_info, prob_matrix, species_list = load_probability_matrix(
-            con, days_of_year, req.life_list,
-            locality_ids=[req.locality_id],
-            target_species=req.target_species,
-            confidence=req.confidence,
-        )
+        try:
+            hotspot_info, prob_matrix, species_list = load_probability_matrix(
+                con, days_of_year, req.life_list,
+                locality_ids=[req.locality_id],
+                target_species=req.target_species,
+                confidence=req.confidence,
+                recent_years=req.recent_years,
+            )
+        except RecentDataUnavailable as e:
+            raise HTTPException(
+                status_code=422, detail="Recent-years data isn't available yet.") from e
         basic_row = None
         if prob_matrix.size == 0:
+            synthetic = "synthetic" if "synthetic" in table_columns(con, "hotspots") else "false"
             basic_row = con.execute(
-                "SELECT locality_id, locality, latitude, longitude, county, state "
-                "FROM hotspots WHERE locality_id = ?",
+                "SELECT locality_id, locality, latitude, longitude, county, state, "
+                f"COALESCE({synthetic}, false) FROM hotspots WHERE locality_id = ?",
                 [req.locality_id],
             ).fetchone()
     finally:
@@ -669,6 +690,7 @@ def get_hotspot_details(req: HotspotDetailRequest):
             "longitude": basic_row[3],
             "county": basic_row[4],
             "state": basic_row[5],
+            "synthetic": bool(basic_row[6]),
             "target_species": [],
         }
 
@@ -687,6 +709,7 @@ def get_hotspot_details(req: HotspotDetailRequest):
         "longitude": float(row["longitude"]),
         "county": row["county"],
         "state": row["state"],
+        "synthetic": bool(row["synthetic"]),
         "target_species": target_species,
     }
 
