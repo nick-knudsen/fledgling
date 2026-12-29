@@ -7,6 +7,11 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Changed
+- When eBird can't be reached, recent sightings show a question mark emoji to match the check mark and X.
+
 ## 1.2.1 - 2026-12-27
 
 ### Fixed

@@ -2170,7 +2170,9 @@ function recentNote(h) {
 function recentIcon(h, sp) {
     if (sp.recently_observed) return "\u2705";
     if (h.recently_birded === false) return `<span class="recent-none">&ndash;</span>`;
-    if (h.recently_birded === null) return `<span class="recent-none">${loadingRecent.has(h.locality_id) ? "..." : "?"}</span>`;
+    if (h.recently_birded === null) {
+        return loadingRecent.has(h.locality_id) ? `<span class="recent-none">...</span>` : "\u2753";
+    }
     return "\u274C";
 }
 
