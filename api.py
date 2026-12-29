@@ -32,8 +32,8 @@ from hotspot_optimizer import (
 logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
-# FLEDGLING_DB points the app at another database, such as the synthetic one in
-# sample_data/ that run.sh uses.
+# FLEDGLING_DB points the app at another database. subnational1.csv is read from
+# the same folder.
 DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]

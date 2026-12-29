@@ -2,15 +2,18 @@ from datetime import date
 
 import numpy as np
 import pytest
-from conftest import TAXA, expected_matrix, wilson_lower_bound
+from conftest import TAXA, expected_matrix, expected_prob, wilson_lower_bound
 
+import hotspot_optimizer
 from hotspot_optimizer import (
     CONFIDENCE_LEVELS,
     confidence_to_z,
     date_range_to_days_of_year,
     greedy_optimize,
+    load_candidates,
     load_probability_matrix,
     optimize_hotspots,
+    picks_are_exact,
 )
 
 # --- date_range_to_days_of_year -------------------------------------------
@@ -279,3 +282,69 @@ def test_optimize_hotspots_no_data_returns_empty_result(sample_db_path):
     assert result.selected_hotspots == []
     assert result.total_expected_lifers == 0.0
     assert result.num_candidate_hotspots == 0
+
+
+# --- candidate limit ------------------------------------------------------
+# Hotspot A (loc 1) has the most checklists, so the old limit, which kept the
+# busiest hotspots before looking at species, would have kept it first.
+
+
+def test_candidate_limit_skips_hotspots_without_target_species(sample_con):
+    # Only B and C have Cedar Waxwing; A must not take the one slot.
+    cands = load_candidates(
+        sample_con, [100], [], target_species=["Cedar Waxwing"], max_hotspots=1
+    )
+    assert list(cands.hotspot_info["locality_id"]) == [2]
+    assert cands.num_qualifying == 2
+    assert cands.best_excluded_gain == pytest.approx(expected_prob(3, "Cedar Waxwing"))
+
+
+def test_candidate_limit_ranks_by_solo_gain_not_checklists(sample_con):
+    # With American Robin seen, B (Cedar Waxwing 8/10) beats A (Blue Jay 5/10)
+    # and C (Blue Jay 6/10 + Cedar Waxwing 2/10), despite fewer checklists.
+    cands = load_candidates(sample_con, [100], ["American Robin"], max_hotspots=1)
+    assert list(cands.hotspot_info["locality_id"]) == [2]
+    assert cands.num_qualifying == 3
+    assert cands.best_excluded_gain == pytest.approx(
+        expected_prob(3, "Blue Jay") + expected_prob(3, "Cedar Waxwing")
+    )
+
+
+def test_candidate_limit_not_hit_reports_nothing_excluded(sample_con):
+    cands = load_candidates(sample_con, [100], [], max_hotspots=10)
+    assert cands.num_qualifying == 3
+    assert cands.best_excluded_gain is None
+
+
+def test_picks_are_exact():
+    assert picks_are_exact([2.0, 1.0], 2, None)
+    assert picks_are_exact([2.0, 1.0], 2, 1.0)
+    assert not picks_are_exact([2.0, 1.0], 2, 1.5)
+    assert not picks_are_exact([2.0], 2, 0.5)  # ran out of candidates
+
+
+def test_optimize_hotspots_widens_limit_to_match_unlimited(sample_db_path, monkeypatch):
+    unlimited = optimize_hotspots(
+        sample_db_path, [], date(2023, 4, 10), date(2023, 4, 10), k=3
+    )
+    monkeypatch.setattr(hotspot_optimizer, "MAX_HOTSPOTS", 1)
+    monkeypatch.setattr(hotspot_optimizer, "MAX_HOTSPOTS_EXPANDED", 3)
+    limited = optimize_hotspots(
+        sample_db_path, [], date(2023, 4, 10), date(2023, 4, 10), k=3
+    )
+    assert [h.locality_id for h in limited.selected_hotspots] == [
+        h.locality_id for h in unlimited.selected_hotspots
+    ]
+    assert limited.picks_exact
+    assert limited.num_qualifying_hotspots == 3
+
+
+def test_optimize_hotspots_flags_inexact_picks(sample_db_path, monkeypatch):
+    monkeypatch.setattr(hotspot_optimizer, "MAX_HOTSPOTS", 1)
+    monkeypatch.setattr(hotspot_optimizer, "MAX_HOTSPOTS_EXPANDED", 2)
+    result = optimize_hotspots(
+        sample_db_path, [], date(2023, 4, 10), date(2023, 4, 10), k=3
+    )
+    assert not result.picks_exact
+    assert result.has_more
+    assert result.num_qualifying_hotspots == 3
