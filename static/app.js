@@ -2157,7 +2157,7 @@ function showRecentSightings(localityId) {
 
 function recentNote(h) {
     if (h.target_species.length === 0) return "";
-    if (h.recently_birded === false) return "No eBird sightings here in the last 30 days.";
+    if (h.recently_birded === false) return "No eBird checklists here in the last 30 days.";
     if (h.recently_birded !== null) return "";
     return loadingRecent.has(h.locality_id)
         ? "Loading recent sightings from eBird..."
@@ -2170,7 +2170,7 @@ function recentNote(h) {
 function recentIcon(h, sp) {
     const icon = (symbol, title, cls = "") => `<span class="recent-icon ${cls}" title="${title}">${symbol}</span>`;
     if (sp.recently_observed) return icon("\u2705", "Reported here in the last 30 days");
-    if (h.recently_birded === false) return icon("&ndash;", "No birds reported here in the last 30 days", "recent-none");
+    if (h.recently_birded === false) return icon("&ndash;", "No eBird checklists here in the last 30 days", "recent-none");
     if (h.recently_birded === null) {
         return loadingRecent.has(h.locality_id)
             ? icon("...", "Loading recent sightings from eBird", "recent-none")
