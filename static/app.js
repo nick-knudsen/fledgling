@@ -3211,6 +3211,13 @@ speciesInput.addEventListener("focus", () => {
             prefer: "bottom"
         },
         {
+            // Hidden until the address holds a search, which skips this stop
+            selector: "#copy-link-btn:not([hidden])",
+            title: "Share a Search",
+            desc: "Copy link copies a link that runs this same search, so you can share it or come back to it later. An uploaded life list stays out of the link.",
+            prefer: "bottom"
+        },
+        {
             selector: ".hotspot-card",
             title: "Hotspot Cards",
             desc: "The green number is how many targets to expect here. Open a card for each bird's odds, recent sighting status, and helpful links.",
@@ -3371,6 +3378,10 @@ speciesInput.addEventListener("focus", () => {
         if (lastResultsData) return;
         mockResultsActive = true;
         renderResults(MOCK_DATA);
+        // Sample results have no link to copy, but the tour still shows the button
+        const copyBtn = document.getElementById("copy-link-btn");
+        copyBtn.hidden = false;
+        copyBtn.style.pointerEvents = "none";
         // Disable exclude & recalculate links during tour
         document.querySelectorAll(".exclude-btn").forEach(btn => {
             btn.style.pointerEvents = "none";
@@ -3805,50 +3816,67 @@ function clickToggle(selector) {
     if (btn && !btn.classList.contains("active")) btn.click();
 }
 
-// Fill the sidebar from a link. Returns whether the search can run as it is:
-// a life list search waits for the visitor's upload. Inputs that don't match
-// this database, such as a region or species it doesn't have, are dropped.
+// The link's regions, keeping only those this database has. Needs the region
+// lists, so it runs once they load.
+function linkRegionBody(params) {
+    const countries = params.getAll("country").filter(c => searchAreas[c]);
+    const inCountries = state => (countries.length > 0 ? countries : Object.keys(searchAreas))
+        .some(c => searchAreas[c][state]);
+    const states = params.getAll("state").filter(inCountries);
+    const stateCounties = parseLinkCounties(params)
+        .filter(p => Object.values(searchAreas).some(c => c[p.state]?.includes(p.county)));
+    const body = {};
+    if (stateCounties.length > 0) body.state_counties = stateCounties;
+    else if (states.length > 0) body.states = states;
+    if (stateCounties.length === 0 && countries.length > 0) body.countries = countries;
+    else if (body.states) {
+        // States alone: select the countries they're in (some share names)
+        body.countries = Object.keys(searchAreas).filter(c => states.some(st => searchAreas[c][st]));
+    }
+    return body;
+}
+
+function parseLinkCounties(params) {
+    return params.getAll("county").map(value => {
+        const i = value.indexOf(COUNTY_SEPARATOR);
+        return i < 0 ? null : { state: value.slice(0, i), county: value.slice(i + 1) };
+    }).filter(Boolean);
+}
+
+function hasLinkLocation(params) {
+    const lat = parseFloat(params.get("lat"));
+    const lon = parseFloat(params.get("lon"));
+    return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+}
+
+// Fill the sidebar from a link, all but the species, without waiting for the
+// species or region lists, so the search can start as soon as possible. The
+// regions go in as the link names them; the server matches names, so one it
+// doesn't have just finds nothing. Returns false for a life list search,
+// which waits for the visitor's upload.
 function applyLinkParams(params) {
-    const codes = params.getAll("species");
-    if (codes.length > 0) {
+    if (params.getAll("species").length > 0) {
         clickToggle('.target-mode-btn[data-mode="search"]');
-        for (const code of codes) {
-            const sp = allSpecies.find(s => s.speciesCode === code);
-            if (sp) selectSpecies(sp);
-        }
     } else if (params.get("targets") === "lifelist") {
         clickToggle('.target-mode-btn[data-mode="lifelist"]');
         clickToggle('.lifelist-source-btn[data-source="upload"]');
         if (params.get("list") === "year") clickToggle('.list-type-btn[data-type="year"]');
     }
 
-    const lat = parseFloat(params.get("lat"));
-    const lon = parseFloat(params.get("lon"));
-    const minutes = parseInt(params.get("minutes"));
-    if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+    if (hasLinkLocation(params)) {
+        const minutes = parseInt(params.get("minutes"));
         clickToggle('.search-mode-btn[data-mode="driving"]');
         restoreDrivingArea({
-            center_lat: lat,
-            center_lon: lon,
+            center_lat: parseFloat(params.get("lat")),
+            center_lon: parseFloat(params.get("lon")),
             max_driving_minutes: minutes >= 1 && minutes <= 480 ? minutes : 20,
         }, params.get("from"));
     } else {
-        const countries = params.getAll("country").filter(c => searchAreas[c]);
-        const inCountries = state => (countries.length > 0 ? countries : Object.keys(searchAreas))
-            .some(c => searchAreas[c][state]);
-        const states = params.getAll("state").filter(inCountries);
-        const stateCounties = params.getAll("county").map(value => {
-            const i = value.indexOf(COUNTY_SEPARATOR);
-            return i < 0 ? null : { state: value.slice(0, i), county: value.slice(i + 1) };
-        }).filter(p => p && Object.values(searchAreas).some(c => c[p.state]?.includes(p.county)));
+        const stateCounties = parseLinkCounties(params);
         const body = {};
         if (stateCounties.length > 0) body.state_counties = stateCounties;
-        else if (states.length > 0) body.states = states;
-        if (stateCounties.length === 0 && countries.length > 0) body.countries = countries;
-        else if (body.states) {
-            // States alone: select the countries they're in (some share names)
-            body.countries = Object.keys(searchAreas).filter(c => states.some(st => searchAreas[c][st]));
-        }
+        else if (params.has("state")) body.states = params.getAll("state");
+        if (stateCounties.length === 0 && params.has("country")) body.countries = params.getAll("country");
         restoreRegionArea(body);
     }
 
@@ -3865,15 +3893,40 @@ function applyLinkParams(params) {
         status.textContent = "Upload your MyEBirdData.csv to run this search against your own list";
         return false;
     }
-    if (targetMode === "search" && selectedSpeciesList.length === 0) return false;
-    return !document.getElementById("optimize-btn").disabled;
+    return true;
+}
+
+// Species codes need the species list. Codes it doesn't have are dropped.
+function applyLinkSpecies(params) {
+    for (const code of params.getAll("species")) {
+        const sp = allSpecies.find(s => s.speciesCode === code);
+        if (sp) selectSpecies(sp);
+    }
 }
 
 if (openedFromLink) {
-    Promise.all([speciesReady, searchAreasReady])
+    const results = document.getElementById("results");
+    const defaultResults = results.innerHTML;
+    const runs = applyLinkParams(linkParams);
+    // Say what's coming instead of showing the empty page while it loads
+    if (runs) results.innerHTML = '<div class="empty-state"><p>Loading the shared search...</p></div>';
+
+    const speciesStep = linkParams.has("species")
+        ? speciesReady.then(() => applyLinkSpecies(linkParams))
+        : Promise.resolve();
+    speciesStep
         .then(() => {
-            // Clicking runs the search and, on phones, folds the sidebar away
-            if (applyLinkParams(linkParams)) document.getElementById("optimize-btn").click();
+            const btn = document.getElementById("optimize-btn");
+            if (runs && !btn.disabled) btn.click(); // also folds the sidebar away on phones
+            else if (runs) results.innerHTML = defaultResults;
         })
-        .catch(err => console.error("Couldn't open the shared search:", err));
+        .catch(err => {
+            console.error("Couldn't open the shared search:", err);
+            results.innerHTML = defaultResults;
+        });
+
+    // Show the link's regions in the region lists once they load
+    searchAreasReady
+        .then(() => { if (searchMode === "region") restoreRegionArea(linkRegionBody(linkParams)); })
+        .catch(() => {});
 }
