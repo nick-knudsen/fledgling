@@ -9,6 +9,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 command -v uv >/dev/null || python3 -m pip install uv
 
+# In WSL, .venv may belong to Windows, so use .venv-wsl if there is one.
+if [ -n "${WSL_DISTRO_NAME:-}" ] && [ -d .venv-wsl ]; then
+  export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-.venv-wsl}"
+fi
+
 if [ -f .env ]; then
   set -a
   . ./.env
