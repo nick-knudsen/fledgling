@@ -7,7 +7,7 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
-## Unreleased
+## 1.4.0 - 2026-12-29
 
 ### Fixed
 - Wide searches, such as worldwide or a whole country, no longer miss the best hotspots for your targets just because
