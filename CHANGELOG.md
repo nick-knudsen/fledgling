@@ -9,6 +9,9 @@ Entries from before 1.0.0 are grouped by date only.
 
 ## Unreleased
 
+### Added
+- Hover over a recent sightings icon to see what it means.
+
 ### Changed
 - When eBird can't be reached, recent sightings show a question mark emoji to match the check mark and X.
 

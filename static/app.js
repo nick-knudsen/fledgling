@@ -2168,12 +2168,15 @@ function recentNote(h) {
 // misleading when nobody has birded the hotspot, or when eBird hasn't answered.
 // Trips saved before recently_birded existed don't have it.
 function recentIcon(h, sp) {
-    if (sp.recently_observed) return "\u2705";
-    if (h.recently_birded === false) return `<span class="recent-none">&ndash;</span>`;
+    const icon = (symbol, title, cls = "") => `<span class="recent-icon ${cls}" title="${title}">${symbol}</span>`;
+    if (sp.recently_observed) return icon("\u2705", "Reported here in the last 30 days");
+    if (h.recently_birded === false) return icon("&ndash;", "No birds reported here in the last 30 days", "recent-none");
     if (h.recently_birded === null) {
-        return loadingRecent.has(h.locality_id) ? `<span class="recent-none">...</span>` : "\u2753";
+        return loadingRecent.has(h.locality_id)
+            ? icon("...", "Loading recent sightings from eBird", "recent-none")
+            : icon("\u2753", "Couldn't load recent sightings from eBird");
     }
-    return "\u274C";
+    return icon("\u274C", "Not reported here in the last 30 days");
 }
 
 function speciesRows(h, species) {
