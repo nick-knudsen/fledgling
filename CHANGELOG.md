@@ -17,6 +17,8 @@ Entries from before 1.0.0 are grouped by date only.
 - The optimizer now keeps only hotspots with a detection of a wanted species, and when more than 5,000 qualify it
   keeps the ones with the highest solo expected gain instead of the most checklists. If the greedy picks can't be
   shown to match an unlimited search, it widens the set to 20,000 once and logs a warning if they still can't.
+- Removed the synthetic database in `sample_data/`, its generator and its tests. `run.sh` now uses
+  `data/combined.duckdb` unless `FLEDGLING_DB` is set.
 
 ## 1.2.1 - 2026-12-27
 
