@@ -197,6 +197,14 @@ RESTRICTED_ACCESS_PATTERNS = (
 )
 # eBird's stakeout hotspots, made for one rare bird: "stakeout Snowy Owl, ...".
 STAKEOUT_PATTERNS = (r"\bstake[\s-]?out\b",)
+# eBird's catch-all hotspots for a whole park or town, which ask birders to use
+# a more specific one: "Mount Mansfield--general area (please use more specific
+# hotspots)". English only until the name EDA (scripts/hotspot_access_names_eda.py)
+# shows what other languages say.
+GENERAL_AREA_PATTERNS = (
+    r"\bgeneral[\s-]+area\b",
+    r"\buse[\s-]+(a[\s-]+)?more[\s-]+specific\b",
+)
 
 
 def name_matches_sql(column: str, patterns: tuple[str, ...]) -> str:
@@ -559,20 +567,21 @@ def build_region_frequency_tables(con, windows: str) -> None:
 
 
 def apply_hotspot_flags(con) -> None:
-    """(Re)compute the hotspots table's name-based flags: restricted_access and
-    stakeout. The hotspot stage of the pipeline: it reads only the small
+    """(Re)compute the hotspots table's name-based flags: restricted_access,
+    stakeout and general_area. The hotspot stage of the pipeline: it reads only the small
     hotspots table, so new patterns apply in seconds with
     `ebird_pipeline.py --hotspots-only`, without reprocessing observations."""
     columns = {r[0] for r in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'hotspots'"
     ).fetchall()}
-    for column in ("restricted_access", "stakeout"):
+    for column in ("restricted_access", "stakeout", "general_area"):
         if column not in columns:
             con.execute(f"ALTER TABLE hotspots ADD COLUMN {column} BOOLEAN")
     con.execute(f"""
         UPDATE hotspots SET
             restricted_access = {name_matches_sql("locality", RESTRICTED_ACCESS_PATTERNS)},
-            stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)}
+            stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)},
+            general_area = {name_matches_sql("locality", GENERAL_AREA_PATTERNS)}
     """)
 
 

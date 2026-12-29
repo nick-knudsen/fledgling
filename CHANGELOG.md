@@ -37,7 +37,8 @@ Entries from before 1.0.0 are grouped by date only.
 - `hotspot_checklists` keeps each hotspot checklist's date and effort for future insight histograms.
 - Escapee observations (eBird exotic code X) are dropped by default; `--exclude-exotic X,P` also drops provisional
   ones. The split now keeps the exotic code.
-- `hotspots.restricted_access` and `hotspots.stakeout`, matched from hotspot names in a stage of their own
+- `hotspots.restricted_access`, `hotspots.stakeout` and `hotspots.general_area` (catch-all hotspots that ask for a
+  more specific one), matched from hotspot names in a stage of their own
   (`--hotspots-only` reruns it in seconds).
 - A `regions` table built from the eBird data and `subnational1.csv` (which `/api/region-names` now reads), with
   years of data per region; major regions of our own (Lower 48, ABA Area) in `major_regions` and

@@ -124,7 +124,7 @@ Serving schema (`combined.duckdb`):
 
 | table | contents |
 |---|---|
-| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic`, `restricted_access`, `stakeout` and `county_inferred` flags; `first_year`, `last_year` |
+| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic`, `restricted_access`, `stakeout`, `general_area` and `county_inferred` flags; `first_year`, `last_year` |
 | `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
 | `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n, window_years)`, sorted by `(window_years, day_of_year, hotspot_idx)`; `window_years` is 0 (all years), 10 or 5 |
 | `hotspot_checklists` | one row per hotspot checklist with its date and effort (start, duration, distance, protocol, party size) |

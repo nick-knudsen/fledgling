@@ -130,11 +130,23 @@ keep their rolling-window n as before.
 
 ## Hotspot flags
 
-`restricted_access` and `stakeout` are matched case-insensitively against hotspot names. Patterns
-are in `frequency_data_pipeline.py` (`RESTRICTED_ACCESS_PATTERNS`, `STAKEOUT_PATTERNS`): things
-like "restricted access", "limited access", "private property", "by permission", "permit
-required", "closed to the public", "no trespassing", and "stakeout" or "stake-out". The flags are
-data only: nothing filters on them yet.
+`restricted_access`, `stakeout` and `general_area` are matched case-insensitively against hotspot
+names. Patterns are in `frequency_data_pipeline.py` (`RESTRICTED_ACCESS_PATTERNS`,
+`STAKEOUT_PATTERNS`, `GENERAL_AREA_PATTERNS`): things like "restricted access", "limited access",
+"private property", "by permission", "permit required", "closed to the public", "no trespassing";
+"stakeout" or "stake-out"; and "general area" or "please use more specific hotspots". The flags
+are data only: nothing filters on them yet (each is meant for an advanced setting).
+
+The patterns are English for now. Names in other languages say the same things ("acceso
+restringido"), so before they're settled, run the name EDA on the world database:
+
+```bash
+uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out data/eda/hotspot-names
+```
+
+It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases
+around access-like and general-area words from a list in many languages and scripts, and what the
+current patterns already catch. It also takes an EBD file or the other EDA's observations.parquet.
 
 ## EDA on a state file
 

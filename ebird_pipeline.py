@@ -612,8 +612,8 @@ def main():
                              f"--swap-only (default: {DATA_DIR})")
     parser.add_argument("--hotspots-only", metavar="DB", nargs="?", const=str(COMBINED_NEW),
                         help="Only rerun the small stages in DB: hotspot flags (restricted "
-                             "access, stakeout), counties for hotspots eBird left without "
-                             "one, and the regions tables with major regions "
+                             "access, stakeout, general area), counties for hotspots eBird "
+                             "left without one, and the regions tables with major regions "
                              f"(default: {COMBINED_NEW}); stop the app first if DB is the "
                              "one it serves")
     parser.add_argument("--finalize-only", "--sort-only", action="store_true",
@@ -674,11 +674,12 @@ def main():
             regions_stage.build_regions(con, SUBNATIONAL1_CSV)
             flagged = con.execute(
                 "SELECT COUNT(*) FILTER (WHERE restricted_access), "
-                "COUNT(*) FILTER (WHERE stakeout) FROM hotspots").fetchone() or (0, 0)
+                "COUNT(*) FILTER (WHERE stakeout), COUNT(*) FILTER (WHERE general_area) "
+                "FROM hotspots").fetchone() or (0, 0, 0)
         finally:
             con.close()
         log.info(f"Hotspot flags updated in {args.hotspots_only}: {flagged[0]:,} restricted "
-                 f"access, {flagged[1]:,} stakeouts")
+                 f"access, {flagged[1]:,} stakeouts, {flagged[2]:,} general areas")
         return
 
     if args.finalize_only:
