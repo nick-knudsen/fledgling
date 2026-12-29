@@ -185,7 +185,8 @@ def get_search_areas():
         con = get_cursor()
         try:
             rows = con.execute(
-                "SELECT DISTINCT country, state, county FROM hotspots ORDER BY country, state, county"
+                "SELECT DISTINCT country, state, county FROM hotspots "
+                "ORDER BY country, state, county"
             ).fetchall()
         finally:
             con.close()
