@@ -21,6 +21,8 @@ Entries from before 1.0.0 are grouped by date only.
 - The optimizer now keeps only hotspots with a detection of a wanted species, and when more than 5,000 qualify it
   keeps the ones with the highest solo expected gain instead of the most checklists. If the greedy picks can't be
   shown to match an unlimited search, it widens the set to 20,000 once and logs a warning if they still can't.
+- Removed the synthetic database in `sample_data/`, its generator and its tests. `run.sh` now uses
+  `data/combined.duckdb` unless `FLEDGLING_DB` is set.
 - The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
   and detections (k) per country, state and county for each of eBird's 48 bar chart weeks, counted over every
   complete checklist like eBird's bar charts, personal locations included.
@@ -47,6 +49,9 @@ Entries from before 1.0.0 are grouped by date only.
 - `hotspots.first_year` and `last_year`, for showing how much data is behind a number.
 - `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See
   `docs/pipeline-stages.md`.
+- `notebooks/hotspot_names_eda.py`, a Marimo notebook (new `eda` dependency group), and
+  `scripts/hotspot_access_names_eda.py` count how hotspot names say restricted access or general area, in any
+  language, to settle those flags' patterns.
 
 ## 1.2.1 - 2026-12-27
 

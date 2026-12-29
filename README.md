@@ -33,33 +33,22 @@ uv sync --all-groups
 ./run.sh          # or ./run.sh <port>
 ```
 
-This starts the FastAPI app with auto-reload at `http://localhost:8000`, using the synthetic
-database in `sample_data/`. Set `FLEDGLING_DB` to use another database:
+This starts the FastAPI app with auto-reload at `http://localhost:8000`, using the database
+at `data/combined.duckdb` (see [Real data](#real-data)). Set `FLEDGLING_DB` to use another database:
 
 ```bash
-FLEDGLING_DB=data/combined.duckdb ./run.sh
+FLEDGLING_DB=path/to/other.duckdb ./run.sh
 ```
 
 To test on a phone, connect it to the same Wi-Fi and open `http://<your computer's IP>:8000`
 (on a Mac, `ipconfig getifaddr en0` prints the IP). Anyone on that network can open it while it
 runs; use `UVICORN_HOST=127.0.0.1 ./run.sh` to keep it to your computer.
 
-### Sample data
-
-`sample_data/` holds a small database of 30 invented hotspots in four countries, so the app
-works without any downloads. Only the species and region names are real. The hotspots don't
-exist on eBird, so their recent sightings never load, and there is no road graph for
-driving-time searches. To change the data, or after changing the database schema, edit and
-re-run the generator, then commit the result:
-
-```bash
-uv run python scripts/make_sample_data.py
-```
-
 ### Real data
 
-By default (without `run.sh`) the app reads a DuckDB database at `data/combined.duckdb`, built by
-the ingestion pipeline below. `data/` is gitignored — it's tens of GB and isn't distributed with the repo.
+The app reads a DuckDB database at `data/combined.duckdb`, built by the ingestion pipeline below,
+and region names from `subnational1.csv` in the same folder. `data/` is gitignored — it's tens of GB
+and isn't distributed with the repo.
 Building it from scratch requires an [eBird Basic Dataset](https://ebird.org/data/download)
 account.
 
