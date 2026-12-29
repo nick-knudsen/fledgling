@@ -55,6 +55,10 @@ select = [
     "SIM", # simplify
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# A Marimo cell shows its last expression, which looks unused to bugbear.
+"notebooks/*" = ["B018"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # hotspot_optimizer.py etc. live at the repo root, not in an installed

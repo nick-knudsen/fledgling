@@ -43,6 +43,8 @@ Entries from before 1.0.0 are grouped by date only.
 - `notebooks/hotspot_names_eda.py`, a Marimo notebook (new `eda` dependency group), and
   `scripts/hotspot_access_names_eda.py` count how hotspot names say restricted access or general area, in any
   language, to settle those flags' patterns.
+- `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and
+  `notebooks/pipeline_test_runs.py` (Marimo) compares the Vermont and Massachusetts test runs.
 
 ## 1.4.0 - 2026-12-29
 

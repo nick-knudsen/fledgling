@@ -89,6 +89,33 @@ DEFAULT_EXCLUDE_EXOTIC: tuple[str, ...] = ("X",)
 log = logging.getLogger("ebird_pipeline")
 
 
+def set_data_dir(path: str | Path) -> None:
+    """Point every data path at `path`, so a test run on one state's file
+    (`--data-dir data/test-runs/US-VT`) keeps its split, staging, database and
+    log apart from the world build. subnational1.csv still comes from the
+    default data dir when `path` has none."""
+    global DATA_DIR, RAW_DIR, SPLIT_DIR, SPLIT_DONE_MARKER, TEMP_DIR, COMBINED_STAGING
+    global COMBINED_NEW, COMBINED_LIVE, COMBINED_OLD, FAILED_LOG, SUBNATIONAL1_CSV
+    global SYNTHETIC_DIR, SYNTHETIC_DONE_MARKER, PIPELINE_LOG
+    default_subnational1 = SUBNATIONAL1_CSV
+    DATA_DIR = Path(path)
+    RAW_DIR = DATA_DIR / "raw"
+    SPLIT_DIR = RAW_DIR / "split"
+    SPLIT_DONE_MARKER = SPLIT_DIR / "_SUCCESS"
+    TEMP_DIR = DATA_DIR / "tmp"
+    COMBINED_STAGING = DATA_DIR / "combined_staging.duckdb"
+    COMBINED_NEW = DATA_DIR / "combined_new.duckdb"
+    COMBINED_LIVE = DATA_DIR / "combined.duckdb"
+    COMBINED_OLD = DATA_DIR / "combined_old.duckdb"
+    FAILED_LOG = DATA_DIR / "failed_regions.txt"
+    SUBNATIONAL1_CSV = DATA_DIR / "subnational1.csv"
+    if not SUBNATIONAL1_CSV.exists():
+        SUBNATIONAL1_CSV = default_subnational1
+    SYNTHETIC_DIR = DATA_DIR / "synthetic"
+    SYNTHETIC_DONE_MARKER = SYNTHETIC_DIR / "_SUCCESS"
+    PIPELINE_LOG = DATA_DIR / "pipeline.log"
+
+
 def world_download_url(release: str) -> str:
     return f"https://download.ebird.org/ebd/prepackaged/ebd_{release}.tar"
 
@@ -598,6 +625,10 @@ def swap_databases(live_dir=None):
 
 def main():
     parser = argparse.ArgumentParser(description="Automated eBird world data pipeline")
+    parser.add_argument("--data-dir", type=Path, default=None,
+                        help="Use this directory instead of data/ for everything the run "
+                             "reads and writes, as for a test run on one state's file "
+                             "(put it at DIR/raw/ebd_<release>.txt)")
     parser.add_argument("--release",
                         help="EBD release to build, e.g. relOct-2026 (required unless "
                              "--swap-only)")
@@ -652,6 +683,8 @@ def main():
     memory_limit = args.memory
     release = args.release
 
+    if args.data_dir:
+        set_data_dir(args.data_dir)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,

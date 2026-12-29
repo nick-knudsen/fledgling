@@ -163,3 +163,22 @@ distance, what each overlap rule would do, names, the most-birded clusters, and 
 LAT,LON` or `--check-name` you ask for), every name each hotspot flag matches plus near misses to
 check, the rows the recent-years windows add for that state, and the file's columns (to spot an
 access or locality-feature column in a new release). `clusters.geojson` puts the clusters on a map.
+
+## Test runs on one state
+
+`--data-dir` keeps a test run's split, staging database, synthetic stage, output database and log in
+a folder of its own, so a state's file can run through the whole pipeline without touching the world
+build:
+
+```bash
+STATE=US-VT
+mkdir -p data/test-runs/$STATE/raw
+ln -sf /path/to/ebd_${STATE}_relNov-2026.txt data/test-runs/$STATE/raw/ebd_relNov-2026.txt
+time uv run --all-groups python ebird_pipeline.py --release relNov-2026 --data-dir data/test-runs/$STATE
+```
+
+`subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
+`notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
+reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspot
+flags, synthetic hotspots, regions, window sizes, effort, the EDA report, and a bar chart for any
+species and region to check against eBird's. It writes `data/test-runs/summary.md` to share.

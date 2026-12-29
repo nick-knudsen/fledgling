@@ -1,0 +1,63 @@
+import shutil
+import sys
+from pathlib import Path
+
+from test_pipeline import _run, pipeline_env  # noqa: F401
+
+import ebird_pipeline as ep
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import pipeline_run_summary as prs  # noqa: E402
+
+PATH_NAMES = ["DATA_DIR", "RAW_DIR", "SPLIT_DIR", "SPLIT_DONE_MARKER", "TEMP_DIR",
+              "COMBINED_STAGING", "COMBINED_NEW", "COMBINED_LIVE", "COMBINED_OLD", "FAILED_LOG",
+              "SUBNATIONAL1_CSV", "SYNTHETIC_DIR", "SYNTHETIC_DONE_MARKER", "PIPELINE_LOG"]
+
+LOG = """2026-12-29 10:00:00,001 INFO Already processed: 0
+2026-12-29 10:00:01,002 WARNING   data/subnational1.csv not found
+2026-12-29 10:41:30,000 INFO Finalize took 3 minutes
+2026-12-29 10:45:00,000 INFO
+New database ready at data/combined_new.duckdb
+2026-12-29 11:00:00,000 INFO Already processed: 0
+2026-12-29 11:12:30,000 INFO Finalize took 1 minutes
+2026-12-29 11:15:00,000 INFO
+New database ready at data/combined_new.duckdb
+"""
+
+
+def test_set_data_dir_moves_every_path(monkeypatch, tmp_path):
+    for name in PATH_NAMES:
+        monkeypatch.setattr(ep, name, getattr(ep, name))
+    ep.set_data_dir(tmp_path / "US-VT")
+    for name in PATH_NAMES:
+        if name != "SUBNATIONAL1_CSV":
+            assert str(getattr(ep, name)).startswith(str(tmp_path / "US-VT")), name
+    assert Path("data") / "subnational1.csv" == ep.SUBNATIONAL1_CSV  # kept: none in the run dir
+
+
+def test_summaries_of_a_run(pipeline_env, tmp_path):  # noqa: F811
+    paths, world, rows = pipeline_env
+    _run(paths, world, 1, synthetic_rule="keep")
+    run = tmp_path / "test-runs" / "US-VT"
+    run.mkdir(parents=True)
+    shutil.copy(paths["COMBINED_NEW"], run / "combined_new.duckdb")
+    (run / "pipeline.log").write_text(LOG, encoding="utf-8")
+
+    runs = prs.find_runs(tmp_path / "test-runs")
+    assert list(runs) == ["US-VT"]
+    log = prs.parse_log(run / "pipeline.log")
+    assert log["wall_minutes"] == 15.0 and log["finalize_minutes"] == 1  # the last run only
+    assert log["warnings"] == []
+
+    s = prs.summarize(prs.database(run))
+    assert int(s["hotspots"].iloc[0]["synthetic"]) >= 1
+    assert set(s["windows"]["window_years"]) == {0, 5, 10}
+    state = s["region_checklists"]["region_code"].iloc[0]
+    species = prs.species_in(prs.database(run), state)
+    chart = prs.bar_chart(prs.database(run), state, species[0])
+    assert list(chart["week"]) == list(range(1, 49))
+    assert chart["frequency"].max() > 0
+
+    table = prs.compare(runs)
+    assert table.loc["run minutes", "US-VT"] == 15.0
+    assert table.loc["hotspots", "US-VT"] == int(s["hotspots"].iloc[0]["hotspots"])
