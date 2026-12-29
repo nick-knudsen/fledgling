@@ -1772,9 +1772,13 @@ function renderResults(data) {
     let html = `
         <div class="results-layout">
         <div class="results-list">
+        <div class="results-header">
         <div class="results-mode-toggle">
             <button class="results-mode-btn${resultsMode === "explore" ? " active" : ""}" data-mode="explore">Explore</button>
             <button class="results-mode-btn${resultsMode === "plan" ? " active" : ""}" data-mode="plan">Plan</button>
+        </div>
+        <button type="button" id="copy-link-btn" class="copy-link-btn"${window.location.search ? "" : " hidden"}
+            title="Copy a link that runs this search. An uploaded life list isn't included.">Copy link</button>
         </div>
         <div id="metrics-container"></div>
         <div id="results-view-container"></div>
@@ -1787,6 +1791,8 @@ function renderResults(data) {
     `;
 
     el.innerHTML = html;
+
+    document.getElementById("copy-link-btn").addEventListener("click", copySearchLink);
 
     document.getElementById("map-fullscreen-btn").addEventListener("click", () => {
         setMapFullscreen(!document.querySelector(".results-map").classList.contains("fullscreen"));
@@ -3747,6 +3753,35 @@ function setPageQuery(query) {
     if (url !== window.location.pathname + window.location.search) {
         history.replaceState(history.state, "", url);
     }
+}
+
+// The address holds the last search that ran, so it's the link to copy.
+async function copySearchLink() {
+    const btn = document.getElementById("copy-link-btn");
+    const url = window.location.href;
+    let copied = false;
+    try {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+    } catch {
+        // No clipboard API, as over plain http when testing on a phone
+        const area = document.createElement("textarea");
+        area.value = url;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        try { copied = document.execCommand("copy"); } catch { /* fall through */ }
+        area.remove();
+    }
+    if (!copied) {
+        window.prompt("Copy this link:", url);
+        return;
+    }
+    btn.textContent = "Copied";
+    clearTimeout(btn._resetTimer);
+    btn._resetTimer = setTimeout(() => { btn.textContent = "Copy link"; }, 2000);
 }
 
 function parseMonthDay(value) {

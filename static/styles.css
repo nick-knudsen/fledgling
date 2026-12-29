@@ -533,6 +533,18 @@ td { padding: 0.4rem 0; border-bottom: 1px solid var(--border-light); }
 .results-mode-btn:hover { background: var(--hover); }
 .results-mode-btn.active { background: var(--accent); color: #fff; }
 
+/* Explore / Plan toggle with the Copy link button beside it */
+.results-header { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+.results-header .results-mode-toggle { flex: 1; margin-bottom: 0; }
+.copy-link-btn {
+    flex-shrink: 0; padding: 0.4rem 0.75rem; font-size: 0.85rem; font-weight: 500;
+    border: 1px solid var(--input-border); border-radius: 6px;
+    background: var(--input-bg); color: var(--text-secondary); cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.copy-link-btn:hover { background: var(--hover); border-color: var(--accent); color: var(--accent); }
+.copy-link-btn[hidden] { display: none; }
+
 /* Add to itinerary button */
 .add-itinerary-btn, .added-itinerary-btn {
     width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--input-border);
