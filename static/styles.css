@@ -372,6 +372,7 @@ td { padding: 0.4rem 0; border-bottom: 1px solid var(--border-light); }
     margin-right: 0.5rem; vertical-align: middle;
 }
 
+.recent-icon { cursor: help; }
 .recent-none { color: var(--text-secondary); font-weight: 600; }
 .recent-note { font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.25rem; }
 .recent-note:empty { display: none; }
