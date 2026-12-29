@@ -47,6 +47,12 @@ Entries from before 1.0.0 are grouped by date only.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and
   `notebooks/pipeline_test_runs.py` (Marimo) compares the Vermont and Massachusetts test runs.
 
+## 1.4.1 - 2026-12-29
+
+### Changed
+- On phones, the button that closes the full-screen map now matches the zoom-to-fit button: the same size, with two
+  arrows pointing inward instead of an X.
+
 ## 1.4.0 - 2026-12-29
 
 ### Fixed
