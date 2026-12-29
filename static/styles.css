@@ -784,7 +784,6 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
     .results-map.fullscreen { position: fixed; inset: 0; z-index: 1500; padding: 0; }
     .results-map.fullscreen #map { height: 100%; border: none; border-radius: 0; }
     .results-map.fullscreen #map-fullscreen-btn {
-        width: 44px; height: 44px; font-size: 1.6rem; line-height: 1;
         right: max(10px, env(safe-area-inset-right)); bottom: calc(26px + env(safe-area-inset-bottom));
     }
     .metrics { flex-direction: column; gap: 0.5rem; }
