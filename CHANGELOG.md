@@ -27,7 +27,8 @@ Entries from before 1.0.0 are grouped by date only.
 - Synthetic hotspots: a pipeline stage clusters personal-location checklists (HDBSCAN, per county) into hotspots with
   their own counts, or merges them into a nearby hotspot, depending on `--overlap-rule`. `hotspots.synthetic` and the
   API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.
-- `hotspot_checklists` keeps each hotspot checklist's date and effort for future insight histograms.
+- `hotspot_checklists` keeps each hotspot checklist's date and effort for future insight histograms. Stationary
+  checklists count as 0 km.
 - Escapee observations (eBird exotic code X) are dropped by default; `--exclude-exotic X,P` also drops provisional
   ones. The split now keeps the exotic code.
 - `hotspots.restricted_access`, `hotspots.stakeout` and `hotspots.general_area` (catch-all hotspots that ask for a

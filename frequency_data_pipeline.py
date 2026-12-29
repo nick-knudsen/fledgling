@@ -364,6 +364,8 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     # distance, protocol, party size), kept for hotspot insight histograms.
     # Raw rows rather than pre-binned counts, so the bins can be chosen later
     # without rebuilding. A group checklist keeps its first member's effort.
+    # Stationary checklists leave distance blank in eBird; they count as 0 km,
+    # so the distance histograms include them (Nick, Dec 29).
     con.execute("""--sql
     CREATE OR REPLACE TABLE hotspot_checklists AS
     WITH effort AS (
@@ -381,7 +383,8 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         e.observation_date AS observation_date,
         (HOUR(e.start_time) * 60 + MINUTE(e.start_time))::USMALLINT AS start_minute,
         LEAST(e.duration_minutes, 65535)::USMALLINT AS duration_minutes,
-        e.distance_km::FLOAT AS distance_km,
+        (CASE WHEN e.protocol = 'Stationary' THEN COALESCE(e.distance_km, 0)
+              ELSE e.distance_km END)::FLOAT AS distance_km,
         e.protocol AS protocol,
         LEAST(e.number_observers, 255)::UTINYINT AS number_observers
     FROM effort

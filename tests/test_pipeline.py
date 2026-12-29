@@ -516,8 +516,8 @@ def test_hotspot_checklists_keep_effort(pipeline_env):
         FROM hotspot_checklists WHERE protocol = 'Traveling' LIMIT 1
     """).fetchone()
     stationary_distance = con.execute(
-        "SELECT COUNT(*) FROM hotspot_checklists WHERE protocol = 'Stationary' "
-        "AND distance_km IS NOT NULL").fetchone()
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE distance_km = 0) FROM hotspot_checklists "
+        "WHERE protocol = 'Stationary'").fetchone()
     con.close()
 
     expected = defaultdict(set)
@@ -528,7 +528,9 @@ def test_hotspot_checklists_keep_effort(pipeline_env):
     start, duration, distance, _, observers = row
     assert 5 * 60 <= start <= 18 * 60 + 30 and 10 <= duration <= 240
     assert 0.2 <= distance <= 5 and 1 <= observers <= 3
-    assert stationary_distance == (0,)
+    # Stationary checklists have no distance in eBird; they count as 0 km.
+    assert stationary_distance is not None and stationary_distance[0] > 0
+    assert stationary_distance[0] == stationary_distance[1]
 
 
 def test_hotspot_name_flags():

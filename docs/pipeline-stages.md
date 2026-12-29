@@ -78,7 +78,8 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
 `hotspot_checklists` keeps one row per hotspot checklist (synthetic ones included): date, start
 minute, duration, distance, protocol and party size. Raw rows rather than histogram counts, so the
 histogram bins can be chosen later without a rebuild. A group checklist keeps its first member's
-effort.
+effort. Stationary checklists, which eBird leaves without a distance, get 0 km so the distance
+histogram includes them; other protocols with no distance (incidental, historical) stay blank.
 
 ## Regions and major regions
 
