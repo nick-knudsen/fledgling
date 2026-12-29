@@ -20,6 +20,14 @@ Entries from before 1.0.0 are grouped by date only.
 - Removed the synthetic database in `sample_data/`, its generator and its tests. `run.sh` now uses
   `data/combined.duckdb` unless `FLEDGLING_DB` is set.
 
+## 1.3.0 - 2026-12-29
+
+### Added
+- Hover over a recent sightings icon to see what it means.
+
+### Changed
+- When eBird can't be reached, recent sightings show a question mark emoji to match the check mark and X.
+
 ## 1.2.1 - 2026-12-27
 
 ### Fixed
