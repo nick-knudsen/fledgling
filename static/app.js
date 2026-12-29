@@ -1823,6 +1823,8 @@ function renderResults(data) {
 // Full-screen map, offered on phones. Done with CSS because iPhones don't
 // support the Fullscreen API for page elements.
 const FULLSCREEN_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="14" x2="14" y2="2"/><polyline points="8.5,2 14,2 14,7.5"/><polyline points="7.5,14 2,14 2,8.5"/></svg>`;
+// Two arrows pointing in toward each other: the full-screen icon reversed.
+const EXIT_FULLSCREEN_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="14" y1="2" x2="9" y2="7"/><polyline points="9,2.5 9,7 13.5,7"/><line x1="2" y1="14" x2="7" y2="9"/><polyline points="7,13.5 7,9 2.5,9"/></svg>`;
 
 function setMapFullscreen(on) {
     const mapEl = document.querySelector(".results-map");
@@ -1831,7 +1833,7 @@ function setMapFullscreen(on) {
     if (on) lockPageScroll();
     else unlockPageScroll();
     const btn = document.getElementById("map-fullscreen-btn");
-    btn.innerHTML = on ? "&times;" : FULLSCREEN_ICON;
+    btn.innerHTML = on ? EXIT_FULLSCREEN_ICON : FULLSCREEN_ICON;
     btn.setAttribute("aria-label", on ? "Exit full-screen map" : "Full-screen map");
     if (map) map.invalidateSize({ animate: false });
 }

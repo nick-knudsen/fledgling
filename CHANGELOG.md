@@ -18,6 +18,12 @@ Entries from before 1.0.0 are grouped by date only.
 ### Internal
 - `/api/search-areas` is cached in memory after its first request, like `/api/species`.
 
+## 1.4.1 - 2026-12-29
+
+### Changed
+- On phones, the button that closes the full-screen map now matches the zoom-to-fit button: the same size, with two
+  arrows pointing inward instead of an X.
+
 ## 1.4.0 - 2026-12-29
 
 ### Fixed
