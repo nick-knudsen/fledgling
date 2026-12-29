@@ -13,16 +13,7 @@ Entries from before 1.0.0 are grouped by date only.
 - Search results can include unofficial spots: places where several birders log their own
   locations, which aren't eBird hotspots. They're tagged "Unofficial".
 
-### Fixed
-- Wide searches, such as worldwide or a whole country, no longer miss the best hotspots for your targets just because
-  they have fewer checklists than busier places.
-
 ### Internal
-- The optimizer now keeps only hotspots with a detection of a wanted species, and when more than 5,000 qualify it
-  keeps the ones with the highest solo expected gain instead of the most checklists. If the greedy picks can't be
-  shown to match an unlimited search, it widens the set to 20,000 once and logs a warning if they still can't.
-- Removed the synthetic database in `sample_data/`, its generator and its tests. `run.sh` now uses
-  `data/combined.duckdb` unless `FLEDGLING_DB` is set.
 - The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
   and detections (k) per country, state and county for each of eBird's 48 bar chart weeks, counted over every
   complete checklist like eBird's bar charts, personal locations included.
@@ -52,6 +43,19 @@ Entries from before 1.0.0 are grouped by date only.
 - `notebooks/hotspot_names_eda.py`, a Marimo notebook (new `eda` dependency group), and
   `scripts/hotspot_access_names_eda.py` count how hotspot names say restricted access or general area, in any
   language, to settle those flags' patterns.
+
+## 1.4.0 - 2026-12-29
+
+### Fixed
+- Wide searches, such as worldwide or a whole country, no longer miss the best hotspots for your targets just because
+  they have fewer checklists than busier places.
+
+### Internal
+- The optimizer now keeps only hotspots with a detection of a wanted species, and when more than 5,000 qualify it
+  keeps the ones with the highest solo expected gain instead of the most checklists. If the greedy picks can't be
+  shown to match an unlimited search, it widens the set to 20,000 once and logs a warning if they still can't.
+- Removed the synthetic database in `sample_data/`, its generator and its tests. `run.sh` now uses
+  `data/combined.duckdb` unless `FLEDGLING_DB` is set.
 
 ## 1.3.0 - 2026-12-29
 
