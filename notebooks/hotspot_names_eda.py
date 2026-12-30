@@ -1,4 +1,4 @@
-"""Marimo notebook: restricted-access and general-area wording in hotspot names.
+"""Marimo notebook: restricted-access, general-area and stakeout wording in hotspot names.
 
 Run it on your own computer, from the repository root:
 
@@ -33,13 +33,14 @@ def _():
 @app.cell
 def _(mo):
     mo.md("""
-    # Hotspot names: restricted access and general areas, in every language
+    # Hotspot names: restricted access, general areas and stakeouts, in every language
 
-    Bracketed tags are counted whatever language they're in, so access and
-    general-area notes show up near the top of the tag list even where the
-    word lists miss them. Phrases are pairs of neighbouring words that hold an
-    access-like or general-area word from the lists. The `pct_` columns say how
-    much of each the pipeline's current patterns already catch.
+    Bracketed tags are counted whatever language they're in, so access,
+    general-area and stakeout notes show up near the top of the tag list even
+    where the word lists miss them. Phrases are pairs of neighbouring words
+    that hold an access-like, general-area or stakeout word from the lists.
+    The `pct_` columns say how much of each the pipeline's current patterns
+    already catch.
 
     Pick the source, press Run, then send back `report.md` from the output folder.
     """)

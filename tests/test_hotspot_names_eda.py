@@ -14,6 +14,8 @@ NAMES = [
     ("Mount Mansfield--general area", "United States"),
     ("Parque Nacional Iguazú (área general)", "Argentina"),
     ("Hinesburg (please use more specific hotspots)", "United States"),
+    ("stakeout Snowy Owl, Burlington Waterfront", "United States"),
+    ("Playa Larga (rareza: Flamenco Andino)", "Chile"),
     ("Lake Champlain (Vermont)", "United States"),
     ("Lake Placid (New York)", "United States"),
 ]
@@ -39,6 +41,9 @@ def test_finds_wording_in_other_languages(tmp_path):
     assert tags.loc["area general", "looks_like"] == "general_area"
     assert tags.loc["please use more specific hotspots", "pct_general_area"] == 100
     assert tags.loc["vermont", "looks_like"] is None
+    assert tags.loc["rareza: flamenco andino", "looks_like"] == "stakeout"
+    assert tags.loc["rareza: flamenco andino", "pct_stakeout"] == 0  # missed for now
+    assert int(result["summary"].iloc[0]["stakeout"]) == 1  # the English one
     phrases = result["phrases"]
     missed = set(phrases[phrases["pct_already_flagged"] < 50]["phrase"])
     assert {"propiedad privada", "acesso restrito"} <= missed
@@ -48,5 +53,6 @@ def test_writes_report_and_csvs(tmp_path):
     source = _db(tmp_path)
     report = eda.write_outputs(eda.analyse(source), source, tmp_path / "out")
     text = report.read_text(encoding="utf-8")
-    assert "acceso restringido" in text and "area general" in text
+    assert "acceso restringido" in text and "area general" in text and "rareza" in text
+    assert "## Bracketed tags that look like stakeout" in text
     assert (tmp_path / "out" / "phrases.csv").exists()

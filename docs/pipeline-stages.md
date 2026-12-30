@@ -160,8 +160,8 @@ uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out dat
 ```
 
 It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases
-around access-like and general-area words from a list in many languages and scripts, and what the
-current patterns already catch. It also takes an EBD file or the other EDA's observations.parquet.
+around access-like, general-area and stakeout words from lists in many languages and scripts, and
+what the current patterns already catch, for all three flags. It also takes an EBD file or the other EDA's observations.parquet.
 
 ## EDA on a state file
 

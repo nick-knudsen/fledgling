@@ -1,6 +1,7 @@
 """EDA of hotspot names, to find every way they say a hotspot has restricted
-access, or is a general area that asks for a more specific hotspot, in any
-language, before the name filters are settled.
+access, is a general area that asks for a more specific hotspot, or is a
+stakeout for one rare bird, in any language, before the name filters are
+settled.
 
 Run it on the world database (hotspots worldwide), or on one state's eBird
 Basic Dataset file or the observations.parquet the other EDA script makes:
@@ -14,8 +15,8 @@ It doesn't guess languages. It counts three things:
    or "(please use more specific hotspots)", by how many hotspots and countries
    use it. eBird hotspot names put such notes in tags, so they show up near the
    top in whatever language they're written.
-2. Phrases around access-like and general-area words from lists in many
-   languages and scripts, to catch notes written outside brackets ("Finca X -
+2. Phrases around access-like, general-area and stakeout words from lists in
+   many languages and scripts, to catch notes written outside brackets ("Finca X -
    propiedad privada", "Parque Y--area geral").
 3. What the current filters catch, by country.
 
@@ -73,9 +74,30 @@ GENERAL_AREA_STEMS: tuple[str, ...] = (
     # Cyrillic, Greek, CJK
     "общ", "γενικ", "一般", "全域", "全体", "全区", "전체", "일반",
 )
+# Stakeouts are hotspots made for one rare bird, usually for a short time, so
+# besides "stakeout" look for words for a rarity, a vagrant and a temporary spot.
+STAKEOUT_STEMS: tuple[str, ...] = (
+    # English
+    "stakeout", "stake-out", "stake out", "staked out", "rarity", "rare bird", "vagrant",
+    "twitch", "temporary", "continuing",
+    # Spanish, Portuguese, Italian, French, Catalan
+    "rareza", "ave rara", "aves raras", "divagante", "accidental", "temporal", "raridade",
+    "vagante", "temporari", "rarita", "uccello raro", "accidentale",
+    "rarete", "oiseau rare", "erratique", "occasionnel", "temporaire",
+    # German, Dutch, Nordic
+    "seltenheit", "seltener vogel", "irrgast", "ausnahmeerscheinung", "zeldzaamheid",
+    "dwaalgast", "zeldzame", "tijdelijk", "sjaelden", "sallsynt", "harvinainen", "sjelden",
+    # Central and Eastern Europe, Turkey
+    "rzadkosc", "zalatuj", "vzacn", "nadir",
+    # Cyrillic, Greek, Hebrew, Arabic
+    "залет", "залёт", "редк", "σπάνι", "נדיר", "نادر",
+    # Chinese, Japanese, Korean, Thai
+    "迷鸟", "迷鳥", "稀有", "珍鳥", "珍稀", "희귀", "미조", "หายาก",
+)
 CATEGORIES = {
     "restricted_access": (ACCESS_STEMS, fdp.RESTRICTED_ACCESS_PATTERNS),
     "general_area": (GENERAL_AREA_STEMS, fdp.GENERAL_AREA_PATTERNS),
+    "stakeout": (STAKEOUT_STEMS, fdp.STAKEOUT_PATTERNS),
 }
 
 
@@ -177,7 +199,8 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
     s = result["summary"].iloc[0]
     tags, phrases = result["tags"], result["phrases"]
     flagged = ", ".join(f"{int(s[name]):,} {name}" for name in CATEGORIES)
-    lines = [f"# Restricted-access and general-area wording in hotspot names ({source.name})", "",
+    lines = [f"# Restricted-access, general-area and stakeout wording in hotspot names "
+             f"({source.name})", "",
              f"{int(s['hotspots']):,} hotspots; the current filters flag {flagged}.", ""]
     for name in CATEGORIES:
         lines += [f"## Bracketed tags that look like {name}", "",
