@@ -26,6 +26,12 @@ let activeTripId = null;
 let seenSpecies = new Set();
 let tripDirty = false; // anything unsaved, including new search results
 let itineraryDirty = false; // unsaved itinerary edits, which leaving the page would lose
+let mockResultsActive = false; // the tour is showing its sample results
+
+// A shared link carries its search in the query string (see "Shareable links")
+const LINK_KEYS = ["species", "targets", "country", "state", "county", "lat", "lon", "start", "end"];
+const linkParams = new URLSearchParams(window.location.search);
+const openedFromLink = LINK_KEYS.some(key => linkParams.has(key));
 
 applyTheme(getSystemTheme());
 
@@ -278,6 +284,11 @@ function loadTrip(tripId) {
     lastResultsData = structuredClone(trip.resultsData);
     excludedLocalityIds = lastRequestBody?.exclude_locality_ids || [];
     resultsMode = "plan";
+    setPageQuery(buildSearchQuery({
+        ...trip.searchParams,
+        body: lastRequestBody,
+        speciesCodes: selectedSpeciesList.map(sp => sp.speciesCode),
+    }));
     applySidebarFromTrip(trip);
     lockSidebar();
     updateTripSelectDisplay();
@@ -597,7 +608,7 @@ let selectedCountries = new Set();
 let selectedStates = new Set();
 let selectedCounties = new Set();
 
-fetch("/api/search-areas")
+const searchAreasReady = fetch("/api/search-areas")
     .then(r => r.json())
     .then(data => {
         searchAreas = data;
@@ -1648,6 +1659,10 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
     }
 
     lastRequestBody = body;
+    const searchQuery = buildSearchQuery({
+        targetMode, lifelistSource, listType, searchMode, locationName, body,
+        speciesCodes: selectedSpeciesList.map(sp => sp.speciesCode),
+    });
 
     try {
         const resp = await fetch("/api/optimize", {
@@ -1672,6 +1687,7 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
         const data = await resp.json();
         data.noun = noun;
         data.next_offset = k;
+        setPageQuery(searchQuery);
         newlyLoadedIds.clear();
         startRecentSightings(data.hotspots);
         renderResults(data);
@@ -2233,7 +2249,7 @@ function renderExploreView() {
 
     let html = `
         <div class="section-title-row">
-            <div class="section-title">Recommended Hotspots</div>
+            <div class="section-title">Recommended Hotspots${copyLinkButton()}</div>
             <div class="expand-collapse-btns">
                 <button class="expand-collapse-btn" id="expand-all-btn">Expand All</button>
                 <button class="expand-collapse-btn" id="collapse-all-btn">Collapse All</button>
@@ -2903,7 +2919,7 @@ let activeDropdownIndex = -1;
 updateOptimizeBtn();
 
 let speciesFuse = null;
-fetch("/api/species")
+const speciesReady = fetch("/api/species")
     .then(r => r.json())
     .then(data => {
         allSpecies = data;
@@ -3195,6 +3211,13 @@ speciesInput.addEventListener("focus", () => {
             prefer: "bottom"
         },
         {
+            // Only in Explore, once the address holds a search. Otherwise this stop is skipped
+            selector: "#copy-link-btn:not([hidden])",
+            title: "Share a Search",
+            desc: "Copy a link that runs the same search, so you can share it or come back to it later. An uploaded life list stays out of the link.",
+            prefer: "bottom"
+        },
+        {
             selector: ".hotspot-card",
             title: "Hotspot Cards",
             desc: "The green number is how many targets to expect here. Open a card for each bird's odds, recent sighting status, and helpful links.",
@@ -3271,7 +3294,6 @@ speciesInput.addEventListener("focus", () => {
 
     let currentStep = 0;
     let currentHighlight = null;
-    let mockResultsActive = false;
     let spotlight = null; // backdrop cutout in viewport coordinates, null until the first step shows
     let animationFrame = null;
 
@@ -3529,20 +3551,18 @@ speciesInput.addEventListener("focus", () => {
         frame(startTime);
     }
 
+    // The cutout ends where the highlight's ring does, with corners to match.
     function cutOutSpotlight() {
-        const pad = 8;
+        const pad = 6; // the ring's width
+        const r = 12; // the highlight's corner radius plus the ring
         const left = spotlight.left - pad;
         const top = spotlight.top - pad;
-        const right = spotlight.right + pad;
-        const bottom = spotlight.bottom + pad;
-        backdrop.style.clipPath = `polygon(
-            0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%,
-            ${left}px ${top}px,
-            ${left}px ${bottom}px,
-            ${right}px ${bottom}px,
-            ${right}px ${top}px,
-            ${left}px ${top}px
-        )`;
+        const width = spotlight.right - spotlight.left + 2 * pad;
+        const height = spotlight.bottom - spotlight.top + 2 * pad;
+        const corner = (x, y) => `a${r} ${r} 0 0 1 ${x} ${y}`;
+        backdrop.style.clipPath = `path(evenodd, "M0 0H9999V9999H0Z`
+            + `M${left + r} ${top}h${width - 2 * r}${corner(r, r)}v${height - 2 * r}${corner(-r, r)}`
+            + `h${2 * r - width}${corner(-r, -r)}v${2 * r - height}${corner(r, -r)}Z")`;
     }
 
     function getBubblePosition(targetRect, prefer, mobilePrefer) {
@@ -3589,6 +3609,13 @@ speciesInput.addEventListener("focus", () => {
         top = Math.max(8, Math.min(top, vh - bh - 8));
         left = Math.max(8, Math.min(left, vw - bw - 8));
 
+        // Aim the arrow at the target, which the clamping may have moved off the
+        // bubble's center, but keep it clear of the rounded corners.
+        const aim = (center, size) => Math.max(18, Math.min(center, size - 18)) + "px";
+        const vertical = arrow === "top" || arrow === "bottom";
+        bubble.style.setProperty("--arrow-pos", vertical
+            ? aim((targetRect.left + targetRect.right) / 2 - left, bubble.offsetWidth)
+            : aim((targetRect.top + targetRect.bottom) / 2 - top, bh));
         bubble.setAttribute("data-arrow", arrow);
         return { top, left };
     }
@@ -3622,8 +3649,8 @@ speciesInput.addEventListener("focus", () => {
     // Help button — shows welcome dialog
     document.getElementById("tour-help-btn").addEventListener("click", showWelcome);
 
-    // Auto-start on first visit
-    if (!localStorage.getItem(STORAGE_KEY)) {
+    // Auto-start on first visit, unless a shared link is about to show results
+    if (!localStorage.getItem(STORAGE_KEY) && !openedFromLink) {
         setTimeout(showWelcome, 500);
     }
 })();
@@ -3680,3 +3707,245 @@ speciesInput.addEventListener("focus", () => {
     mq.addEventListener("change", onMediaChange);
     onMediaChange(mq);
 })();
+
+// ── Shareable links ──────────────────────────────────────────────────
+// The page URL carries the search form's inputs, Grafana style, so a copied
+// link reruns the same search live when it opens. Nothing is stored on the
+// server: results can drift as the data updates, and the page shows which
+// eBird release it used. An uploaded life list never goes in the URL; a link
+// made from one opens with Upload Life List selected for the visitor's own.
+//
+//   species   eBird species code, repeated (By Search). Absent: all species.
+//   targets   "lifelist" for a search against an uploaded life list
+//   list      "year" for a year list (with targets=lifelist)
+//   country   country name, repeated
+//   state     state or province name, repeated
+//   county    "State:County", repeated
+//   lat, lon, minutes, from   driving-time search; from is the place's label
+//   start, end   MM-DD
+//   confidence   detection confidence level
+//
+// Hotspots removed from results, species marked as seen and "load more" stay
+// out of the link: they're one person's edits, not the search.
+
+const COUNTY_SEPARATOR = ":";
+
+function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, locationName, body, speciesCodes }) {
+    if (!body) return "";
+    const params = new URLSearchParams();
+    if (targetMode === "search") {
+        for (const code of speciesCodes || []) params.append("species", code);
+    } else if (lifelistSource === "upload") {
+        params.set("targets", "lifelist");
+        if (listType === "year") params.set("list", "year");
+    }
+    if (searchMode === "driving") {
+        params.set("lat", body.center_lat.toFixed(4));
+        params.set("lon", body.center_lon.toFixed(4));
+        params.set("minutes", body.max_driving_minutes);
+        if (locationName) params.set("from", locationName);
+    } else {
+        for (const country of body.countries || []) params.append("country", country);
+        for (const state of body.states || []) params.append("state", state);
+        for (const { state, county } of body.state_counties || []) {
+            params.append("county", `${state}${COUNTY_SEPARATOR}${county}`);
+        }
+    }
+    params.set("start", body.start_date.slice(5));
+    params.set("end", body.end_date.slice(5));
+    params.set("confidence", body.confidence);
+    // URLSearchParams escapes characters a query string allows as they are
+    return params.toString().replace(/%3A/gi, ":").replace(/%2C/gi, ",");
+}
+
+// Replace, not push: each search would otherwise add a Back step.
+function setPageQuery(query) {
+    const url = query ? `${window.location.pathname}?${query}` : window.location.pathname;
+    if (url !== window.location.pathname + window.location.search) {
+        history.replaceState(history.state, "", url);
+    }
+}
+
+const LINK_ICON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>`;
+
+// Only in Explore: in Plan it could look like it shares the itinerary. The
+// tour's sample results have no link to copy, but still show the button.
+function copyLinkButton() {
+    const attrs = mockResultsActive ? ' style="pointer-events: none"' : window.location.search ? "" : " hidden";
+    return `<button type="button" id="copy-link-btn" class="copy-link-btn"${attrs} aria-label="Copy link to this search"
+        title="Copy a link that runs this search. An uploaded life list isn't included.">${LINK_ICON}</button>`;
+}
+
+// On the container, since the heading is redrawn with the results
+document.getElementById("results").addEventListener("click", (e) => {
+    if (e.target.closest("#copy-link-btn")) copySearchLink();
+});
+
+// The address holds the last search that ran, so it's the link to copy.
+async function copySearchLink() {
+    const btn = document.getElementById("copy-link-btn");
+    const url = window.location.href;
+    let copied = false;
+    try {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+    } catch {
+        // No clipboard API, as over plain http when testing on a phone
+        const area = document.createElement("textarea");
+        area.value = url;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        try { copied = document.execCommand("copy"); } catch { /* fall through */ }
+        area.remove();
+    }
+    if (!copied) {
+        window.prompt("Copy this link:", url);
+        return;
+    }
+    btn.classList.add("copied"); // shows "Link copied" beside the icon
+    btn.setAttribute("aria-label", "Link copied");
+    clearTimeout(btn._resetTimer);
+    btn._resetTimer = setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.setAttribute("aria-label", "Copy link to this search");
+    }, 2000);
+}
+
+function parseMonthDay(value) {
+    const m = /^(\d{1,2})-(\d{1,2})$/.exec(value || "");
+    if (!m) return null;
+    const month = Number(m[1]);
+    const day = Number(m[2]);
+    if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1]) return null;
+    return { month, day };
+}
+
+function setDateSelects(prefix, { month, day }) {
+    const monthSel = document.getElementById(`${prefix}-month`);
+    monthSel.value = month;
+    monthSel.dispatchEvent(new Event("change"));
+    document.getElementById(`${prefix}-day`).value = day;
+}
+
+function clickToggle(selector) {
+    const btn = document.querySelector(selector);
+    if (btn && !btn.classList.contains("active")) btn.click();
+}
+
+// The link's regions, keeping only those this database has. Needs the region
+// lists, so it runs once they load.
+function linkRegionBody(params) {
+    const countries = params.getAll("country").filter(c => searchAreas[c]);
+    const inCountries = state => (countries.length > 0 ? countries : Object.keys(searchAreas))
+        .some(c => searchAreas[c][state]);
+    const states = params.getAll("state").filter(inCountries);
+    const stateCounties = parseLinkCounties(params)
+        .filter(p => Object.values(searchAreas).some(c => c[p.state]?.includes(p.county)));
+    const body = {};
+    if (stateCounties.length > 0) body.state_counties = stateCounties;
+    else if (states.length > 0) body.states = states;
+    if (stateCounties.length === 0 && countries.length > 0) body.countries = countries;
+    else if (body.states) {
+        // States alone: select the countries they're in (some share names)
+        body.countries = Object.keys(searchAreas).filter(c => states.some(st => searchAreas[c][st]));
+    }
+    return body;
+}
+
+function parseLinkCounties(params) {
+    return params.getAll("county").map(value => {
+        const i = value.indexOf(COUNTY_SEPARATOR);
+        return i < 0 ? null : { state: value.slice(0, i), county: value.slice(i + 1) };
+    }).filter(Boolean);
+}
+
+function hasLinkLocation(params) {
+    const lat = parseFloat(params.get("lat"));
+    const lon = parseFloat(params.get("lon"));
+    return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+}
+
+// Fill the sidebar from a link, all but the species, without waiting for the
+// species or region lists, so the search can start as soon as possible. The
+// regions go in as the link names them; the server matches names, so one it
+// doesn't have just finds nothing. Returns false for a life list search,
+// which waits for the visitor's upload.
+function applyLinkParams(params) {
+    if (params.getAll("species").length > 0) {
+        clickToggle('.target-mode-btn[data-mode="search"]');
+    } else if (params.get("targets") === "lifelist") {
+        clickToggle('.target-mode-btn[data-mode="lifelist"]');
+        clickToggle('.lifelist-source-btn[data-source="upload"]');
+        if (params.get("list") === "year") clickToggle('.list-type-btn[data-type="year"]');
+    }
+
+    if (hasLinkLocation(params)) {
+        const minutes = parseInt(params.get("minutes"));
+        clickToggle('.search-mode-btn[data-mode="driving"]');
+        restoreDrivingArea({
+            center_lat: parseFloat(params.get("lat")),
+            center_lon: parseFloat(params.get("lon")),
+            max_driving_minutes: minutes >= 1 && minutes <= 480 ? minutes : 20,
+        }, params.get("from"));
+    } else {
+        const stateCounties = parseLinkCounties(params);
+        const body = {};
+        if (stateCounties.length > 0) body.state_counties = stateCounties;
+        else if (params.has("state")) body.states = params.getAll("state");
+        if (stateCounties.length === 0 && params.has("country")) body.countries = params.getAll("country");
+        restoreRegionArea(body);
+    }
+
+    const start = parseMonthDay(params.get("start"));
+    const end = parseMonthDay(params.get("end"));
+    if (start) setDateSelects("start", start);
+    if (end) setDateSelects("end", end);
+    // Applies to this search only; the visitor's saved setting stays as it was
+    if (params.has("confidence")) setConfidence(params.get("confidence"));
+
+    updateOptimizeBtn();
+    if (targetMode === "lifelist" && lifelistSource === "upload") {
+        const status = document.getElementById("file-status");
+        status.textContent = "Upload your MyEBirdData.csv to run this search against your own list";
+        return false;
+    }
+    return true;
+}
+
+// Species codes need the species list. Codes it doesn't have are dropped.
+function applyLinkSpecies(params) {
+    for (const code of params.getAll("species")) {
+        const sp = allSpecies.find(s => s.speciesCode === code);
+        if (sp) selectSpecies(sp);
+    }
+}
+
+if (openedFromLink) {
+    const results = document.getElementById("results");
+    const defaultResults = results.innerHTML;
+    const runs = applyLinkParams(linkParams);
+    // Say what's coming instead of showing the empty page while it loads
+    if (runs) results.innerHTML = '<div class="empty-state"><p>Loading the shared search...</p></div>';
+
+    const speciesStep = linkParams.has("species")
+        ? speciesReady.then(() => applyLinkSpecies(linkParams))
+        : Promise.resolve();
+    speciesStep
+        .then(() => {
+            const btn = document.getElementById("optimize-btn");
+            if (runs && !btn.disabled) btn.click(); // also folds the sidebar away on phones
+            else if (runs) results.innerHTML = defaultResults;
+        })
+        .catch(err => {
+            console.error("Couldn't open the shared search:", err);
+            results.innerHTML = defaultResults;
+        });
+
+    // Show the link's regions in the region lists once they load
+    searchAreasReady
+        .then(() => { if (searchMode === "region") restoreRegionArea(linkRegionBody(linkParams)); })
+        .catch(() => {});
+}
