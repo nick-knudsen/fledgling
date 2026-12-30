@@ -407,8 +407,9 @@ function restoreDrivingArea(body, name) {
     centerLat = body.center_lat;
     centerLon = body.center_lon;
     const coordinates = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
-    locationName = name || coordinates; // older trips didn't save the name
-    locationInput.value = locationName;
+    // Older trips didn't save a name
+    locationName = name && name !== CURRENT_LOCATION_LABEL ? name : null;
+    locationInput.value = locationName || coordinates;
     locationSelected.textContent = coordinates;
     document.getElementById("max-driving-minutes").value = body.max_driving_minutes;
 }
@@ -599,6 +600,8 @@ let searchMode = "region"; // "region" or "driving"
 let centerLat = null;
 let centerLon = null;
 let locationName = null;
+// What earlier versions saved and linked as the name of the browser's location
+const CURRENT_LOCATION_LABEL = "Current location";
 let nominatimTimeout = null;
 let activeLocationIndex = -1;
 
@@ -1193,10 +1196,12 @@ document.getElementById("use-my-location").addEventListener("click", () => {
         (pos) => {
             centerLat = pos.coords.latitude;
             centerLon = pos.coords.longitude;
-            locationName = "Current location";
-            locationInput.value = "Current location";
+            // No place name: the box shows the coordinates, and a link carries
+            // only lat and lon
+            locationName = null;
+            locationInput.value = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
             locationDropdown.classList.remove("open");
-            locationSelected.textContent = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
+            locationSelected.textContent = locationInput.value;
             btn.disabled = false;
             updateOptimizeBtn();
         },
@@ -3656,6 +3661,8 @@ speciesInput.addEventListener("focus", () => {
 })();
 
 // Mobile sidebar toggle
+let foldSidebarNow = () => {};
+let unfoldSidebar = () => {};
 (() => {
     const toggle = document.getElementById("sidebar-toggle");
     const sidebar = document.querySelector(".sidebar");
@@ -3706,6 +3713,20 @@ speciesInput.addEventListener("focus", () => {
 
     mq.addEventListener("change", onMediaChange);
     onMediaChange(mq);
+
+    // A link that runs a search starts with the form folded away on phones, so
+    // it doesn't fill in and then slide shut while the search runs
+    foldSidebarNow = () => {
+        if (!mq.matches) return;
+        sidebar.style.transition = "none";
+        sidebar.classList.add("collapsed");
+        sidebar.style.maxHeight = "0";
+        sidebar.offsetHeight; // apply it before the transition comes back
+        sidebar.style.transition = "";
+    };
+    unfoldSidebar = () => {
+        if (mq.matches && sidebar.classList.contains("collapsed")) setExpanded();
+    };
 })();
 
 // ── Shareable links ──────────────────────────────────────────────────
@@ -3928,7 +3949,10 @@ if (openedFromLink) {
     const defaultResults = results.innerHTML;
     const runs = applyLinkParams(linkParams);
     // Say what's coming instead of showing the empty page while it loads
-    if (runs) results.innerHTML = '<div class="empty-state"><p>Loading the shared search...</p></div>';
+    if (runs) {
+        results.innerHTML = '<div class="empty-state"><p>Loading the shared search...</p></div>';
+        foldSidebarNow();
+    }
 
     const speciesStep = linkParams.has("species")
         ? speciesReady.then(() => applyLinkSpecies(linkParams))
@@ -3936,12 +3960,17 @@ if (openedFromLink) {
     speciesStep
         .then(() => {
             const btn = document.getElementById("optimize-btn");
-            if (runs && !btn.disabled) btn.click(); // also folds the sidebar away on phones
-            else if (runs) results.innerHTML = defaultResults;
+            if (runs && !btn.disabled) btn.click();
+            else if (runs) {
+                // Nothing to search with, so show the form again
+                results.innerHTML = defaultResults;
+                unfoldSidebar();
+            }
         })
         .catch(err => {
             console.error("Couldn't open the shared search:", err);
             results.innerHTML = defaultResults;
+            unfoldSidebar();
         });
 
     // Show the link's regions in the region lists once they load
