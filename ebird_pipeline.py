@@ -21,6 +21,7 @@ completed stage or region.
 """
 
 import argparse
+import gzip
 import logging
 import os
 import re
@@ -121,6 +122,13 @@ def world_download_url(release: str) -> str:
 
 
 def log_download_instructions(release, archive_path):
+    for link, target in broken_links(release).items():
+        log.error(f"{link} links to {target}, which doesn't exist. Make the link again with "
+                  "the file's real path (on WSL, Windows files are under /mnt/c/Users/...).")
+    if Path("data") != DATA_DIR:
+        log.error(f"No observations file at {RAW_DIR}/ebd_{release}.txt (or .txt.gz). For a "
+                  "test run, link or copy the state's EBD observations file there.")
+        return
     log.error(f"No {archive_path.name}, extracted world file, or completed split "
               f"in {RAW_DIR}. Download the world tar first:")
     log.error("  1. Log into eBird in your browser and start downloading the world "
@@ -172,6 +180,41 @@ def find_world_file(release):
         if path.exists():
             return path
     return None
+
+
+def broken_links(release):
+    """Links in RAW_DIR named like the world file whose target doesn't exist,
+    as {link: target}. A link made with a path that isn't there (on WSL, say,
+    ~/Downloads instead of /mnt/c/Users/<name>/Downloads) looks like a missing
+    file otherwise."""
+    links = {}
+    for suffix in (".txt", ".txt.gz"):
+        path = RAW_DIR / f"ebd_{release}{suffix}"
+        if path.is_symlink() and not path.exists():
+            links[path] = os.readlink(path)
+    return links
+
+
+# The observations file has these columns; the sampling event file
+# (..._sampling.txt) has the checklists without them.
+OBSERVATION_COLUMNS = ("COMMON NAME", "OBSERVATION COUNT")
+
+
+def observation_file_problem(path):
+    """Why `path` isn't an EBD observations file, or None when it looks like one."""
+    opener = gzip.open if str(path).endswith(".gz") else open
+    try:
+        with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+            header = f.readline().rstrip("\r\n").split("\t")
+    except OSError as e:
+        return f"{path} can't be read: {e}"
+    missing = [c for c in OBSERVATION_COLUMNS if c not in header]
+    if not missing:
+        return None
+    if "SAMPLING EVENT IDENTIFIER" in header:
+        return (f"{path} looks like the sampling event file (checklists without species). "
+                "Use the observations file: the one without _sampling in its name.")
+    return f"{path} isn't an EBD observations file: its header has no {', '.join(missing)}."
 
 
 def _duckdb_scratch(memory_limit):
@@ -740,6 +783,10 @@ def main():
         world_file = find_world_file(release)
         if world_file is None:
             log_download_instructions(release, archive_path)
+            sys.exit(1)
+        problem = observation_file_problem(world_file)
+        if problem:
+            log.error(problem)
             sys.exit(1)
         regions = split_world_file(world_file, memory_limit)
         log.info(f"{world_file} is no longer needed; delete it to reclaim disk space.")
