@@ -103,10 +103,6 @@ def measure_windows(source_sql: str, latest_year: int | None) -> pd.DataFrame:
     con = duckdb.connect()
     fdp.build_region_tables(con, source_sql, latest_year)
     rows = []
-    for table_name in ("region_detections", "region_checklists"):
-        for w, n in con.execute(f"SELECT window_years, COUNT(*) FROM {table_name} "
-                                "GROUP BY 1 ORDER BY 1").fetchall():
-            rows.append({"table": table_name, "window_years": w, "rows": n})
     # region_counts keeps one row per hotspot, day and species, with a (k, n)
     # pair per window: a window's rows are where its k is above 0.
     for w in (fdp.ALL_YEARS, *fdp.RECENT_WINDOWS):

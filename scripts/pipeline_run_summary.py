@@ -148,121 +148,10 @@ def summarize(db: Path) -> dict[str, pd.DataFrame]:
                 SELECT level, count(*) AS regions, min(first_year) AS first_year,
                     max(last_year) AS last_year
                 FROM regions GROUP BY 1 ORDER BY 1""").fetchdf()
-            out["region_checklists"] = con.execute("""
-                SELECT r.region_code, r.level, r.name, c.window_years, sum(c.n) AS checklists,
-                    (SELECT count(DISTINCT common_name) FROM region_detections d
-                     WHERE d.region_code = r.region_code AND d.window_years = c.window_years)
-                        AS species
-                FROM region_checklists c JOIN regions r USING (region_code)
-                GROUP BY ALL ORDER BY r.level, checklists DESC""").fetchdf()
 
         return out
     finally:
         con.close()
-
-
-# Minimum years present to count as regular, as looked at for the vagrant
-# cutoff (Notion: "EDA: vagrant cutoff by years present"). 1 keeps everything.
-CUTOFFS = (1, 2, 3, 4, 5)
-
-
-def latest_year(db: Path) -> int | None:
-    """The release year the year masks count back from, e.g. 2026 for relNov-2026."""
-    con = duckdb.connect(str(db), read_only=True)
-    try:
-        row = con.execute("SELECT value FROM dataset_info WHERE key = 'release'").fetchone()
-    except duckdb.Error:
-        row = None
-    finally:
-        con.close()
-    match = re.search(r"(\d{4})$", row[0]) if row else None
-    return int(match.group(1)) if match else None
-
-
-def mask_years(mask: int, latest: int) -> list[int]:
-    """The years set in a year mask, newest first."""
-    return [latest - i for i in range(64) if (int(mask) >> i) & 1]
-
-
-def has_year_masks(db: Path) -> bool:
-    con = duckdb.connect(str(db), read_only=True)
-    try:
-        return bool(_columns(con, "region_species_years"))
-    finally:
-        con.close()
-
-
-def vagrant_cutoffs(db: Path, window_years: int = 10,
-                    cutoffs: tuple[int, ...] = CUTOFFS) -> pd.DataFrame:
-    """For every region: how many species, and what share of all detections,
-    each cutoff would drop (a species is dropped when it was reported in fewer
-    than `cutoff` distinct years of the window)."""
-    drops = ", ".join(
-        f'count(*) FILTER (WHERE years_present < {c}) AS "drop under {c} yrs", '
-        f'round(100 * COALESCE(sum(k) FILTER (WHERE years_present < {c}), 0) '
-        f'/ NULLIF(sum(k), 0), 2) '
-        f'AS "pct detections under {c} yrs"'
-        for c in cutoffs if c > 1)
-    con = duckdb.connect(str(db), read_only=True)
-    try:
-        return con.execute(f"""
-            WITH k AS (
-                SELECT region_code, common_name, sum(k) AS k FROM region_detections
-                WHERE window_years = $w GROUP BY ALL
-            ), n AS (
-                SELECT region_code, sum(n)::BIGINT AS checklists FROM region_checklists
-                WHERE window_years = $w GROUP BY ALL
-            ), sp AS (
-                SELECT s.region_code, s.common_name, s.years_present, COALESCE(k.k, 0) AS k
-                FROM region_species_years s LEFT JOIN k USING (region_code, common_name)
-                WHERE s.window_years = $w
-            ), names AS (
-                SELECT region_code, level, name FROM regions
-                UNION ALL SELECT major_code, 'major', name FROM major_regions
-            )
-            SELECT * FROM (
-                SELECT sp.region_code, names.level, names.name, y.years_with_data,
-                    n.checklists, count(*) AS species, {drops}
-                FROM sp
-                LEFT JOIN names USING (region_code)
-                LEFT JOIN region_years y
-                    ON y.region_code = sp.region_code AND y.window_years = $w
-                LEFT JOIN n ON n.region_code = sp.region_code
-                GROUP BY ALL
-            )
-            ORDER BY CASE level WHEN 'major' THEN 0 WHEN 'country' THEN 1
-                WHEN 'subnational1' THEN 2 ELSE 3 END, checklists DESC""",
-            {"w": window_years}).fetchdf()
-    finally:
-        con.close()
-
-
-def boundary_species(db: Path, region_code: str, window_years: int = 10,
-                     max_years: int = 5) -> pd.DataFrame:
-    """Species reported in `max_years` or fewer distinct years of the window in
-    one region, rarest first, with the years themselves: the ones to eyeball
-    for known vagrants against rare regulars and irruptive species."""
-    latest = latest_year(db)
-    con = duckdb.connect(str(db), read_only=True)
-    try:
-        df = con.execute("""
-            SELECT s.common_name, s.years_present, s.year_mask,
-                COALESCE(sum(d.k), 0)::BIGINT AS detections,
-                (SELECT sum(n)::BIGINT FROM region_checklists c WHERE c.region_code = $r
-                 AND c.window_years = $w) AS checklists
-            FROM region_species_years s
-            LEFT JOIN region_detections d ON d.region_code = s.region_code
-                AND d.window_years = s.window_years AND d.common_name = s.common_name
-            WHERE s.region_code = $r AND s.window_years = $w AND s.years_present <= $m
-            GROUP BY ALL
-            ORDER BY s.years_present, detections, s.common_name""",
-            {"r": region_code, "w": window_years, "m": max_years}).fetchdf()
-    finally:
-        con.close()
-    if latest is not None:
-        df["years"] = [", ".join(map(str, mask_years(m, latest))) for m in df["year_mask"]]
-    df["frequency_pct"] = (100 * df["detections"] / df["checklists"]).round(3)
-    return df.drop(columns=["year_mask"])
 
 
 def synthetic_naming(run: Path) -> dict[str, pd.DataFrame] | None:
@@ -284,33 +173,6 @@ def synthetic_naming(run: Path) -> dict[str, pd.DataFrame] | None:
     return syn.naming_summary(clusters, syn.SyntheticConfig())
 
 
-def species_in(db: Path, region_code: str) -> list[str]:
-    con = duckdb.connect(str(db), read_only=True)
-    try:
-        return [r[0] for r in con.execute("""
-            SELECT common_name FROM region_detections WHERE region_code = ?
-            GROUP BY 1 ORDER BY sum(k) DESC""", [region_code]).fetchall()]
-    finally:
-        con.close()
-
-
-def bar_chart(db: Path, region_code: str, species: str, window_years: int = 0) -> pd.DataFrame:
-    """eBird-style frequency by week (1..48) for one species in one region."""
-    con = duckdb.connect(str(db), read_only=True)
-    try:
-        return con.execute("""
-            SELECT w.week, c.n AS checklists, COALESCE(d.k, 0) AS detections,
-                round(COALESCE(d.k, 0) / NULLIF(c.n, 0), 4) AS frequency
-            FROM range(1, 49) w(week)
-            LEFT JOIN region_checklists c ON c.week = w.week AND c.region_code = $1
-                AND c.window_years = $3
-            LEFT JOIN region_detections d ON d.week = w.week AND d.region_code = $1
-                AND d.window_years = $3 AND d.common_name = $2
-            ORDER BY w.week""", [region_code, species, window_years]).fetchdf()
-    finally:
-        con.close()
-
-
 def compare(runs: dict[str, Path]) -> pd.DataFrame:
     """One column per run with the headline numbers."""
     columns = {}
@@ -319,10 +181,6 @@ def compare(runs: dict[str, Path]) -> pd.DataFrame:
         log = parse_log(run / "pipeline.log")
         h = s["hotspots"].iloc[0].to_dict()
         rows = dict(zip(s["tables"]["table"], s["tables"]["rows"], strict=True))
-        state_rows = s.get("region_checklists", pd.DataFrame())
-        state_all = state_rows[(state_rows.get("region_code") == state)
-                               & (state_rows.get("window_years") == 0)] \
-            if not state_rows.empty else state_rows
         columns[state] = {
             "run minutes": log.get("wall_minutes"),
             "finalize minutes": log.get("finalize_minutes"),
@@ -332,10 +190,6 @@ def compare(runs: dict[str, Path]) -> pd.DataFrame:
             **{k: int(v) for k, v in h.items() if pd.notna(v)},
             "species": rows.get("taxa"),
             "detection_counts rows": rows.get("detection_counts"),
-            "region checklists (all years)": int(state_all["checklists"].sum())
-            if not state_all.empty else None,
-            "region species (all years)": int(state_all["species"].max())
-            if not state_all.empty else None,
         }
     return pd.DataFrame({state: pd.Series(values, dtype=object)
                          for state, values in columns.items()})
