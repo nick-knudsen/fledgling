@@ -73,8 +73,8 @@ class StateCounty(BaseModel):
 # Hotspots per request: the site asks for 10 at a time.
 MAX_RESULTS_PER_REQUEST = 50
 # Hotspots skipped by Load more. Each Load more reruns the greedy picks for
-# offset + k hotspots, so this bounds the real cost: 300 is 30 presses of Load more.
-MAX_OFFSET = 300
+# offset + k hotspots, so this bounds the real cost: 100 is 10 presses of Load more.
+MAX_OFFSET = 100
 # Every species in the taxonomy is about 11,000.
 MAX_LIFE_LIST = 20_000
 # Picked one at a time in the species search.

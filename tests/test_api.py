@@ -435,6 +435,19 @@ def test_optimize_at_the_limits_is_accepted(client):
     assert body["has_more"] is False
 
 
+def test_every_load_more_page_up_to_the_cap_is_accepted(client):
+    # The site asks for 10 at a time, so Load more sends offsets 10, 20, ...
+    assert api.MAX_OFFSET == 100
+    for offset in range(0, api.MAX_OFFSET + 1, 10):
+        _optimize(client, k=10, offset=offset)
+    resp = client.post(
+        "/api/optimize",
+        json={"start_date": "2023-04-10", "end_date": "2023-04-10", "k": 10,
+              "offset": api.MAX_OFFSET + 10},
+    )
+    assert resp.status_code == 422
+
+
 def test_load_more_stops_at_the_offset_cap(client, monkeypatch):
     # The fixture has 3 hotspots. With the cap at 1, the page at offset 1 is
     # the last one the site may ask for, so it reports nothing more even
