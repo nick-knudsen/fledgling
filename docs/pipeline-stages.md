@@ -18,9 +18,10 @@ on `combined_new.duckdb` before the swap, or stop the app first if you point it 
 ## What the split keeps
 
 Complete checklists only, at every locality type (hotspots and personal locations), with:
-species, exotic code, region codes and names, locality id, name, type and position, date, start
-time, observer, checklist and group ids, protocol, duration, distance and party size. An older
-split lacks some of these, and resuming from one stops with instructions to redo it.
+species, exotic code, region codes and names, locality id, name, type and position, date,
+observer, checklist and group ids, and protocol. Checklist effort (start time, duration, distance,
+party size) isn't kept: the effort table reads eBird's sampling event file. An older split lacks
+some of these, and resuming from one stops with instructions to redo it.
 
 ## Which checklists count
 

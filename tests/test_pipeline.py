@@ -816,9 +816,7 @@ def test_sightings_join_is_a_hash_join():
             'C' AS county, 'L' AS locality, i::BIGINT AS locality_id,
             CASE WHEN i % 2 = 0 THEN 'H' ELSE 'P' END AS locality_type,
             44.0 AS latitude, -73.0 AS longitude, DATE '2025-05-01' AS observation_date,
-            i AS checklist_id, i AS sampling_id, 'Traveling' AS protocol,
-            NULL::TIME AS start_time, 10 AS duration_minutes, 1.0 AS distance_km,
-            1 AS number_observers
+            i AS checklist_id, i AS sampling_id
         FROM range(100) t(i)
     """)
     con.execute("""

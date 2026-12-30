@@ -81,11 +81,7 @@ def ebd_source_sql(path: str | Path) -> str:
         TRY_CAST(REGEXP_EXTRACT("GROUP IDENTIFIER", '(\\d+)$') AS BIGINT) AS group_id,
         TRY_CAST(REGEXP_EXTRACT("OBSERVER ID", '(\\d+)$') AS BIGINT) AS observer_id,
         NULLIF("EXOTIC CODE", '') AS exotic_code,
-        NULLIF("PROTOCOL NAME", '') AS protocol,
-        TRY_CAST("TIME OBSERVATIONS STARTED" AS TIME) AS start_time,
-        TRY_CAST("DURATION MINUTES" AS FLOAT) AS duration_minutes,
-        TRY_CAST("EFFORT DISTANCE KM" AS FLOAT) AS distance_km,
-        TRY_CAST("NUMBER OBSERVERS" AS FLOAT) AS number_observers
+        NULLIF("PROTOCOL NAME", '') AS protocol
     FROM read_csv('{path}',
         delim='\\t', quote='', escape='', header=true,
         all_varchar=true, ignore_errors=true)
@@ -303,8 +299,7 @@ STAGING_SCHEMA = """
 # Columns the observation source must have. A world split written before the
 # region tables existed lacks these (it only held hotspot rows).
 REQUIRED_SOURCE_COLUMNS = (
-    "locality_type", "observer_id", "exotic_code", "protocol", "start_time",
-    "duration_minutes", "distance_km", "number_observers",
+    "locality_type", "observer_id", "exotic_code", "protocol",
 )
 
 # Every count table is built for all years (window_years = 0) and for the last
@@ -438,8 +433,7 @@ def sightings_sql(synthetic_members_sql: str | None = None) -> str:
         COALESCE(m.target_latitude, o.latitude) AS latitude,
         COALESCE(m.target_longitude, o.longitude) AS longitude,
         o.observation_date, o.checklist_id,
-        COALESCE(m.synthetic, false) AS synthetic, o.sampling_id,
-        o.protocol, o.start_time, o.duration_minutes, o.distance_km, o.number_observers
+        COALESCE(m.synthetic, false) AS synthetic, o.sampling_id
     FROM observations o
     LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
         -- One equality, so DuckDB plans a hash join. A second condition here
@@ -470,7 +464,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         locality, locality_type, locality_id, latitude, longitude, observation_date,
         CASE WHEN group_id IS NOT NULL THEN -group_id ELSE sampling_id END
             AS checklist_id,
-        sampling_id, protocol, start_time, duration_minutes, distance_km, number_observers
+        sampling_id
     FROM ({source_sql})
     WHERE observation_date IS NOT NULL {protocol_filter()} {exotic_filter(exclude_exotic)}
     ;
