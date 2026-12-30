@@ -20,8 +20,6 @@ Entries from before 1.0.0 are grouped by date only.
 - The world split now keeps personal-location rows (with a `locality_type` column) and the hotspot tables drop them
   later, so an existing split must be redone. Resuming from an old split stops with instructions.
 - Each region's staging inserts run in one transaction.
-- New `region_snapshots.py` exports a versioned SQLite snapshot per state (with its counties) and per country, plus
-  a `manifest.json`, for Birdbrain. See `docs/region-snapshots.md`.
 - Every count table also holds the latest 10 and 5 years (`window_years`). `/api/optimize` and `/api/hotspot-details`
   take an optional `recent_years` (5 or 10), and return 422 for it on a database built before this.
 - Synthetic hotspots: a pipeline stage clusters personal-location checklists (HDBSCAN, per county) into hotspots with

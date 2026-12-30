@@ -57,7 +57,6 @@ uv run python ebird_pipeline.py --release relOct-2026   # full world build -> da
 uv run python ebird_pipeline.py --swap-only             # combined_new -> combined (keeps combined_old)
 uv run python frequency_data_pipeline.py <ebd_region.txt> [out.duckdb]  # small DB from one region
 uv run python fetch_taxonomy.py [db_path]               # (re)fetch the species taxonomy table
-uv run python region_snapshots.py [--region US-VT]      # per-region SQLite snapshots for Birdbrain
 uv run python ebird_pipeline.py --hotspots-only [db]    # recompute hotspot flags only (seconds)
 ```
 
@@ -127,9 +126,8 @@ Serving schema (`combined.duckdb`):
 | `region_species_years` | `(region_code, window_years, common_name, year_mask, years_present)`: distinct years the species was reported, for a vagrant cutoff |
 
 The region tables count every complete checklist in the region, personal locations included,
-as eBird's bar charts do; the hotspot tables count hotspot checklists only. `region_snapshots.py`
-turns them into small per-region SQLite files for Birdbrain, described in
-[`docs/region-snapshots.md`](docs/region-snapshots.md).
+as eBird's bar charts do; the hotspot tables count hotspot checklists only. Birdbrain will read them
+through a Fledgling API endpoint (planned once this lands), not through files.
 
 ### Drive-time graph (driving-time filtering)
 

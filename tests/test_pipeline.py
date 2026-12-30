@@ -7,7 +7,6 @@ tables, eBird's 48 bar chart weeks over every complete checklist.
 """
 
 import random
-import sqlite3
 from collections import defaultdict
 from datetime import date, timedelta
 
@@ -16,7 +15,6 @@ import pytest
 
 import ebird_pipeline as ep
 import frequency_data_pipeline as fdp
-import region_snapshots as rs
 import synthetic_hotspots as syn
 from hotspot_optimizer import load_probability_matrix
 
@@ -432,32 +430,6 @@ def test_region_tables_count_personal_locations_and_vagrants(pipeline_env):
     personal = {c for r, c in in_week if r["LOCALITY TYPE"] == "P"}
     assert personal
     assert region_n == (len(hotspot_only) + len(personal),)
-
-
-def test_snapshot_from_pipeline_output_matches_reference(pipeline_env, tmp_path):
-    paths, world, rows = pipeline_env
-    _run(paths, world, 10_000_000)
-    con = duckdb.connect(str(paths["COMBINED_NEW"]))
-    con.execute("CREATE TABLE species (species_code VARCHAR, common_name VARCHAR, "
-                "category VARCHAR)")
-    codes = {sp: f"sp{i}" for i, sp in enumerate(SPECIES)}
-    con.executemany("INSERT INTO species VALUES (?, ?, 'species')",
-                    [(code, sp) for sp, code in codes.items()])
-    con.close()
-
-    manifest = rs.export_all(paths["COMBINED_NEW"], tmp_path / "snapshots")
-    expected_n, expected_k = _reference_region_counts(rows)
-    lite = sqlite3.connect(manifest.parent / "US-VT.sqlite")
-    actual = {(code, w, sp): list(blob) for code, w, sp, blob in lite.execute(
-        "SELECT region_code, window_years, species_code, weekly FROM frequency")}
-    lite.close()
-
-    expected: dict[tuple[str, int, str], list[int]] = {}
-    for (code, w, week, sp), k in expected_k.items():
-        if code.startswith("US-VT"):
-            weekly = expected.setdefault((code, w, codes[sp]), [0] * 48)
-            weekly[week - 1] = rs.encode_frequency(k, expected_n[(code, w, week)])
-    assert actual == expected
 
 
 @pytest.mark.parametrize("day,week", [

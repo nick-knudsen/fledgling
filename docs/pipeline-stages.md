@@ -10,7 +10,6 @@ observation pass are cheap to rerun on their own.
 | 3. Observations | each country (or state, or county) of the split | `data/combined_staging.duckdb` | (the long pass) |
 | 4. Finalize | staging | `data/combined_new.duckdb` | `--finalize-only` |
 | 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | hotspot flags, inferred counties, `regions`, `major_regions`, `major_region_members`, major-region frequency rows | `--hotspots-only [DB]`, seconds |
-| 6. Snapshots | the serving DB's region tables | `data/region_snapshots/v1/` | `region_snapshots.py` |
 
 Stage 5 runs inside finalize too. It reads no observations, so new flag patterns, county fixes or
 major regions apply with `--hotspots-only` without touching observations. It writes to the database it's given, so run it
@@ -123,7 +122,7 @@ An included region with an excluded part is replaced by its children, so Lower 4
 states (DC included) and members never overlap. Major codes can't look like eBird codes (two
 letters, or a dash). Each major region also gets rows in `region_checklists` and
 `region_detections`, keyed by its code: the sums of its members' rows, which is exact because a
-checklist is in exactly one country and state. So they get snapshot files too.
+checklist is in exactly one country and state, so they can be queried like any other region.
 
 ## Hotspots without a county
 
