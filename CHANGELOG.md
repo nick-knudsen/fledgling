@@ -13,7 +13,7 @@ Entries from before 1.0.0 are grouped by date only.
 - The page address now holds your search: species, area, dates and confidence. Copy it to share a search, and
   whoever opens it sees the same search run on current data. A search against an uploaded life list leaves your
   list out of the link, and the link opens ready for the other person to upload theirs.
-- A "Copy link" button next to Explore and Plan copies that link.
+- A link icon next to "Recommended Hotspots" copies that link.
 
 ### Fixed
 - In the site tour, the arrow on each bubble now points at the highlighted item, and the highlight fits it more closely.

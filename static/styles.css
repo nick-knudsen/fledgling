@@ -533,16 +533,19 @@ td { padding: 0.4rem 0; border-bottom: 1px solid var(--border-light); }
 .results-mode-btn:hover { background: var(--hover); }
 .results-mode-btn.active { background: var(--accent); color: #fff; }
 
-/* Explore / Plan toggle with the Copy link button beside it */
-.results-header { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
-.results-header .results-mode-toggle { flex: 1; margin-bottom: 0; }
+/* Link icon beside the Recommended Hotspots heading */
 .copy-link-btn {
-    flex-shrink: 0; padding: 0.4rem 0.75rem; font-size: 0.85rem; font-weight: 500;
-    border: 1px solid var(--input-border); border-radius: 6px;
-    background: var(--input-bg); color: var(--text-secondary); cursor: pointer;
-    transition: background 0.15s, color 0.15s, border-color 0.15s;
+    position: relative; width: 28px; height: 28px; margin-left: 0.4rem; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center; vertical-align: middle;
+    border: none; border-radius: 6px; background: none; color: var(--text-secondary); cursor: pointer;
+    transition: background 0.15s, color 0.15s;
 }
-.copy-link-btn:hover { background: var(--hover); border-color: var(--accent); color: var(--accent); }
+.copy-link-btn:hover, .copy-link-btn.copied { background: var(--hover); color: var(--accent); }
+.copy-link-btn.copied::after {
+    content: "Link copied"; position: absolute; bottom: calc(100% + 4px); left: 50%; transform: translateX(-50%);
+    padding: 0.2rem 0.5rem; border-radius: 4px; background: var(--text); color: var(--bg-surface);
+    font-size: 0.75rem; font-weight: 500; white-space: nowrap; pointer-events: none; z-index: 5;
+}
 .copy-link-btn[hidden] { display: none; }
 
 /* Add to itinerary button */

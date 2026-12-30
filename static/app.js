@@ -26,6 +26,7 @@ let activeTripId = null;
 let seenSpecies = new Set();
 let tripDirty = false; // anything unsaved, including new search results
 let itineraryDirty = false; // unsaved itinerary edits, which leaving the page would lose
+let mockResultsActive = false; // the tour is showing its sample results
 
 // A shared link carries its search in the query string (see "Shareable links")
 const LINK_KEYS = ["species", "targets", "country", "state", "county", "lat", "lon", "start", "end"];
@@ -1772,13 +1773,9 @@ function renderResults(data) {
     let html = `
         <div class="results-layout">
         <div class="results-list">
-        <div class="results-header">
         <div class="results-mode-toggle">
             <button class="results-mode-btn${resultsMode === "explore" ? " active" : ""}" data-mode="explore">Explore</button>
             <button class="results-mode-btn${resultsMode === "plan" ? " active" : ""}" data-mode="plan">Plan</button>
-        </div>
-        <button type="button" id="copy-link-btn" class="copy-link-btn"${window.location.search ? "" : " hidden"}
-            title="Copy a link that runs this search. An uploaded life list isn't included.">Copy link</button>
         </div>
         <div id="metrics-container"></div>
         <div id="results-view-container"></div>
@@ -1791,8 +1788,6 @@ function renderResults(data) {
     `;
 
     el.innerHTML = html;
-
-    document.getElementById("copy-link-btn").addEventListener("click", copySearchLink);
 
     document.getElementById("map-fullscreen-btn").addEventListener("click", () => {
         setMapFullscreen(!document.querySelector(".results-map").classList.contains("fullscreen"));
@@ -2251,7 +2246,7 @@ function renderExploreView() {
 
     let html = `
         <div class="section-title-row">
-            <div class="section-title">Recommended Hotspots</div>
+            <div class="section-title">Recommended Hotspots${copyLinkButton()}</div>
             <div class="expand-collapse-btns">
                 <button class="expand-collapse-btn" id="expand-all-btn">Expand All</button>
                 <button class="expand-collapse-btn" id="collapse-all-btn">Collapse All</button>
@@ -3213,7 +3208,7 @@ speciesInput.addEventListener("focus", () => {
             prefer: "bottom"
         },
         {
-            // Hidden until the address holds a search, which skips this stop
+            // Only in Explore, once the address holds a search. Otherwise this stop is skipped
             selector: "#copy-link-btn:not([hidden])",
             title: "Share a Search",
             desc: "Copy a link that runs the same search, so you can share it or come back to it later. An uploaded life list stays out of the link.",
@@ -3296,7 +3291,6 @@ speciesInput.addEventListener("focus", () => {
 
     let currentStep = 0;
     let currentHighlight = null;
-    let mockResultsActive = false;
     let spotlight = null; // backdrop cutout in viewport coordinates, null until the first step shows
     let animationFrame = null;
 
@@ -3380,10 +3374,6 @@ speciesInput.addEventListener("focus", () => {
         if (lastResultsData) return;
         mockResultsActive = true;
         renderResults(MOCK_DATA);
-        // Sample results have no link to copy, but the tour still shows the button
-        const copyBtn = document.getElementById("copy-link-btn");
-        copyBtn.hidden = false;
-        copyBtn.style.pointerEvents = "none";
         // Disable exclude & recalculate links during tour
         document.querySelectorAll(".exclude-btn").forEach(btn => {
             btn.style.pointerEvents = "none";
@@ -3773,6 +3763,21 @@ function setPageQuery(query) {
     }
 }
 
+const LINK_ICON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>`;
+
+// Only in Explore: in Plan it could look like it shares the itinerary. The
+// tour's sample results have no link to copy, but still show the button.
+function copyLinkButton() {
+    const attrs = mockResultsActive ? ' style="pointer-events: none"' : window.location.search ? "" : " hidden";
+    return `<button type="button" id="copy-link-btn" class="copy-link-btn"${attrs} aria-label="Copy link to this search"
+        title="Copy a link that runs this search. An uploaded life list isn't included.">${LINK_ICON}</button>`;
+}
+
+// On the container, since the heading is redrawn with the results
+document.getElementById("results").addEventListener("click", (e) => {
+    if (e.target.closest("#copy-link-btn")) copySearchLink();
+});
+
 // The address holds the last search that ran, so it's the link to copy.
 async function copySearchLink() {
     const btn = document.getElementById("copy-link-btn");
@@ -3797,9 +3802,13 @@ async function copySearchLink() {
         window.prompt("Copy this link:", url);
         return;
     }
-    btn.textContent = "Copied";
+    btn.classList.add("copied"); // shows "Link copied" beside the icon
+    btn.setAttribute("aria-label", "Link copied");
     clearTimeout(btn._resetTimer);
-    btn._resetTimer = setTimeout(() => { btn.textContent = "Copy link"; }, 2000);
+    btn._resetTimer = setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.setAttribute("aria-label", "Copy link to this search");
+    }, 2000);
 }
 
 function parseMonthDay(value) {
