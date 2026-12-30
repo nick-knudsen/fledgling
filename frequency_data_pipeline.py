@@ -103,6 +103,127 @@ def _source_sql(input_path: str | Path) -> str:
     return ebd_source_sql(p)
 
 
+def sampling_source_sql(path: str | Path) -> str:
+    """SELECT over eBird's sampling event file (one row per checklist, plain or
+    .gz): the checklist columns hotspot_checklists needs, complete or not, of
+    the KEPT_PROTOCOLS only. Read like the EBD: all VARCHAR, cast explicitly."""
+    return f"""
+    SELECT
+        "LOCALITY TYPE" AS locality_type,
+        TRY_CAST(REGEXP_EXTRACT("LOCALITY ID", '(\\d+)$') AS BIGINT) AS locality_id,
+        TRY_CAST("OBSERVATION DATE" AS DATE) AS observation_date,
+        TRY_CAST(REGEXP_EXTRACT("SAMPLING EVENT IDENTIFIER", '(\\d+)$') AS BIGINT)
+            AS sampling_id,
+        TRY_CAST(REGEXP_EXTRACT("GROUP IDENTIFIER", '(\\d+)$') AS BIGINT) AS group_id,
+        NULLIF("PROTOCOL NAME", '') AS protocol,
+        TRY_CAST("TIME OBSERVATIONS STARTED" AS TIME) AS start_time,
+        TRY_CAST("DURATION MINUTES" AS FLOAT) AS duration_minutes,
+        TRY_CAST("EFFORT DISTANCE KM" AS FLOAT) AS distance_km,
+        TRY_CAST("NUMBER OBSERVERS" AS FLOAT) AS number_observers,
+        COALESCE(TRY_CAST("ALL SPECIES REPORTED" AS BOOLEAN), false) AS complete
+    FROM read_csv('{path}',
+        delim='\\t', quote='', escape='', header=true,
+        all_varchar=true, ignore_errors=true)
+    WHERE true {protocol_filter('"PROTOCOL NAME"')}
+    """
+
+
+def hotspot_checklists_sql(sampling_sql: str, synthetic_members_sql: str | None = None) -> str:
+    """One row per hotspot checklist with its effort (start time, duration,
+    distance, protocol, party size, complete or not), for the hotspot insight
+    histograms, from the sampling event file rather than the observations, so
+    incomplete checklists are in (Nick, Dec 30). Raw rows rather than binned
+    counts, so the bins can be chosen later without rebuilding.
+
+    Personal-location checklists count where the synthetic hotspot stage folded
+    their location into a hotspot. A group checklist counts once, with its first
+    member's effort. Stationary checklists leave distance blank in eBird; they
+    count as 0 km, so the distance histograms include them (Nick, Dec 29)."""
+    return f"""
+    WITH located AS (
+        SELECT
+            CASE WHEN s.locality_type = 'H' THEN s.locality_id
+                 ELSE m.target_locality_id END AS locality_id,
+            CASE WHEN s.group_id IS NOT NULL THEN -s.group_id ELSE s.sampling_id END
+                AS checklist_id,
+            s.*
+        FROM ({sampling_sql}) s
+        LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
+            ON (CASE WHEN s.locality_type <> 'H' THEN s.locality_id END)
+                = m.member_locality_id
+        WHERE s.observation_date IS NOT NULL AND s.sampling_id IS NOT NULL
+    ),
+    effort AS (
+        SELECT locality_id, checklist_id,
+            ARG_MIN({{
+                'observation_date': observation_date, 'start_time': start_time,
+                'duration_minutes': duration_minutes, 'distance_km': distance_km,
+                'protocol': protocol, 'number_observers': number_observers,
+                'complete': complete
+            }}, sampling_id) AS e
+        FROM located
+        WHERE locality_id IS NOT NULL
+        GROUP BY locality_id, checklist_id
+    )
+    SELECT
+        locality_id,
+        e.observation_date AS observation_date,
+        (HOUR(e.start_time) * 60 + MINUTE(e.start_time))::USMALLINT AS start_minute,
+        LEAST(e.duration_minutes, 65535)::USMALLINT AS duration_minutes,
+        (CASE WHEN e.protocol = 'Stationary' THEN COALESCE(e.distance_km, 0)
+              ELSE e.distance_km END)::FLOAT AS distance_km,
+        e.protocol AS protocol,
+        LEAST(e.number_observers, 255)::UTINYINT AS number_observers,
+        e.complete AS complete
+    FROM effort
+    """
+
+
+def build_effort_stage(staging_db_path: str | Path, sampling_path: str | Path,
+                       synthetic_members_path: str | Path | None = None,
+                       memory_limit: str = "2GB", temp_dir: str = "data/tmp") -> int:
+    """(Re)fill staging's hotspot_checklists from the sampling event file. It reads
+    no observations, so it runs once for the whole build, after the regions.
+    Returns the number of rows."""
+    log.info(f"Hotspot checklist effort from {Path(sampling_path).name}...")
+    os.makedirs(temp_dir, exist_ok=True)
+    con = dk.connect(str(staging_db_path))
+    try:
+        configure(con, memory_limit, temp_dir)
+        members_sql = (f"SELECT * FROM read_parquet('{synthetic_members_path}')"
+                       if synthetic_members_path else None)
+        # Replaced whole, so a staging DB from before the complete column still works.
+        con.execute("BEGIN TRANSACTION")
+        con.execute(f"CREATE OR REPLACE TABLE hotspot_checklists AS "
+                    f"{hotspot_checklists_sql(sampling_source_sql(sampling_path), members_sql)}")
+        rows = count_rows(con, "hotspot_checklists")
+        # Marks the stage done, so a re-run after a failed finalize skips it.
+        con.execute("CREATE OR REPLACE TABLE effort_stage AS "
+                    "SELECT ? AS sampling_file, ? AS rows, current_timestamp AS built_at",
+                    [Path(sampling_path).name, rows])
+        con.execute("COMMIT")
+    finally:
+        con.close()
+    log.info(f"  {rows:,} hotspot checklists, incomplete ones included")
+    return rows
+
+
+def effort_stage_done(staging_db_path: str | Path, sampling_path: str | Path) -> bool:
+    """Whether staging's hotspot_checklists was already built from this sampling file."""
+    if not os.path.exists(staging_db_path):
+        return False
+    con = dk.connect(str(staging_db_path), read_only=True)
+    try:
+        tables = {r[0] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables").fetchall()}
+        if "effort_stage" not in tables:
+            return False
+        row = con.execute("SELECT sampling_file FROM effort_stage").fetchone()
+        return row is not None and row[0] == Path(sampling_path).name
+    finally:
+        con.close()
+
+
 def configure(con, memory_limit: str, temp_dir: str) -> None:
     con.execute(f"SET temp_directory = '{temp_dir}';")
     con.execute(f"SET memory_limit = '{memory_limit}';")
@@ -142,7 +263,8 @@ STAGING_SCHEMA = """
         duration_minutes USMALLINT,
         distance_km FLOAT,
         protocol VARCHAR,
-        number_observers UTINYINT
+        number_observers UTINYINT,
+        complete BOOLEAN
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_names (
         region_code VARCHAR,
@@ -399,38 +521,6 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     # rows take their target's id, name and position.
     con.execute(f"CREATE OR REPLACE TABLE sightings AS {sightings_sql(synthetic_members_sql)}")
     con.execute("DROP TABLE observations")
-
-    log.info("  Collecting hotspot checklist effort...")
-    # One row per hotspot checklist with its effort (start time, duration,
-    # distance, protocol, party size), kept for hotspot insight histograms.
-    # Raw rows rather than pre-binned counts, so the bins can be chosen later
-    # without rebuilding. A group checklist keeps its first member's effort.
-    # Stationary checklists leave distance blank in eBird; they count as 0 km,
-    # so the distance histograms include them (Nick, Dec 29).
-    con.execute("""--sql
-    CREATE OR REPLACE TABLE hotspot_checklists AS
-    WITH effort AS (
-        SELECT locality_id, checklist_id,
-            ARG_MIN({
-                'observation_date': observation_date, 'start_time': start_time,
-                'duration_minutes': duration_minutes, 'distance_km': distance_km,
-                'protocol': protocol, 'number_observers': number_observers
-            }, sampling_id) AS e
-        FROM sightings
-        GROUP BY locality_id, checklist_id
-    )
-    SELECT
-        locality_id,
-        e.observation_date AS observation_date,
-        (HOUR(e.start_time) * 60 + MINUTE(e.start_time))::USMALLINT AS start_minute,
-        LEAST(e.duration_minutes, 65535)::USMALLINT AS duration_minutes,
-        (CASE WHEN e.protocol = 'Stationary' THEN COALESCE(e.distance_km, 0)
-              ELSE e.distance_km END)::FLOAT AS distance_km,
-        e.protocol AS protocol,
-        LEAST(e.number_observers, 255)::UTINYINT AS number_observers
-    FROM effort
-    ;
-    """)
 
     # Step 2: drop one-off vagrants - species seen at a hotspot in 2 or fewer
     # distinct years.
@@ -745,7 +835,7 @@ def _insert_into_combined(con, combined_db_path):
     # One transaction, so a crash can't leave some of a region's tables in
     # staging without the region being recorded as processed.
     con.execute("BEGIN TRANSACTION")
-    for table in ("hotspots", "region_counts", "hotspot_checklists", "region_names",
+    for table in ("hotspots", "region_counts", "region_names",
                   "region_checklists", "region_detections", "region_years",
                   "region_species_years"):
         con.execute(f"INSERT INTO combined.{table} BY NAME SELECT * FROM {table}")

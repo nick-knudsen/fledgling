@@ -182,6 +182,36 @@ def find_world_file(release):
     return None
 
 
+def sampling_file_names(release):
+    """Names the sampling event file can have in RAW_DIR: the world download's
+    (ebd_sampling_<release>) and the one a test run links (ebd_<release>_sampling)."""
+    return [f"{stem}{suffix}" for stem in (f"ebd_sampling_{release}", f"ebd_{release}_sampling")
+            for suffix in (".txt", ".txt.gz")]
+
+
+def find_sampling_file(release):
+    """The sampling event file (one row per checklist, incomplete ones too), which
+    hotspot_checklists is built from, or None."""
+    for name in sampling_file_names(release):
+        if (RAW_DIR / name).exists():
+            return RAW_DIR / name
+    return None
+
+
+def log_sampling_instructions(release):
+    names = sampling_file_names(release)
+    log.error(f"No sampling event file in {RAW_DIR} ({names[0]}, {names[2]} or .txt.gz). "
+              "hotspot_checklists is built from it, incomplete checklists included.")
+    if Path("data") != DATA_DIR:
+        log.error(f"  For a test run, link the state's ..._sampling.txt (it comes with the "
+                  f"observations file) to {RAW_DIR / names[2]}.")
+    else:
+        log.error(f"  Download it from eBird's download page with the world file: it's the "
+                  f"separate Sampling Event Data download, ebd_sampling_{release}.tar. Put "
+                  f"the tar or the extracted file in {RAW_DIR}.")
+    log.error("  Or pass --no-effort to build without hotspot_checklists.")
+
+
 def broken_links(release):
     """Links in RAW_DIR named like the world file whose target doesn't exist,
     as {link: target}. A link made with a path that isn't there (on WSL, say,
@@ -711,6 +741,9 @@ def main():
                              "no typed name fits (default: name them by coordinates)")
     parser.add_argument("--workers", type=int, default=syn.SyntheticConfig.workers,
                         help="Processes for clustering synthetic hotspots")
+    parser.add_argument("--no-effort", action="store_true",
+                        help="Leave hotspot_checklists empty, so no sampling event file is "
+                             "needed")
     parser.add_argument("--exclude-exotic", default=",".join(DEFAULT_EXCLUDE_EXOTIC),
                         help="Comma-separated eBird exotic codes to drop (X escapee, "
                              "P provisional, N naturalized); empty keeps all "
@@ -771,6 +804,14 @@ def main():
     archive_path = RAW_DIR / f"ebd_{release}.tar"
     if archive_path.exists():
         extract_tar(archive_path, RAW_DIR)
+    sampling_archive = RAW_DIR / f"ebd_sampling_{release}.tar"
+    if sampling_archive.exists():
+        extract_tar(sampling_archive, RAW_DIR)
+    # Checked before hours of region work, not at the end.
+    sampling_file = None if args.no_effort else find_sampling_file(release)
+    if not args.no_effort and sampling_file is None:
+        log_sampling_instructions(release)
+        sys.exit(1)
 
     # Use a completed split if there is one, otherwise split the world file
     if SPLIT_DONE_MARKER.exists():
@@ -828,11 +869,17 @@ def main():
     else:
         log.info("All regions already processed.")
 
+    if sampling_file is not None and not fdp.effort_stage_done(COMBINED_STAGING, sampling_file):
+        fdp.build_effort_stage(
+            COMBINED_STAGING, sampling_file, options.get("synthetic_members_path"),
+            memory_limit=memory_limit, temp_dir=str(TEMP_DIR))
+
     finalize(release, memory_limit, {
         "recent_windows": ",".join(str(w) for w in fdp.RECENT_WINDOWS),
         "latest_year": str(release_year(release)),
         "exclude_exotic": ",".join(exclude_exotic),
         "synthetic_hotspots": "off" if args.no_synthetic else args.overlap_rule,
+        "hotspot_checklists": "off" if sampling_file is None else sampling_file.name,
     })
 
     log.info(f"\nNew database ready at {COMBINED_NEW}")

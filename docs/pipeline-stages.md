@@ -29,12 +29,12 @@ Stationary, eBird Pelagic Protocol and Nocturnal Flight Call Count (`KEPT_PROTOC
 30). Completeness is filtered when the raw EBD is read, so the split holds complete lists only. The
 protocol is filtered where each region's observations are read and where personal locations are
 collected for synthetic hotspots, so an existing split stays usable. The rule applies to
-`detection_counts`, the region tables, `hotspot_checklists` and clustering alike.
+`detection_counts`, the region tables and clustering.
 
-`hotspot_checklists` stays complete-only too. Adding incomplete lists there would mean keeping
-them in the split (a new split of the world file, with every incomplete list's rows), carrying an
-"all species reported" column through every read, and filtering on it everywhere else, for an
-effort table that complete lists already fill well.
+`hotspot_checklists` is the exception: it counts incomplete checklists of those protocols too
+(Nick, Dec 30), with a `complete` column to tell them apart. It's built from eBird's sampling event
+file, not the observations, so it needs no incomplete rows in the split. See
+[Hotspot insight data](#hotspot-insight-data).
 
 ## Recent years
 
@@ -118,10 +118,24 @@ count covers the latest 64.
 ## Hotspot insight data
 
 `hotspot_checklists` keeps one row per hotspot checklist (synthetic ones included): date, start
-minute, duration, distance, protocol and party size. Raw rows rather than histogram counts, so the
-histogram bins can be chosen later without a rebuild. A group checklist keeps its first member's
-effort. Stationary checklists, which eBird leaves without a distance, get 0 km so the distance
-histogram includes them; other protocols with no distance (incidental, historical) stay blank.
+minute, duration, distance, protocol, party size and whether it was complete. Raw rows rather than
+histogram counts, so the histogram bins can be chosen later without a rebuild. A group checklist
+counts once, with its first member's effort. Stationary checklists, which eBird leaves without a
+distance, get 0 km so the distance histogram includes them.
+
+It's its own stage, after the regions and before finalize, reading eBird's sampling event file:
+one row per checklist, complete or not, with no species. That file is a small fraction of the
+observations file and is read once for the whole build, so the stage should be short next to the
+regions. Only checklists of `KEPT_PROTOCOLS` count. A personal location counts where the synthetic
+hotspot stage folded it into a hotspot (`synthetic/members.parquet`), and other personal locations
+are left out, as in `detection_counts`. `effort_stage` in the staging database records which file
+it was built from, so a re-run after a failed finalize skips it.
+
+The run looks for the file in the raw folder, as `ebd_sampling_<release>.txt` (or `.txt.gz`, or
+its tar, which it extracts) for the world build, or `ebd_<release>_sampling.txt` for a test run.
+eBird ships a state's sampling file with its observations file; for the world it's the separate
+Sampling Event Data download. Without the file the run stops before any region work and says what
+to download. `--no-effort` builds without it and leaves `hotspot_checklists` empty.
 
 ## Regions and major regions
 
@@ -233,6 +247,7 @@ build:
 STATE=US-VT
 mkdir -p data/test-runs/$STATE/raw
 ln -sf /path/to/ebd_${STATE}_relNov-2026.txt data/test-runs/$STATE/raw/ebd_relNov-2026.txt
+ln -sf /path/to/ebd_${STATE}_relNov-2026_sampling.txt data/test-runs/$STATE/raw/ebd_relNov-2026_sampling.txt
 time uv run --all-groups python ebird_pipeline.py --release relNov-2026 --data-dir data/test-runs/$STATE
 ```
 

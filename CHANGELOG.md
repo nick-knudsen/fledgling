@@ -16,13 +16,16 @@ Entries from before 1.0.0 are grouped by date only.
 ### Changed
 - Only complete checklists of the Traveling, Stationary, pelagic and nocturnal flight call protocols count, in every
   table and in synthetic hotspot clustering. Complete Incidental, Historical, Area and project-protocol checklists are
-  dropped.
+  dropped. The hotspot effort table (`hotspot_checklists`) counts incomplete checklists of those protocols too.
 - "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
   the coordinates. Links made earlier that say "Current location" open with the coordinates too.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
   folding it while the search runs.
 
 ### Internal
+- `hotspot_checklists` is its own pipeline stage, built from eBird's sampling event file instead of each region's
+  observations, with a `complete` column. The world build needs the Sampling Event Data download beside the EBD and
+  stops early with download steps when it's missing; `--no-effort` skips the stage.
 - The synthetic hotspot join in each region uses a hash join instead of a nested loop join, which took most of each county's time in the Vermont test run.
 - Region frequency counts aggregate per county, year, week and species before splitting into windows and region levels, so busy counties count about 2-3 times faster with the same results. The run log now calls processed pieces "pieces processed" and says the regions table lists every country and state.
 - The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
