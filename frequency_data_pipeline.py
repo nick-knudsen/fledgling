@@ -161,6 +161,17 @@ STAGING_SCHEMA = """
         common_name VARCHAR,
         k UINTEGER
     );
+    CREATE TABLE IF NOT EXISTS {prefix}region_years (
+        region_code VARCHAR,
+        window_years UTINYINT,
+        year_mask UBIGINT
+    );
+    CREATE TABLE IF NOT EXISTS {prefix}region_species_years (
+        region_code VARCHAR,
+        window_years UTINYINT,
+        common_name VARCHAR,
+        year_mask UBIGINT
+    );
 """
 
 # Columns the observation source must have. A world split written before the
@@ -334,7 +345,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         latest_year = row[0] if row and row[0] is not None else 0
     windows = windows_sql(latest_year)
 
-    build_region_frequency_tables(con, windows)
+    build_region_frequency_tables(con, windows, latest_year)
 
     # Hotspot tables use hotspot checklists, plus personal-location checklists
     # that the synthetic hotspot stage folded into a hotspot: a synthetic one
@@ -499,10 +510,23 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     """)
 
 
-def build_region_frequency_tables(con, windows: str) -> None:
-    """Build `region_names`, `region_checklists` and `region_detections` in
-    `con` from its `observations` table, for each window in `windows` (see
-    windows_sql).
+# Years present are kept as a bit mask: bit i is set when there's data in
+# year latest_year - i. 64 bits cover every recent window exactly; the
+# all-years window counts only the latest 64 years.
+YEAR_MASK_BITS = 64
+
+
+def year_mask_sql(year: str, latest_year: int) -> str:
+    """The one-bit mask for `year`, 0 for a year outside the mask."""
+    offset = f"({latest_year} - {year})"
+    return (f"CASE WHEN {offset} BETWEEN 0 AND {YEAR_MASK_BITS - 1} "
+            f"THEN (1::UBIGINT << {offset}) ELSE 0::UBIGINT END")
+
+
+def build_region_frequency_tables(con, windows: str, latest_year: int = 0) -> None:
+    """Build `region_names`, `region_checklists`, `region_detections`,
+    `region_years` and `region_species_years` in `con` from its `observations`
+    table, for each window in `windows` (see windows_sql).
 
     Counts follow eBird's bar charts: n is the number of complete checklists in
     the region and week (all years together), k the number of those reporting
@@ -511,7 +535,9 @@ def build_region_frequency_tables(con, windows: str) -> None:
 
     Counts are additive across disjoint sets of checklists, so a country
     processed in several pieces (by state or county) yields partial rows that
-    finalize_database sums.
+    finalize_database sums. Year masks (which years had any checklist, and
+    which reported the species) combine the same way with a bitwise OR; they
+    back the years-present count used to tell regulars from vagrants.
     """
     log.info("  Counting region checklists and detections by week...")
     week = ebird_week_sql("observation_date")
@@ -546,6 +572,17 @@ def build_region_frequency_tables(con, windows: str) -> None:
     SELECT region_code, window_years, week, common_name,
         COUNT(DISTINCT checklist_id)::UINTEGER AS k
     FROM ({unpivot("window_years, week, common_name, checklist_id")})
+    GROUP BY ALL
+    ;
+    CREATE OR REPLACE TABLE region_years AS
+    SELECT region_code, window_years, BIT_OR({year_mask_sql("year", latest_year)}) AS year_mask
+    FROM ({unpivot("window_years, year")})
+    GROUP BY ALL
+    ;
+    CREATE OR REPLACE TABLE region_species_years AS
+    SELECT region_code, window_years, common_name,
+        BIT_OR({year_mask_sql("year", latest_year)}) AS year_mask
+    FROM ({unpivot("window_years, common_name, year")})
     GROUP BY ALL
     ;
     DROP TABLE checklist_detections;
@@ -662,7 +699,8 @@ def _insert_into_combined(con, combined_db_path):
     # staging without the region being recorded as processed.
     con.execute("BEGIN TRANSACTION")
     for table in ("hotspots", "region_counts", "hotspot_checklists", "region_names",
-                  "region_checklists", "region_detections"):
+                  "region_checklists", "region_detections", "region_years",
+                  "region_species_years"):
         con.execute(f"INSERT INTO combined.{table} BY NAME SELECT * FROM {table}")
     con.execute("COMMIT")
     stats = {
@@ -760,6 +798,20 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         FROM stg.region_detections
         GROUP BY ALL
         ORDER BY region_code, window_years, common_name, week;
+
+        CREATE TABLE region_years AS
+        SELECT region_code, window_years, BIT_OR(year_mask) AS year_mask,
+            BIT_COUNT(BIT_OR(year_mask))::UTINYINT AS years_with_data
+        FROM stg.region_years
+        GROUP BY ALL
+        ORDER BY region_code, window_years;
+
+        CREATE TABLE region_species_years AS
+        SELECT region_code, window_years, common_name, BIT_OR(year_mask) AS year_mask,
+            BIT_COUNT(BIT_OR(year_mask))::UTINYINT AS years_present
+        FROM stg.region_species_years
+        GROUP BY ALL
+        ORDER BY region_code, window_years, common_name;
         """)
         # Names for every region, our own major regions, and their sums.
         regions_stage.build_regions(con, subnational1_csv)

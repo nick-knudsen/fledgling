@@ -73,6 +73,20 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
 
 `data/synthetic/clusters.parquet` keeps every cluster with the numbers behind its outcome.
 
+## Years present (vagrant cutoff)
+
+`region_years` (`years_with_data`) and `region_species_years` (`years_present`) count, per region and
+window, the distinct years with any checklist and the distinct years each species was reported. A
+species reported in only a year or two of the window is likely a vagrant; the cutoff is still open
+and gets chosen from the Vermont and Massachusetts test runs (the Vagrant cutoff section of
+`notebooks/pipeline_test_runs.py`). Unlike the hotspot tables, nothing is dropped here, so the
+cutoff can be applied and changed later without a rebuild.
+
+Both tables keep a `year_mask` too: bit i is set when there's data in the release year minus i.
+Partial rows from a country processed in pieces, and the rows of major regions, combine with a
+bitwise OR, so the counts stay exact. The mask holds 64 years, so for the all-years window the
+count covers the latest 64.
+
 ## Hotspot insight data
 
 `hotspot_checklists` keeps one row per hotspot checklist (synthetic ones included): date, start

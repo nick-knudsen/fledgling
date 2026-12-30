@@ -31,8 +31,10 @@ Outputs, in the serving database:
   region as countries or states that don't overlap (Lower 48 becomes 49
   states, DC included; the ABA Area three countries). A member can be a
   country or a state, since Lower 48 is made of states.
-- rows for each major region in region_checklists and region_detections,
-  keyed by its major_code: the sums of its members' rows. That is exact,
+- rows for each major region in region_checklists, region_detections,
+  region_years and region_species_years,
+  keyed by its major_code: the sums of its members' rows (for the year masks,
+  their bitwise OR). That is exact,
   because every checklist is in exactly one country and one state.
 
 This is a small stage: it reads no observations, so it reruns in seconds with
@@ -174,6 +176,19 @@ def build_regions(con, subnational1_csv: str | Path | None = None,
                 ON d.region_code = m.member_code
             GROUP BY ALL;
         """)
+    for table, count_col, keys in (("region_years", "years_with_data", ""),
+                                   ("region_species_years", "years_present", "common_name, ")):
+        if table in tables:
+            # A major region had data in a year when any member did.
+            con.execute(f"""
+                DELETE FROM {table} WHERE region_code NOT IN (SELECT region_code FROM regions);
+                INSERT INTO {table} BY NAME
+                SELECT m.major_code AS region_code, y.window_years, {keys}
+                    BIT_OR(y.year_mask) AS year_mask,
+                    BIT_COUNT(BIT_OR(y.year_mask))::UTINYINT AS {count_col}
+                FROM {table} y JOIN major_region_members m ON y.region_code = m.member_code
+                GROUP BY ALL;
+            """)
     con.execute("DROP TABLE _listed; DROP TABLE _base;")
     counts = {level: n for level, n in con.execute(
         "SELECT level, COUNT(*) FROM regions GROUP BY level").fetchall()}

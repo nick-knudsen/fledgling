@@ -58,6 +58,17 @@ def test_summaries_of_a_run(pipeline_env, tmp_path):  # noqa: F811
     assert list(chart["week"]) == list(range(1, 49))
     assert chart["frequency"].max() > 0
 
+    db = prs.database(run)
+    assert prs.has_year_masks(db) and prs.latest_year(db) == 2026
+    cuts = prs.vagrant_cutoffs(db, 10).set_index("region_code")
+    vt = cuts.loc["US-VT"]
+    assert vt["drop under 2 yrs"] <= vt["drop under 3 yrs"] <= vt["drop under 5 yrs"]
+    assert {"L48", "ABA"} <= set(cuts.index)
+    near = prs.boundary_species(db, "US-VT-007", 0)
+    owl = near.set_index("common_name").loc["Snowy Owl"]
+    assert owl["years_present"] == 2 and len(owl["years"].split(", ")) == 2
+    assert prs.mask_years(0b101, 2026) == [2026, 2024]
+
     table = prs.compare(runs)
     assert table.loc["run minutes", "US-VT"] == 15.0
     assert table.loc["hotspots", "US-VT"] == int(s["hotspots"].iloc[0]["hotspots"])

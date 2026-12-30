@@ -178,6 +178,49 @@ def _(mo, prs, region_pick, run_pick, runs, species_pick, window_pick):
 
 
 @app.cell
+def _(mo, runs):
+    cut_run = mo.ui.dropdown(options=list(runs), value=next(iter(runs)), label="Run")
+    cut_window = mo.ui.dropdown(options={"Last 10 years": 10, "Last 5 years": 5,
+                                         "All years": 0}, value="Last 10 years", label="Years")
+    mo.vstack([mo.md("""
+    ## Vagrant cutoff
+
+    How many distinct years of the window a species must turn up in a region to
+    count as regular. Each column says how many species, and what share of all
+    detections, a cutoff would drop; a cutoff of 1 drops nothing. Fledgling's
+    hotspot rule today is 3 (dropped when seen in 2 or fewer years). Check that
+    known vagrants fall out and rare regulars and irruptive species (winter
+    finches) stay, and whether quiet counties lose too much.
+    """), mo.hstack([cut_run, cut_window])])
+    return cut_run, cut_window
+
+
+@app.cell
+def _(cut_run, cut_window, mo, prs, runs):
+    _db = prs.database(runs[cut_run.value])
+    mo.stop(not prs.has_year_masks(_db), mo.md(
+        "This run's database has no years-present counts: it was built before they were "
+        "added. Pull the branch and run it again."))
+    cutoffs = prs.vagrant_cutoffs(_db, cut_window.value)
+    boundary_region = mo.ui.dropdown(
+        options=list(cutoffs["region_code"]),
+        value=cut_run.value if cut_run.value in set(cutoffs["region_code"])
+        else cutoffs["region_code"].iloc[0], label="Species near the cutoff in")
+    mo.vstack([mo.ui.table(cutoffs, page_size=20, selection=None), boundary_region])
+    return boundary_region, cutoffs
+
+
+@app.cell
+def _(boundary_region, cut_run, cut_window, mo, prs, runs):
+    near = prs.boundary_species(prs.database(runs[cut_run.value]), boundary_region.value,
+                                cut_window.value)
+    mo.vstack([mo.md(f"**{len(near)} species** in {boundary_region.value} turned up in 5 or "
+                     "fewer years of the window, rarest first."),
+               mo.ui.table(near, page_size=25, selection=None)])
+    return
+
+
+@app.cell
 def _(Path, comparison, logs, mo, prs, root, runs, summaries):
     _lines = ["# Pipeline test runs", "", "## Side by side", "",
               prs.markdown_table(comparison.reset_index(names="measure"))]
@@ -193,6 +236,14 @@ def _(Path, comparison, logs, mo, prs, root, runs, summaries):
                    "### Synthetic hotspots", "",
                    prs.markdown_table(_s["synthetic_hotspots"]), "",
                    "### Windows", "", prs.markdown_table(_s["windows"])]
+        _db = prs.database(runs[_state])
+        if prs.has_year_masks(_db):
+            _cuts = prs.vagrant_cutoffs(_db, 10)
+            _lines += ["", "### Vagrant cutoff, last 10 years", "",
+                       prs.markdown_table(_cuts[_cuts["level"] != "subnational2"]), "",
+                       "Counties:", "", prs.markdown_table(_cuts[_cuts["level"] == "subnational2"]),
+                       "", f"### Species in 5 or fewer of the last 10 years in {_state}", "",
+                       prs.markdown_table(prs.boundary_species(_db, _state, 10))]
     _out = Path(root.value).expanduser() / "summary.md"
     _out.write_text("\n".join(_lines), encoding="utf-8")
     mo.md(f"Wrote `{_out}`. Send it back with each run's `eda/report.md`.")

@@ -39,6 +39,8 @@ Entries from before 1.0.0 are grouped by date only.
   `major_region_members`, defined in `region_data/major_regions.csv`, with frequency rows summed from their members.
 - Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).
 - `hotspots.first_year` and `last_year`, for showing how much data is behind a number.
+- `region_years` and `region_species_years` count the distinct years with data per region and species and
+  window, for choosing a vagrant cutoff; the test-run notebook compares cutoffs of 1 to 5 years.
 - `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See
   `docs/pipeline-stages.md`.
 - `notebooks/hotspot_names_eda.py`, a Marimo notebook (new `eda` dependency group), and

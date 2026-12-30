@@ -372,6 +372,44 @@ def test_region_tables_match_reference(pipeline_env, max_rows):
     assert years == (2017, 2025)  # visits around New Year spill into 2017 and 2025
 
 
+@pytest.mark.parametrize("max_rows", [10_000_000, 1], ids=["whole-country", "subdivided"])
+def test_region_years_present_match_reference(pipeline_env, max_rows):
+    # Partial rows from subdivided countries must OR back to the same years.
+    paths, world, rows = pipeline_env
+    _run(paths, world, max_rows)
+    region_years = defaultdict(set)
+    species_years = defaultdict(set)
+    for r, _, _ in _kept_observations(rows, False):
+        day = date.fromisoformat(r["OBSERVATION DATE"])
+        codes = [r["COUNTRY CODE"], r["STATE CODE"], r["COUNTY CODE"]]
+        majors = [m for m, parts in (("L48", {"US-VT", "US-NH"}), ("ABA", {"US", "CA"}))
+                  if parts & set(codes)]
+        for w in WINDOW_FIRST_YEAR:
+            if not _in_window(day, w):
+                continue
+            for code in codes + majors:
+                if code:
+                    region_years[(code, w)].add(day.year)
+                    species_years[(code, w, r["COMMON NAME"])].add(day.year)
+
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    actual_regions = {(c, w): (m, n) for c, w, m, n in con.execute(
+        "SELECT region_code, window_years, year_mask, years_with_data FROM region_years"
+    ).fetchall()}
+    actual_species = {(c, w, sp): (m, n) for c, w, sp, m, n in con.execute(
+        "SELECT region_code, window_years, common_name, year_mask, years_present "
+        "FROM region_species_years").fetchall()}
+    con.close()
+
+    def mask(years):
+        return sum(1 << (LATEST_YEAR - y) for y in years)
+
+    assert actual_regions == {k: (mask(v), len(v)) for k, v in region_years.items()}
+    assert actual_species == {k: (mask(v), len(v)) for k, v in species_years.items()}
+    # Snowy Owl turned up in Chittenden County in two years: under a 3-year cutoff.
+    assert actual_species[("US-VT-007", 0, "Snowy Owl")][1] == 2
+
+
 def test_region_tables_count_personal_locations_and_vagrants(pipeline_env):
     paths, world, rows = pipeline_env
     _run(paths, world, 10_000_000)
