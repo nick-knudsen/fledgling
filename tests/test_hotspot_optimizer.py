@@ -154,6 +154,34 @@ def test_load_probability_matrix_filters_by_state_county(sample_con):
     assert list(hotspot_info["locality_id"]) == [3]
 
 
+def test_state_county_join_matches_only_the_named_state(sample_con):
+    # County2 is in NH; the same county name under another state matches nothing
+    hotspot_info, _, _ = load_probability_matrix(
+        sample_con, days_of_year=[100], life_list_names=[],
+        state_counties=[("VT", "County2"), ("NH", "County2")],
+    )
+    assert list(hotspot_info["locality_id"]) == [3]
+    hotspot_info, _, _ = load_probability_matrix(
+        sample_con, days_of_year=[100], life_list_names=[],
+        state_counties=[("VT", "County2")],
+    )
+    assert hotspot_info.empty
+
+
+def test_state_county_join_picks_the_same_hotspots_as_each_county_alone(sample_db_path):
+    both = optimize_hotspots(
+        sample_db_path, [], date(2023, 4, 10), date(2023, 4, 10), k=5,
+        state_counties=[("VT", "County1"), ("NH", "County2")],
+    )
+    assert [h.locality_id for h in both.selected_hotspots] == [1, 2, 3]
+    # The views are gone afterwards, so the next search on the connection works
+    again = optimize_hotspots(
+        sample_db_path, ["Blue Jay"], date(2023, 4, 10), date(2023, 4, 10), k=5,
+        state_counties=[("NH", "County2")],
+    )
+    assert [h.locality_id for h in again.selected_hotspots] == [3]
+
+
 def test_load_probability_matrix_states_and_countries_combine_with_and(sample_con):
     hotspot_info, _, _ = load_probability_matrix(
         sample_con,

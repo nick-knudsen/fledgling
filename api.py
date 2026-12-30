@@ -68,45 +68,34 @@ class StateCounty(BaseModel):
     county: str
 
 
-# Limits on one search request. Each is well above anything the site sends;
-# they stop a hand-made request from tying up the server.
+# Limits on one search request, so a hand-made request can't tie up the
+# server. Values over them are lowered to them, not rejected. Long species or
+# region lists need no limit: a list only narrows the search, so none costs
+# more than Start Fresh on the whole world.
 # Hotspots per request: the site asks for 10 at a time.
 MAX_RESULTS_PER_REQUEST = 50
 # Hotspots skipped by Load more. Each Load more reruns the greedy picks for
 # offset + k hotspots, so this bounds the real cost: 100 is 10 presses of Load more.
 MAX_OFFSET = 100
-# Every species in the taxonomy is about 11,000.
-MAX_LIFE_LIST = 20_000
-# Picked one at a time in the species search.
-MAX_TARGET_SPECIES = 500
-# "Select All" countries is about 250.
-MAX_COUNTRIES = 300
-MAX_STATES = 5_000
-# Every US county is about 3,150. Each pair adds an OR term the query checks
-# against every hotspot, so this one stays lower.
-MAX_STATE_COUNTIES = 3_500
-# Hotspots removed from results.
-MAX_EXCLUDED_HOTSPOTS = 1_000
 
 
 class OptimizeRequest(BaseModel):
     start_date: date
     end_date: date
-    life_list: list[str] = Field(default=[], max_length=MAX_LIFE_LIST)
-    k: int = Field(default=5, le=MAX_RESULTS_PER_REQUEST)
+    life_list: list[str] = []
+    k: int = 5  # at most MAX_RESULTS_PER_REQUEST are returned
     # How many of the best hotspots to skip, for loading more results.
-    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
-    state_counties: list[StateCounty] | None = Field(default=None, max_length=MAX_STATE_COUNTIES)
-    states: list[str] | None = Field(default=None, max_length=MAX_STATES)
+    offset: int = Field(default=0, ge=0)
+    state_counties: list[StateCounty] | None = None
+    states: list[str] | None = None
     country: str | None = None
-    # Takes precedence over country
-    countries: list[str] | None = Field(default=None, max_length=MAX_COUNTRIES)
+    countries: list[str] | None = None  # takes precedence over country
     center_lat: float | None = None
     center_lon: float | None = None
     # Same range the UI allows (static/index.html #max-driving-minutes).
     max_driving_minutes: int | None = Field(default=None, ge=1, le=480)
-    target_species: list[str] | None = Field(default=None, max_length=MAX_TARGET_SPECIES)
-    exclude_locality_ids: list[int] | None = Field(default=None, max_length=MAX_EXCLUDED_HOTSPOTS)
+    target_species: list[str] | None = None
+    exclude_locality_ids: list[int] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
     # False skips the eBird lookups, which can be slow. Fetch each hotspot's
     # sightings from /api/hotspots/{locality_id}/recent-species instead.
@@ -512,6 +501,15 @@ def run_optimization(req: OptimizeRequest):
                 "has_more": False,
             }
 
+    # Lower an oversized request to the limits. Past the offset limit there are
+    # no more hotspots to serve: the page is empty and reports no more, as at
+    # the end of the results, rather than repeating the last allowed page.
+    k = min(req.k, MAX_RESULTS_PER_REQUEST)
+    past_offset_limit = req.offset > MAX_OFFSET
+    offset = min(req.offset, MAX_OFFSET)
+    if past_offset_limit:
+        k = 0
+
     con = get_cursor()
     try:
         result = optimize_hotspots(
@@ -519,8 +517,8 @@ def run_optimization(req: OptimizeRequest):
             life_list_names=req.life_list,
             start_date=req.start_date,
             end_date=req.end_date,
-            k=req.k,
-            offset=req.offset,
+            k=k,
+            offset=offset,
             state_counties=(
                 [(sc.state, sc.county) for sc in req.state_counties] if req.state_counties else None
             ),
@@ -561,7 +559,7 @@ def run_optimization(req: OptimizeRequest):
 
     hotspots = [h for h in hotspots if h["target_species"]]
     for i, h in enumerate(hotspots):
-        h["rank"] = req.offset + i + 1
+        h["rank"] = offset + i + 1
 
     if req.include_recent:
         hotspots = add_recent_observations(hotspots)
@@ -577,8 +575,8 @@ def run_optimization(req: OptimizeRequest):
             {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
             for sp in result.species_combined_probs
         ],
-        # Load more's next request starts at offset + k, which mustn't pass the cap
-        "has_more": result.has_more and req.offset + req.k <= MAX_OFFSET,
+        # Load more's next request starts at offset + k, which mustn't pass the limit
+        "has_more": result.has_more and not past_offset_limit and offset + k <= MAX_OFFSET,
     }
 
 
@@ -652,8 +650,8 @@ class HotspotDetailRequest(BaseModel):
     locality_id: int
     start_date: date
     end_date: date
-    life_list: list[str] = Field(default=[], max_length=MAX_LIFE_LIST)
-    target_species: list[str] | None = Field(default=None, max_length=MAX_TARGET_SPECIES)
+    life_list: list[str] = []
+    target_species: list[str] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
     include_recent: bool = True  # as in OptimizeRequest
 

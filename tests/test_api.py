@@ -411,41 +411,52 @@ def test_optimize_offset_continues_the_same_ranking(client):
     assert _optimize(client, k=2, offset=10)["hotspots"] == []
 
 
-@pytest.mark.parametrize("field, value", [
-    ("k", api.MAX_RESULTS_PER_REQUEST + 1),
-    ("offset", api.MAX_OFFSET + 1),
-    ("life_list", ["Blue Jay"] * (api.MAX_LIFE_LIST + 1)),
-    ("target_species", ["Blue Jay"] * (api.MAX_TARGET_SPECIES + 1)),
-    ("countries", ["US"] * (api.MAX_COUNTRIES + 1)),
-    ("states", ["VT"] * (api.MAX_STATES + 1)),
-    ("state_counties", [{"state": "VT", "county": "County1"}] * (api.MAX_STATE_COUNTIES + 1)),
-    ("exclude_locality_ids", [1] * (api.MAX_EXCLUDED_HOTSPOTS + 1)),
-])
-def test_optimize_over_a_limit_is_422(client, field, value):
-    resp = client.post(
-        "/api/optimize",
-        json={"start_date": "2023-04-10", "end_date": "2023-04-10", field: value},
-    )
-    assert resp.status_code == 422
+def test_optimize_lowers_k_to_the_limit(client, monkeypatch):
+    seen = {}
+    real = api.optimize_hotspots
+
+    def spy(*args, **kwargs):
+        seen.update(k=kwargs["k"], offset=kwargs["offset"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "optimize_hotspots", spy)
+    body = _optimize(client, k=api.MAX_RESULTS_PER_REQUEST + 1_000_000)
+    assert seen == {"k": api.MAX_RESULTS_PER_REQUEST, "offset": 0}
+    assert [h["locality_id"] for h in body["hotspots"]] == [1, 2, 3]
 
 
-def test_optimize_at_the_limits_is_accepted(client):
-    body = _optimize(client, k=api.MAX_RESULTS_PER_REQUEST, offset=api.MAX_OFFSET)
+def test_optimize_past_the_offset_limit_is_an_empty_last_page(client, monkeypatch):
+    seen = {}
+    real = api.optimize_hotspots
+
+    def spy(*args, **kwargs):
+        seen.update(k=kwargs["k"], offset=kwargs["offset"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "optimize_hotspots", spy)
+    body = _optimize(client, k=10, offset=10**9)
+    assert seen == {"k": 0, "offset": api.MAX_OFFSET}
     assert body["hotspots"] == []
     assert body["has_more"] is False
 
 
-def test_every_load_more_page_up_to_the_cap_is_accepted(client):
+def test_optimize_takes_long_lists(client):
+    # Lists only narrow a search, so they aren't limited
+    body = _optimize(
+        client, k=5,
+        target_species=[f"Species {i}" for i in range(20_000)] + ["Blue Jay"],
+        state_counties=[{"state": "XX", "county": f"County {i}"} for i in range(10_000)]
+        + [{"state": "NH", "county": "County2"}],
+    )
+    assert [h["locality_id"] for h in body["hotspots"]] == [3]
+
+
+def test_every_load_more_page_up_to_the_limit_is_served(client):
     # The site asks for 10 at a time, so Load more sends offsets 10, 20, ...
     assert api.MAX_OFFSET == 100
     for offset in range(0, api.MAX_OFFSET + 1, 10):
         _optimize(client, k=10, offset=offset)
-    resp = client.post(
-        "/api/optimize",
-        json={"start_date": "2023-04-10", "end_date": "2023-04-10", "k": 10,
-              "offset": api.MAX_OFFSET + 10},
-    )
-    assert resp.status_code == 422
+    assert _optimize(client, k=10, offset=api.MAX_OFFSET + 10)["has_more"] is False
 
 
 def test_load_more_stops_at_the_offset_cap(client, monkeypatch):

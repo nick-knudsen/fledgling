@@ -163,7 +163,9 @@ def load_candidates(
 ) -> Candidates:
     """Load and prepare the probability matrix from the database.
 
-    Registers life_list_names as a temporary view to avoid storing user data.
+    Registers life_list_names, and any state/county pairs, as temporary views:
+    the life list so no user data is stored, the pairs so the filter is a join
+    whose cost doesn't grow with how many are picked.
 
     Only hotspots with a detection of a wanted species are candidates. When
     more than max_hotspots qualify, the ones with the highest solo expected
@@ -185,15 +187,20 @@ def load_candidates(
 
     geo_filter = "1=1"
     params: list = []
+    views: list[str] = []
     if locality_ids:
         id_placeholders = ", ".join("?" for _ in locality_ids)
         geo_filter = f"h.locality_id IN ({id_placeholders})"
         params.extend(locality_ids)
     elif state_counties:
-        pairs = " OR ".join("(h.state = ? AND h.county = ?)" for _ in state_counties)
-        geo_filter = f"({pairs})"
-        for s, c in state_counties:
-            params.extend([s, c])
+        # A semi join, not one OR term per pair. Pairs keep their state, since
+        # county names repeat across states.
+        con.register("county_view", pd.DataFrame(state_counties, columns=["state", "county"]))
+        views.append("county_view")
+        geo_filter = (
+            "EXISTS (SELECT 1 FROM county_view w "
+            "WHERE w.state = h.state AND w.county = h.county)"
+        )
     elif states:
         state_placeholders = ", ".join("?" for _ in states)
         geo_filter = f"h.state IN ({state_placeholders})"
@@ -222,6 +229,7 @@ def load_candidates(
     elif life_list_names:
         life_df = pd.DataFrame({"common_name": life_list_names})
         con.register("life_list_view", life_df)
+        views.append("life_list_view")
         species_filter = (
             "r.species_idx NOT IN (SELECT t.species_idx FROM taxa t "
             "JOIN life_list_view l ON t.common_name = l.common_name)"
@@ -284,10 +292,11 @@ def load_candidates(
     ORDER BY h.locality_id, t.common_name
     """
 
-    df = con.execute(query, params).fetchdf()
-
-    if not target_species and life_list_names:
-        con.unregister("life_list_view")
+    try:
+        df = con.execute(query, params).fetchdf()
+    finally:
+        for view in views:
+            con.unregister(view)
 
     if df.empty:
         empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state"]
