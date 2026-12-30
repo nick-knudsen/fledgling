@@ -772,14 +772,24 @@ def main():
     if archive_path.exists():
         extract_tar(archive_path, RAW_DIR)
 
-    # Use a completed split if there is one, otherwise split the world file
+    # Use a completed split if there is one, otherwise split the world file.
+    # Each country's partition is deleted once it's processed, so a finished
+    # run leaves an empty split. With nothing in staging either (a fresh run
+    # after clearing it), that split is used up: split the file again.
+    regions = []
     if SPLIT_DONE_MARKER.exists():
         con = duckdb.connect()
         regions = list_partitions(con, SPLIT_DIR, "country_code")
         check_split_columns(con, regions)
         con.close()
-        log.info(f"Found completed split with {len(regions)} remaining countries in {SPLIT_DIR}")
-    else:
+        if not regions and not get_processed_regions(COMBINED_STAGING):
+            log.info(f"The split in {SPLIT_DIR} was used up by an earlier run and staging is "
+                     "empty, so the observations file is split again.")
+            shutil.rmtree(SPLIT_DIR)
+        else:
+            log.info(f"Found completed split with {len(regions)} remaining countries in "
+                     f"{SPLIT_DIR}")
+    if not SPLIT_DONE_MARKER.exists():
         world_file = find_world_file(release)
         if world_file is None:
             log_download_instructions(release, archive_path)

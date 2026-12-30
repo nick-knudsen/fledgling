@@ -7,8 +7,12 @@ tables, eBird's 48 bar chart weeks over every complete checklist.
 """
 
 import random
+import shutil
+import subprocess
+import sys
 from collections import defaultdict
 from datetime import date, timedelta
+from pathlib import Path
 
 import duckdb
 import pytest
@@ -660,3 +664,22 @@ def test_sightings_join_is_a_hash_join():
     assert sorted(rows) == sorted(
         [(i, False) for i in range(0, 100, 2)]
         + [(1000, True) for i in range(1, 100, 2) if i % 3 == 0])
+
+
+def test_rerun_after_clearing_staging_splits_again(tmp_path):
+    """A finished run deletes each country's partition, so a rerun with staging
+    and synthetic/ cleared must split the observations file again."""
+    run = tmp_path / "US-VT"
+    (run / "raw").mkdir(parents=True)
+    _write_ebd(run / "raw" / "ebd_relOct-2026.txt", _make_observations())
+    cmd = [sys.executable, str(Path(ep.__file__)), "--release", "relOct-2026",
+           "--data-dir", str(run), "--workers", "1"]
+    first = subprocess.run(cmd, capture_output=True, text=True)
+    assert first.returncode == 0, first.stderr
+    assert not list((run / "raw" / "split").glob("country_code=*"))  # used up
+    (run / "combined_staging.duckdb").unlink()
+    shutil.rmtree(run / "synthetic")
+    second = subprocess.run(cmd, capture_output=True, text=True)
+    assert second.returncode == 0, second.stderr
+    assert "split again" in second.stderr
+    assert (run / "combined_new.duckdb").exists()
