@@ -147,6 +147,18 @@ def summarize(db: Path) -> dict[str, pd.DataFrame]:
                 SELECT level, count(*) AS regions
                 FROM regions GROUP BY 1 ORDER BY 1""").fetchdf()
 
+        if "hotspot_checklists" in tables:
+            out["effort"] = con.execute("""
+                SELECT protocol, count(*) AS checklists,
+                    round(100 * count(*) / sum(count(*)) OVER (), 1) AS pct,
+                    median(duration_minutes) AS median_minutes,
+                    round(median(distance_km), 2) AS median_km,
+                    round(avg(number_observers), 1) AS mean_observers
+                FROM hotspot_checklists GROUP BY 1 ORDER BY 2 DESC""").fetchdf()
+            out["start_hours"] = con.execute("""
+                SELECT start_minute // 60 AS hour, count(*) AS checklists
+                FROM hotspot_checklists WHERE start_minute IS NOT NULL
+                GROUP BY 1 ORDER BY 1""").fetchdf()
         return out
     finally:
         con.close()
@@ -188,6 +200,7 @@ def compare(runs: dict[str, Path]) -> pd.DataFrame:
             **{k: int(v) for k, v in h.items() if pd.notna(v)},
             "species": rows.get("taxa"),
             "detection_counts rows": rows.get("detection_counts"),
+            "hotspot_checklists rows": rows.get("hotspot_checklists"),
         }
     return pd.DataFrame({state: pd.Series(values, dtype=object)
                          for state, values in columns.items()})

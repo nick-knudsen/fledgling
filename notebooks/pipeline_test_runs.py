@@ -132,6 +132,8 @@ def _(mo, prs, runs):
                 _naming_view(state)]),
             "Regions": mo.ui.table(s.get("regions"), selection=None),
             "Windows": mo.ui.table(s["windows"], selection=None),
+            "Effort": mo.vstack([mo.ui.table(s.get("effort"), selection=None),
+                                 mo.ui.table(s.get("start_hours"), selection=None)]),
             "EDA report": mo.md(report.read_text(encoding="utf-8")) if report.exists()
             else mo.md(f"No `{report}` yet."),
         }
