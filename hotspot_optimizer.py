@@ -108,6 +108,16 @@ class RecentDataUnavailable(ValueError):
     """The database was built before the recent-years windows existed."""
 
 
+def window_count_columns(recent_years: int | None) -> tuple[str, str]:
+    """detection_counts' (k, n) columns for a window. All years is k and n, the
+    columns every database has; the last N years is k_Ny and n_Ny. A window's
+    columns are 0 where that window has no checklist on the day, so k > 0
+    picks the rows that window has."""
+    if not recent_years:
+        return "k", "n"
+    return f"k_{int(recent_years)}y", f"n_{int(recent_years)}y"
+
+
 def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
     """Column names of `table`, so queries work on databases built before a
     column was added (the app deploys before the new database is swapped in)."""
@@ -216,13 +226,12 @@ def load_candidates(
     else:
         species_filter = "1=1"
 
-    detection_prob = wilson_lower_bound_sql("r.k", "r.n", confidence_to_z(confidence))
-
-    window_filter = ""
-    if "window_years" in table_columns(con, "detection_counts"):
-        window_filter = f"AND r.window_years = {int(recent_years or 0)}"
-    elif recent_years:
+    k_col, n_col = window_count_columns(recent_years)
+    if k_col not in table_columns(con, "detection_counts"):
         raise RecentDataUnavailable("This database has no recent-years data")
+    detection_prob = wilson_lower_bound_sql(f"r.{k_col}", f"r.{n_col}",
+                                            confidence_to_z(confidence))
+    window_filter = f"AND r.{k_col} > 0"
     synthetic_col = ("h.synthetic" if "synthetic" in table_columns(con, "hotspots")
                      else "false")
 
@@ -233,7 +242,7 @@ def load_candidates(
     # sum of their wanted-species probabilities), not the most checklists.
     #
     # hotspot_idx is assigned in geographic order and detection_counts is
-    # sorted by (window_years, day_of_year, hotspot_idx), so a regional filter covers a
+    # sorted by (day_of_year, hotspot_idx), so a regional filter covers a
     # narrow hotspot_idx range and the scan skips most row groups.
     query = f"""
     WITH region_hotspots AS (

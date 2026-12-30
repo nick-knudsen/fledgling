@@ -18,6 +18,16 @@ import frequency_data_pipeline as fdp
 import synthetic_hotspots as syn
 from hotspot_optimizer import load_probability_matrix
 
+# detection_counts in the long shape the reference counts use: one row per
+# hotspot, window, day and species where that window has a detection.
+LONG_DETECTION_COUNTS = "\nUNION ALL\n".join(
+    f"""SELECT h.locality_id, {w} AS window_years, d.day_of_year, t.common_name,
+            d.{k_col} AS k, d.{n_col} AS n
+        FROM detection_counts d JOIN hotspots h USING (hotspot_idx)
+        JOIN taxa t USING (species_idx)
+        WHERE d.{k_col} > 0"""
+    for w, k_col, n_col in ((0, "k", "n"), (10, "k_10y", "n_10y"), (5, "k_5y", "n_5y")))
+
 # Real EBD files have ~50 columns and a trailing tab; include a few unused ones
 # so the reader has to project.
 EBD_COLUMNS = [
@@ -299,12 +309,7 @@ def test_pipeline_matches_reference(pipeline_env, max_rows):
     con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
     actual = {
         (loc, w, doy, sp): (k, n)
-        for loc, w, doy, sp, k, n in con.execute("""
-            SELECT h.locality_id, d.window_years, d.day_of_year, t.common_name, d.k, d.n
-            FROM detection_counts d
-            JOIN hotspots h USING (hotspot_idx)
-            JOIN taxa t USING (species_idx)
-        """).fetchall()
+        for loc, w, doy, sp, k, n in con.execute(LONG_DETECTION_COUNTS).fetchall()
     }
     assert actual == expected
 
@@ -479,11 +484,19 @@ def test_pipeline_output_layout(pipeline_env):
         "SELECT locality_id FROM hotspots ORDER BY hotspot_idx").fetchall()]
     assert ordered == [201, 103, 102, 101]  # Canada; then US: NH, VT-Addison, VT-Chittenden
 
-    # Physically sorted by (window_years, day_of_year, hotspot_idx) for zone-map pruning.
+    # Physically sorted by (day_of_year, hotspot_idx) for zone-map pruning, with
+    # one (k, n) pair of columns per window and one row per hotspot, day and
+    # species.
     keys = con.execute(
-        "SELECT window_years, day_of_year, hotspot_idx FROM detection_counts").fetchall()
+        "SELECT day_of_year, hotspot_idx, species_idx FROM detection_counts").fetchall()
     assert keys == sorted(keys)
-    assert {k[0] for k in keys} == {0, 5, 10}
+    assert len(keys) == len(set(keys))
+    columns = [r[0] for r in con.execute("DESCRIBE detection_counts").fetchall()]
+    assert columns == ["day_of_year", "hotspot_idx", "species_idx",
+                       "k", "n", "k_10y", "n_10y", "k_5y", "n_5y"]
+    assert con.execute("SELECT COUNT(*) FROM detection_counts "
+                       "WHERE k_10y > k OR k_5y > k_10y OR n_10y > n OR n_5y > n_10y"
+                       ).fetchone() == (0,)
 
     # The serving DB answers optimizer queries.
     hotspot_info, prob_matrix, species_list = load_probability_matrix(
@@ -583,11 +596,7 @@ def test_synthetic_hotspots_join_the_hotspot_tables(pipeline_env, rule):
     con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
     actual = {
         (loc, w, doy, sp): (k, n)
-        for loc, w, doy, sp, k, n in con.execute("""
-            SELECT h.locality_id, d.window_years, d.day_of_year, t.common_name, d.k, d.n
-            FROM detection_counts d JOIN hotspots h USING (hotspot_idx)
-            JOIN taxa t USING (species_idx)
-        """).fetchall()
+        for loc, w, doy, sp, k, n in con.execute(LONG_DETECTION_COUNTS).fetchall()
     }
     synthetic = con.execute(
         "SELECT locality_id, locality, synthetic FROM hotspots WHERE locality_id < 0 "

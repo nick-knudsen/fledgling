@@ -28,8 +28,10 @@ Entries from before 1.0.0 are grouped by date only.
 - The world split now keeps personal-location rows (with a `locality_type` column) and the hotspot tables drop them
   later, so an existing split must be redone. Resuming from an old split stops with instructions.
 - Each region's staging inserts run in one transaction.
-- Every count table also holds the latest 10 and 5 years (`window_years`). `/api/optimize` and `/api/hotspot-details`
-  take an optional `recent_years` (5 or 10), and return 422 for it on a database built before this.
+- Every count table also holds the latest 10 and 5 years: `detection_counts` as `k_10y, n_10y, k_5y, n_5y` beside
+  `k, n` (one row per hotspot, day and species), the region tables as rows with `window_years`. `/api/optimize` and
+  `/api/hotspot-details` take an optional `recent_years` (5 or 10), and return 422 for it on a database built before
+  this.
 - Synthetic hotspots: a pipeline stage clusters personal-location checklists (HDBSCAN, per county) into hotspots with
   their own counts, or merges them into a nearby hotspot, depending on `--overlap-rule`. `hotspots.synthetic` and the
   API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.

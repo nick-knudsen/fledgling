@@ -24,10 +24,20 @@ split lacks some of these, and resuming from one stops with instructions to redo
 
 ## Recent years
 
-Every count table (`detection_counts`, `region_checklists`, `region_detections`) holds each count
-for all years (`window_years = 0`) and for only the latest 10 and 5 years (10, 5). The windows end
-at the release's year: with relOct-2026, "5 years" is 2022 to 2026. The app filters on one window,
-so a query scans no more rows than before; the API's `recent_years` (5 or 10) picks the window.
+Every count table holds each count for all years and for only the latest 10 and 5 years. The
+windows end at the release's year: with relOct-2026, "5 years" is 2022 to 2026. The API's
+`recent_years` (5 or 10) picks the window.
+
+- `detection_counts` keeps one row per hotspot, day and species, with a `(k, n)` pair of columns per
+  window: `k, n` for all years (the columns older databases have too), `k_10y, n_10y` and
+  `k_5y, n_5y`. A recent pair is 0 where that window has no checklist on the day or no detection, so
+  `k_10y > 0` picks the rows the 10-year window has. Every recent row is also an all-years row (its
+  checklists are a subset), so storing the windows side by side keeps one row per key instead of up
+  to three (Nick, Dec 30). Zeros rather than NULLs: they compress just as well, and the Wilson bound
+  needs no NULL handling.
+- The region tables (`region_checklists`, `region_detections`, `region_years`,
+  `region_species_years`) keep one row per window in a `window_years` column (0, 10 or 5). They are
+  small, and Birdbrain's endpoint reads one window at a time.
 
 The alternative was per-period rows (e.g. 5-year bins) summed at query time. It allows any span,
 but every all-years query would then sum several rows per hotspot, species and day. Windows keep

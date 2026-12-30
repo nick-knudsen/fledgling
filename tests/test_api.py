@@ -722,19 +722,18 @@ def test_installed_world_graph_serves_every_search(monkeypatch, tmp_path):
 
 
 def _add_recent_windows_and_synthetic(db_path):
-    """Give the fixture DB the newer layout: window_years on detection_counts
-    (all-years rows as 0, plus a last-5-years copy where only Hotspot A has
-    Blue Jay) and a synthetic flag on hotspots, with hotspot 3 synthetic."""
+    """Give the fixture DB the newer layout: a (k, n) pair per recent window on
+    detection_counts (0 everywhere, except the last 5 years where only Hotspot A
+    has Blue Jay) and a synthetic flag on hotspots, with hotspot 3 synthetic."""
     con = duckdb.connect(db_path)
     try:
-        con.execute("ALTER TABLE detection_counts ADD COLUMN window_years UTINYINT DEFAULT 0")
-        con.execute("UPDATE detection_counts SET window_years = 0")
+        for column in ("k_10y", "n_10y", "k_5y", "n_5y"):
+            con.execute(f"ALTER TABLE detection_counts ADD COLUMN {column} UINTEGER DEFAULT 0")
         con.execute("""
-            INSERT INTO detection_counts
-            SELECT d.day_of_year, d.hotspot_idx, d.species_idx, d.k, d.n, 5
-            FROM detection_counts d JOIN hotspots h USING (hotspot_idx)
-            JOIN taxa t USING (species_idx)
-            WHERE h.locality_id = 1 AND t.common_name = 'Blue Jay'
+            UPDATE detection_counts d SET k_5y = d.k, n_5y = d.n
+            FROM hotspots h, taxa t
+            WHERE h.hotspot_idx = d.hotspot_idx AND t.species_idx = d.species_idx
+                AND h.locality_id = 1 AND t.common_name = 'Blue Jay'
         """)
         con.execute("ALTER TABLE hotspots ADD COLUMN synthetic BOOLEAN DEFAULT false")
         con.execute("UPDATE hotspots SET synthetic = (locality_id = 3)")

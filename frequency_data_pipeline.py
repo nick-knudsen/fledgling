@@ -34,6 +34,7 @@ from pathlib import Path
 import duckdb as dk
 
 import regions as regions_stage
+from hotspot_optimizer import window_count_columns
 
 log = logging.getLogger("ebird_pipeline")
 
@@ -125,11 +126,14 @@ STAGING_SCHEMA = """
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_counts (
         locality_id BIGINT,
-        window_years UTINYINT,
         day_of_year USMALLINT,
         common_name VARCHAR,
         k UINTEGER,
-        n UINTEGER
+        n UINTEGER,
+        k_10y UINTEGER,
+        n_10y UINTEGER,
+        k_5y UINTEGER,
+        n_5y UINTEGER
     );
     CREATE TABLE IF NOT EXISTS {prefix}hotspot_checklists (
         locality_id BIGINT,
@@ -182,8 +186,11 @@ REQUIRED_SOURCE_COLUMNS = (
 )
 
 # Every count table is built for all years (window_years = 0) and for the last
-# 10 and last 5 years, so the app can offer "recent data only" by filtering on
-# window_years rather than summing per-period rows on every query. A window
+# 10 and last 5 years, so the app can offer "recent data only" without summing
+# per-period rows on every query. The region tables keep one row per window
+# (window_years); detection_counts keeps one row per hotspot, day and species,
+# with a (k, n) pair of columns per window (see window_count_columns), which
+# stores the shared keys once. A window
 # covers the latest year in the data (the EBD release's year) and the years
 # before it: with data through 2026, the 5-year window is 2022-2026.
 RECENT_WINDOWS = (10, 5)
@@ -464,6 +471,11 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     # window). The vagrant filter above looks at all years, so a species
     # doesn't vanish from a recent window just for being rarer there.
     log.info("  Calculating rolling detection counts...")
+    window_pairs = ",\n        ".join(
+        f"COALESCE(MAX(k) FILTER (window_years = {w}), 0)::UINTEGER AS {k_col}, "
+        f"COALESCE(MAX(n) FILTER (window_years = {w}), 0)::UINTEGER AS {n_col}"
+        for w in (ALL_YEARS, *RECENT_WINDOWS)
+        for k_col, n_col in [window_count_columns(w)])
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE sightings_windowed AS
     SELECT s.locality_id, w.window_years, DAYOFYEAR(s.observation_date) AS doy,
@@ -503,17 +515,24 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
             SUM(d.d) AS k
         FROM daily_detections d CROSS JOIN offsets o
         GROUP BY ALL
+    ),
+    by_window AS (
+        SELECT k.locality_id, k.window_years, k.doy, k.common_name, k.k, n.n
+        FROM rolling_k k
+        JOIN rolling_n n USING (locality_id, window_years, doy)
+        SEMI JOIN daily_checklists USING (locality_id, window_years, doy)
     )
+    -- One row per hotspot, day and species with a (k, n) pair per window.
+    -- Every recent window's rows are also all-years rows (its checklists are a
+    -- subset), so the all-years pair is never missing; a recent pair is 0 where
+    -- that window has no row.
     SELECT
-        k.locality_id,
-        k.window_years::UTINYINT AS window_years,
-        k.doy::USMALLINT AS day_of_year,
-        k.common_name,
-        k.k::UINTEGER AS k,
-        n.n::UINTEGER AS n
-    FROM rolling_k k
-    JOIN rolling_n n USING (locality_id, window_years, doy)
-    SEMI JOIN daily_checklists USING (locality_id, window_years, doy)
+        locality_id,
+        doy::USMALLINT AS day_of_year,
+        common_name,
+        {window_pairs}
+    FROM by_window
+    GROUP BY locality_id, doy, common_name
     ;
     DROP TABLE sightings_windowed;
     """)
@@ -767,11 +786,12 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         con.execute("PRAGMA enable_print_progress_bar;")
         con.execute("""--sql
         CREATE TABLE detection_counts AS
-        SELECT r.day_of_year, h.hotspot_idx, t.species_idx, r.k, r.n, r.window_years
+        SELECT r.day_of_year, h.hotspot_idx, t.species_idx,
+            r.* EXCLUDE (locality_id, day_of_year, common_name)
         FROM stg.region_counts r
         JOIN hotspots h USING (locality_id)
         JOIN taxa t USING (common_name)
-        ORDER BY r.window_years, r.day_of_year, h.hotspot_idx, t.species_idx;
+        ORDER BY r.day_of_year, h.hotspot_idx, t.species_idx;
         """)
 
         con.execute("""--sql

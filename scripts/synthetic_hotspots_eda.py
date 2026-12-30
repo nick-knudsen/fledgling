@@ -34,6 +34,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import frequency_data_pipeline as fdp  # noqa: E402
 import synthetic_hotspots as syn  # noqa: E402
+from hotspot_optimizer import window_count_columns  # noqa: E402
 
 DISTANCE_BINS_KM = [0, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, np.inf]
 JACCARD_BINS = [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0001]
@@ -102,10 +103,16 @@ def measure_windows(source_sql: str, latest_year: int | None) -> pd.DataFrame:
     con = duckdb.connect()
     fdp.build_region_tables(con, source_sql, latest_year)
     rows = []
-    for table_name in ("region_counts", "region_detections", "region_checklists"):
+    for table_name in ("region_detections", "region_checklists"):
         for w, n in con.execute(f"SELECT window_years, COUNT(*) FROM {table_name} "
                                 "GROUP BY 1 ORDER BY 1").fetchall():
             rows.append({"table": table_name, "window_years": w, "rows": n})
+    # region_counts keeps one row per hotspot, day and species, with a (k, n)
+    # pair per window: a window's rows are where its k is above 0.
+    for w in (fdp.ALL_YEARS, *fdp.RECENT_WINDOWS):
+        k_col, _ = window_count_columns(w)
+        n = con.execute(f"SELECT COUNT(*) FROM region_counts WHERE {k_col} > 0").fetchone()
+        rows.append({"table": "region_counts", "window_years": w, "rows": n[0] if n else 0})
     effort = con.execute("SELECT COUNT(*) FROM hotspot_checklists").fetchone()
     con.close()
     df = pd.DataFrame(rows)

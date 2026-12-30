@@ -23,6 +23,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from frequency_data_pipeline import ALL_YEARS, RECENT_WINDOWS  # noqa: E402
+from hotspot_optimizer import window_count_columns  # noqa: E402
+
 DEFAULT_ROOT = Path("data/test-runs")
 LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ (\w+) ?(.*)$")
 RUN_END = "New database ready at"
@@ -80,6 +83,30 @@ def _columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
         [table]).fetchall()}
 
 
+def windows_table(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+    """Detection rows, hotspots and species per window. A window's rows are the
+    rows where its k column is above 0 (see hotspot_optimizer.window_count_columns);
+    older builds kept one row per window in a window_years column."""
+    columns = _columns(con, "detection_counts")
+    if "window_years" in columns:
+        return con.execute("""
+            SELECT window_years, count(*) AS detection_rows, count(DISTINCT hotspot_idx)
+                AS hotspots, count(DISTINCT species_idx) AS species
+            FROM detection_counts GROUP BY 1 ORDER BY 1""").fetchdf()
+    parts = []
+    for w in (ALL_YEARS, *RECENT_WINDOWS):
+        k_col, _ = window_count_columns(w)
+        if k_col in columns:
+            parts.append(f"""
+                SELECT {w} AS window_years, count(*) AS detection_rows,
+                    count(DISTINCT hotspot_idx) AS hotspots,
+                    count(DISTINCT species_idx) AS species
+                FROM detection_counts WHERE {k_col} > 0""")
+    if len(parts) < 2:
+        return pd.DataFrame()
+    return con.execute(" UNION ALL ".join(parts) + " ORDER BY 1").fetchdf()
+
+
 def summarize(db: Path) -> dict[str, pd.DataFrame]:
     """The tables the notebook shows for one run's database."""
     con = duckdb.connect(str(db), read_only=True)
@@ -115,11 +142,7 @@ def summarize(db: Path) -> dict[str, pd.DataFrame]:
             SELECT locality, county, total_checklists FROM hotspots
             ORDER BY total_checklists DESC LIMIT 25""").fetchdf()
 
-        out["windows"] = con.execute("""
-            SELECT window_years, count(*) AS detection_rows, count(DISTINCT hotspot_idx)
-                AS hotspots, count(DISTINCT species_idx) AS species
-            FROM detection_counts GROUP BY 1 ORDER BY 1""").fetchdf() \
-            if "window_years" in _columns(con, "detection_counts") else pd.DataFrame()
+        out["windows"] = windows_table(con)
 
         if "regions" in tables:
             out["regions"] = con.execute("""
