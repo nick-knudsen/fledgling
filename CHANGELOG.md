@@ -7,6 +7,17 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Changed
+- A search too large for the server now says so and suggests fewer regions or species, or a shorter date range.
+
+### Internal
+- **Breaking:** `/api/optimize` rejects with 422 a `k` over 50, an `offset` over 300, a date range over 366 days,
+  and lists longer than these: `life_list` 20,000, `target_species` 500, `countries` 300, `states` 5,000,
+  `state_counties` 3,500, `exclude_locality_ids` 1,000. `/api/hotspot-details` has the same date and species
+  limits. `has_more` is false once the next page would pass the offset limit.
+
 ## 1.4.1 - 2026-12-29
 
 ### Changed

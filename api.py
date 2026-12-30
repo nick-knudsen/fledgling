@@ -19,7 +19,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from drive_time import DriveTimeGraph, HotspotAccess, get_graph
 from hotspot_optimizer import (
@@ -68,23 +68,66 @@ class StateCounty(BaseModel):
     county: str
 
 
-class OptimizeRequest(BaseModel):
-    life_list: list[str] = []
+# Limits on one search request. Each is well above anything the site sends;
+# they stop a hand-made request from tying up the server.
+# Hotspots per request: the site asks for 10 at a time.
+MAX_RESULTS_PER_REQUEST = 50
+# Hotspots skipped by Load more. Each Load more reruns the greedy picks for
+# offset + k hotspots, so this bounds the real cost: 300 is 30 presses of Load more.
+MAX_OFFSET = 300
+# Every species in the taxonomy is about 11,000.
+MAX_LIFE_LIST = 20_000
+# Picked one at a time in the species search.
+MAX_TARGET_SPECIES = 500
+# "Select All" countries is about 250.
+MAX_COUNTRIES = 300
+MAX_STATES = 5_000
+# Every US county is about 3,150. Each pair adds an OR term the query checks
+# against every hotspot, so this one stays lower.
+MAX_STATE_COUNTIES = 3_500
+# Hotspots removed from results.
+MAX_EXCLUDED_HOTSPOTS = 1_000
+# The site's dates are a month and day; a span over the year end wraps.
+MAX_DATE_SPAN_DAYS = 366
+
+
+def date_span_days(start: date, end: date) -> int:
+    """Days covered from start to end, counting a range that wraps past the
+    year end (Dec 28 - Jan 3) the way date_range_to_days_of_year does."""
+    if end >= start:
+        return (end - start).days + 1
+    to_year_end = (date(start.year, 12, 31) - start).days + 1
+    from_year_start = (end - date(end.year, 1, 1)).days + 1
+    return to_year_end + from_year_start
+
+
+class SearchDates(BaseModel):
     start_date: date
     end_date: date
-    k: int = 5
+
+    @model_validator(mode="after")
+    def date_span_within_a_year(self) -> "SearchDates":
+        if date_span_days(self.start_date, self.end_date) > MAX_DATE_SPAN_DAYS:
+            raise ValueError(f"the date range can cover at most {MAX_DATE_SPAN_DAYS} days")
+        return self
+
+
+class OptimizeRequest(SearchDates):
+    life_list: list[str] = Field(default=[], max_length=MAX_LIFE_LIST)
+    k: int = Field(default=5, le=MAX_RESULTS_PER_REQUEST)
     # How many of the best hotspots to skip, for loading more results.
-    offset: int = Field(default=0, ge=0)
-    state_counties: list[StateCounty] | None = None
-    states: list[str] | None = None
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
+    state_counties: list[StateCounty] | None = Field(default=None, max_length=MAX_STATE_COUNTIES)
+    states: list[str] | None = Field(default=None, max_length=MAX_STATES)
     country: str | None = None
-    countries: list[str] | None = None  # takes precedence over country
+    # Takes precedence over country
+    countries: list[str] | None = Field(default=None, max_length=MAX_COUNTRIES)
     center_lat: float | None = None
     center_lon: float | None = None
     # Same range the UI allows (static/index.html #max-driving-minutes).
     max_driving_minutes: int | None = Field(default=None, ge=1, le=480)
-    target_species: list[str] | None = None
-    exclude_locality_ids: list[int] | None = None
+    target_species: list[str] | None = Field(default=None, max_length=MAX_TARGET_SPECIES)
+    exclude_locality_ids: list[int] | None = Field(default=None, max_length=MAX_EXCLUDED_HOTSPOTS)
     confidence: Confidence = DEFAULT_CONFIDENCE
     # False skips the eBird lookups, which can be slow. Fetch each hotspot's
     # sightings from /api/hotspots/{locality_id}/recent-species instead.
@@ -555,7 +598,8 @@ def run_optimization(req: OptimizeRequest):
             {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
             for sp in result.species_combined_probs
         ],
-        "has_more": result.has_more,
+        # Load more's next request starts at offset + k, which mustn't pass the cap
+        "has_more": result.has_more and req.offset + req.k <= MAX_OFFSET,
     }
 
 
@@ -625,12 +669,10 @@ def search_hotspots(
     ]
 
 
-class HotspotDetailRequest(BaseModel):
+class HotspotDetailRequest(SearchDates):
     locality_id: int
-    start_date: date
-    end_date: date
-    life_list: list[str] = []
-    target_species: list[str] | None = None
+    life_list: list[str] = Field(default=[], max_length=MAX_LIFE_LIST)
+    target_species: list[str] | None = Field(default=None, max_length=MAX_TARGET_SPECIES)
     confidence: Confidence = DEFAULT_CONFIDENCE
     include_recent: bool = True  # as in OptimizeRequest
 

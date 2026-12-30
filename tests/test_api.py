@@ -411,6 +411,56 @@ def test_optimize_offset_continues_the_same_ranking(client):
     assert _optimize(client, k=2, offset=10)["hotspots"] == []
 
 
+@pytest.mark.parametrize("field, value", [
+    ("k", api.MAX_RESULTS_PER_REQUEST + 1),
+    ("offset", api.MAX_OFFSET + 1),
+    ("life_list", ["Blue Jay"] * (api.MAX_LIFE_LIST + 1)),
+    ("target_species", ["Blue Jay"] * (api.MAX_TARGET_SPECIES + 1)),
+    ("countries", ["US"] * (api.MAX_COUNTRIES + 1)),
+    ("states", ["VT"] * (api.MAX_STATES + 1)),
+    ("state_counties", [{"state": "VT", "county": "County1"}] * (api.MAX_STATE_COUNTIES + 1)),
+    ("exclude_locality_ids", [1] * (api.MAX_EXCLUDED_HOTSPOTS + 1)),
+])
+def test_optimize_over_a_limit_is_422(client, field, value):
+    resp = client.post(
+        "/api/optimize",
+        json={"start_date": "2023-04-10", "end_date": "2023-04-10", field: value},
+    )
+    assert resp.status_code == 422
+
+
+def test_optimize_at_the_limits_is_accepted(client):
+    body = _optimize(client, k=api.MAX_RESULTS_PER_REQUEST, offset=api.MAX_OFFSET)
+    assert body["hotspots"] == []
+    assert body["has_more"] is False
+
+
+def test_load_more_stops_at_the_offset_cap(client, monkeypatch):
+    # The fixture has 3 hotspots. With the cap at 1, the page at offset 1 is
+    # the last one the site may ask for, so it reports nothing more even
+    # though hotspot 3 is left.
+    monkeypatch.setattr(api, "MAX_OFFSET", 1)
+    assert _optimize(client, k=1)["has_more"] is True
+    last = _optimize(client, k=1, offset=1)
+    assert [h["locality_id"] for h in last["hotspots"]] == [2]
+    assert last["has_more"] is False
+
+
+@pytest.mark.parametrize("start, end, ok", [
+    ("2024-01-01", "2024-12-31", True),   # a whole leap year
+    ("2024-12-28", "2024-01-03", True),   # wraps past the year end
+    ("2023-01-01", "2024-01-02", False),  # 367 days
+    ("2020-01-01", "2026-12-31", False),
+])
+def test_date_span_is_capped_at_a_year(client, start, end, ok):
+    resp = client.post("/api/optimize", json={"start_date": start, "end_date": end, "k": 1})
+    assert (resp.status_code == 200) is ok
+    detail = client.post(
+        "/api/hotspot-details", json={"locality_id": 1, "start_date": start, "end_date": end},
+    )
+    assert (detail.status_code != 422) is ok
+
+
 def test_optimize_negative_offset_is_422(client):
     resp = client.post(
         "/api/optimize",

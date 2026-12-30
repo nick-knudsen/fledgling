@@ -1659,7 +1659,12 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
             let msg = "Optimization failed";
             try {
                 const err = await resp.json();
-                msg = err.detail || msg;
+                // Validation errors come as a list; the likely one from the
+                // sidebar is a search past the server's size limits.
+                if (typeof err.detail === "string") msg = err.detail;
+                else if (resp.status === 422) {
+                    msg = "This search is too large. Try fewer regions or species, or a shorter date range.";
+                }
             } catch {
                 if (resp.status === 502 || resp.status === 504) {
                     msg = "The search timed out. Try a smaller area or date range.";
