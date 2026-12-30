@@ -1,7 +1,7 @@
 """EDA for the Dec 28 pipeline changes, on one state's eBird Basic Dataset file.
 
 Run it on a state download (Vermont, Massachusetts) before the world build to
-choose the synthetic hotspot overlap rule, check counties for hotspots without one, and
+choose the synthetic hotspot overlap rule, check the hotspot name flags, and
 measure how much bigger the recent-years windows make the tables:
 
     uv run --group pipeline python scripts/synthetic_hotspots_eda.py \\
@@ -116,6 +116,25 @@ def measure_windows(source_sql: str, latest_year: int | None) -> pd.DataFrame:
     out = pd.DataFrame({"all years only": base, "with 10y and 5y": total,
                         "growth": (total / base).round(2)}).reset_index()
     return out
+
+
+def name_flags(source_sql: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    con = duckdb.connect()
+    con.execute(f"""CREATE TABLE names AS SELECT DISTINCT locality FROM ({source_sql})
+                    WHERE locality_type = 'H'""")
+    restricted = con.execute(f"""SELECT locality FROM names WHERE
+        {fdp.name_matches_sql('locality', fdp.RESTRICTED_ACCESS_PATTERNS)} ORDER BY 1""").fetchdf()
+    stakeout = con.execute(f"""SELECT locality FROM names WHERE
+        {fdp.name_matches_sql('locality', fdp.STAKEOUT_PATTERNS)} ORDER BY 1""").fetchdf()
+    # Names with access-like words the patterns don't catch: possible misses.
+    near_miss = con.execute(f"""SELECT locality FROM names
+        WHERE REGEXP_MATCHES(locality, 'access|private|permission|permit|restrict|limited|'
+                                       'closed|members|residents|stake', 'i')
+          AND NOT {fdp.name_matches_sql('locality', fdp.RESTRICTED_ACCESS_PATTERNS)}
+          AND NOT {fdp.name_matches_sql('locality', fdp.STAKEOUT_PATTERNS)}
+        ORDER BY 1""").fetchdf()
+    con.close()
+    return restricted, stakeout, near_miss
 
 
 def missing_counties(source_sql: str) -> tuple[dict[str, int], pd.DataFrame]:
@@ -248,6 +267,15 @@ def main() -> None:
                        | clusters["name"].fillna("").str.contains(text, case=False)]
         lines += [f"### Clusters named like \"{text}\"", "",
                   table(hit[show]) if len(hit) else "None found.", ""]
+
+    restricted, stakeout, near_miss = name_flags(source)
+    lines += ["## Hotspot name flags", "",
+              f"### Restricted access ({len(restricted)})", "",
+              *[f"- {n}" for n in restricted["locality"]], "",
+              f"### Stakeouts ({len(stakeout)})", "",
+              *[f"- {n}" for n in stakeout["locality"]], "",
+              f"### Not flagged, but with access-like words ({len(near_miss)}): check for misses",
+              "", *[f"- {n}" for n in near_miss["locality"]], ""]
 
     county_stats, assigned = missing_counties(source)
     lines += ["## Hotspots without a county", "",

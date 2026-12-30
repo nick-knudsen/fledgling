@@ -9,10 +9,10 @@ observation pass are cheap to rerun on their own.
 | 2. Synthetic hotspots | the split, personal locations only | `data/synthetic/` | delete `data/synthetic/` and the staging DB |
 | 3. Observations | each country (or state, or county) of the split | `data/combined_staging.duckdb` | (the long pass) |
 | 4. Finalize | staging | `data/combined_new.duckdb` | `--finalize-only` |
-| 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | inferred counties, `regions`, `major_regions`, `major_region_members`, major-region frequency rows | `--hotspots-only [DB]`, seconds |
+| 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | hotspot flags, inferred counties, `regions`, `major_regions`, `major_region_members`, major-region frequency rows | `--hotspots-only [DB]`, seconds |
 
-Stage 5 runs inside finalize too. It reads no observations, so county fixes or major regions
-apply with `--hotspots-only` without touching observations. It writes to the database it's given, so run it
+Stage 5 runs inside finalize too. It reads no observations, so new flag patterns, county fixes or
+major regions apply with `--hotspots-only` without touching observations. It writes to the database it's given, so run it
 on `combined_new.duckdb` before the swap, or stop the app first if you point it at the live one.
 
 ## What the split keeps
@@ -146,6 +146,26 @@ same everywhere. County polygons would be exact at borders, but no permissively 
 worldwide set uses eBird's county codes: US counties match by FIPS code (Census TIGER/Line,
 public domain), and elsewhere they'd have to be matched by name.
 
+## Hotspot flags
+
+`restricted_access`, `stakeout` and `general_area` are matched case-insensitively against hotspot
+names. Patterns are in `frequency_data_pipeline.py` (`RESTRICTED_ACCESS_PATTERNS`,
+`STAKEOUT_PATTERNS`, `GENERAL_AREA_PATTERNS`): things like "restricted access", "limited access",
+"private property", "by permission", "permit required", "closed to the public", "no trespassing";
+"stakeout" or "stake-out"; and "general area" or "please use more specific hotspots". The flags
+are data only: nothing filters on them yet (each is meant for an advanced setting).
+
+The patterns are English for now. Names in other languages say the same things ("acceso
+restringido"), so before they're settled, run the name EDA on the world database:
+
+```bash
+uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out data/eda/hotspot-names
+```
+
+It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases
+around access-like, general-area and stakeout words from lists in many languages and scripts, and
+what the current patterns already catch, for all three flags. It also takes an EBD file or the other EDA's observations.parquet.
+
 ## EDA on a state file
 
 Before the world build, run `scripts/synthetic_hotspots_eda.py` on a state's EBD download (it
@@ -158,7 +178,8 @@ uv run --group pipeline python scripts/synthetic_hotspots_eda.py \
 
 Its `report.md` has the synthetic hotspot numbers (distance to the nearest hotspot, Jaccard by
 distance, what each overlap rule would do, names, the most-birded clusters, and any `--check
-LAT,LON` or `--check-name` you ask for), hotspots eBird left without a county, the rows the recent-years windows add for that state, and the file's columns (to spot an
+LAT,LON` or `--check-name` you ask for), every name each hotspot flag matches plus near misses to
+check, the rows the recent-years windows add for that state, and the file's columns (to spot an
 access or locality-feature column in a new release). `clusters.geojson` puts the clusters on a map.
 
 ## Test runs on one state
@@ -176,5 +197,5 @@ time uv run --all-groups python ebird_pipeline.py --release relNov-2026 --data-d
 
 `subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
 `notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
-reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspots
-with an inferred county, synthetic hotspots, regions, window sizes and the EDA report. It writes `data/test-runs/summary.md` to share.
+reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspot
+flags, synthetic hotspots, regions, window sizes and the EDA report. It writes `data/test-runs/summary.md` to share.

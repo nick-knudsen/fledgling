@@ -126,7 +126,7 @@ def _(mo, prs, runs):
             "Hotspots": mo.vstack([mo.ui.table(s["hotspots"], selection=None),
                                    mo.md("**Busiest hotspots**"),
                                    mo.ui.table(s["top_hotspots"], selection=None)]),
-            "Inferred counties": mo.ui.table(s["flagged_hotspots"], page_size=25, selection=None),
+            "Flags": mo.ui.table(s["flagged_hotspots"], page_size=25, selection=None),
             "Synthetic": mo.vstack([
                 mo.ui.table(s["synthetic_hotspots"], page_size=25, selection=None),
                 _naming_view(state)]),
@@ -152,7 +152,7 @@ def _(Path, comparison, logs, mo, prs, root, runs, summaries):
                    f"warnings: {len(_log.get('warnings', []))}; "
                    f"errors: {len(_log.get('errors', []))}", "",
                    *(f"- {p}" for p in _log.get("warnings", []) + _log.get("errors", [])),
-                   "", "### Hotspots with an inferred county", "",
+                   "", "### Flagged hotspots", "",
                    prs.markdown_table(_s["flagged_hotspots"]), "",
                    "### Synthetic hotspots", "",
                    prs.markdown_table(_s["synthetic_hotspots"]), "",

@@ -37,6 +37,9 @@ Entries from before 1.0.0 are grouped by date only.
   API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.
 - Escapee observations (eBird exotic code X) are dropped by default; `--exclude-exotic X,P` also drops provisional
   ones. The split now keeps the exotic code.
+- `hotspots.restricted_access`, `hotspots.stakeout` and `hotspots.general_area` (catch-all hotspots that ask for a
+  more specific one), matched from hotspot names in a stage of their own
+  (`--hotspots-only` reruns it in seconds).
 - A `regions` table built from the eBird data and `subnational1.csv` (which `/api/region-names` now reads);
   major regions above countries in `major_regions` and `major_region_members` (Lower 48,
   ABA Area, ABA Continental, AOU Area, North America, South America, Europe, Asia, Eurasia, Africa, Australasia,
@@ -46,8 +49,11 @@ Entries from before 1.0.0 are grouped by date only.
 - Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).
 - `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See
   `docs/pipeline-stages.md`.
+- `notebooks/hotspot_names_eda.py`, a Marimo notebook, and
+  `scripts/hotspot_access_names_eda.py` count how hotspot names say restricted access, general area or stakeout, in any
+  language, to settle those flags' patterns.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and
-  `notebooks/pipeline_test_runs.py` (Marimo, new `eda` dependency group) compares the Vermont and Massachusetts test runs. It also counts how many synthetic
+  `notebooks/pipeline_test_runs.py` (Marimo) compares the Vermont and Massachusetts test runs. It also counts how many synthetic
   hotspots get a name from their personal locations' typed names and how many would need Nominatim.
 
 ## 1.4.2 - 2026-12-30

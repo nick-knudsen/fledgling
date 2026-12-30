@@ -429,6 +429,28 @@ def test_exotic_filter_is_a_setting(pipeline_env):
 
 
 
+def test_hotspot_name_flags():
+    con = duckdb.connect()
+
+    def flags(name):
+        return con.execute(
+            f"SELECT {fdp.name_matches_sql('x', fdp.RESTRICTED_ACCESS_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.STAKEOUT_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.GENERAL_AREA_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
+            [name]).fetchone()
+
+    assert flags("Smith Farm (restricted access)") == (True, False, False)
+    assert flags("Marsh--LIMITED ACCESS") == (True, False, False)
+    assert flags("Pond (private property, by permission only)") == (True, False, False)
+    assert flags("stakeout Snowy Owl, Burlington") == (False, True, False)
+    assert flags("Mount Mansfield--general area") == (False, False, True)
+    assert flags("Hinesburg (please use more specific hotspots)") == (False, False, True)
+    assert flags("General Stark Area Park") == (False, False, False)
+    assert flags("Public Access Point") == (False, False, False)
+    assert flags("Limited Brook Park") == (False, False, False)
+    assert flags(None) == (False, False, False)
+
+
 @pytest.mark.parametrize("rule", ["keep", "merge"])
 def test_synthetic_hotspots_join_the_hotspot_tables(pipeline_env, rule):
     paths, world, rows = pipeline_env

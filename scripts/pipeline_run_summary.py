@@ -121,7 +121,8 @@ def summarize(db: Path) -> dict[str, pd.DataFrame]:
             if "dataset_info" in tables else pd.DataFrame(columns=["key", "value"])
         out["dataset_info"] = info
 
-        flags = [c for c in ("synthetic", "county_inferred") if c in _columns(con, "hotspots")]
+        flags = [c for c in ("synthetic", "restricted_access", "stakeout", "general_area",
+                             "county_inferred") if c in _columns(con, "hotspots")]
         counts = ", ".join(f"count(*) FILTER (WHERE {c}) AS {c}" for c in flags)
         out["hotspots"] = con.execute(f"""
             SELECT count(*) AS hotspots, sum(total_checklists) AS checklists,
