@@ -193,6 +193,10 @@ ln -sf /path/to/ebd_${STATE}_relNov-2026.txt data/test-runs/$STATE/raw/ebd_relNo
 time uv run --all-groups python ebird_pipeline.py --release relNov-2026 --data-dir data/test-runs/$STATE
 ```
 
+Each country's split partition is deleted once it's processed, so a finished run leaves the split
+empty. A rerun after clearing the staging database splits the observations file again, so keep it
+(or its link) in `raw/`.
+
 `subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
 `notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
 reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspot
