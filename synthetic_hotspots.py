@@ -158,19 +158,66 @@ def haversine_km(lat1, lon1, lat2, lon2):
 
 
 def cluster_points(lat: np.ndarray, lon: np.ndarray, config: SyntheticConfig) -> np.ndarray:
-    """HDBSCAN labels for points (-1 = noise)."""
+    """HDBSCAN labels for points (-1 = noise), with clusters closer than
+    cluster_selection_epsilon_km merged.
+
+    The merge is done here rather than with HDBSCAN's own
+    cluster_selection_epsilon, which crashes on NumPy 2.4 and later
+    (scikit-learn 1.10's epsilon search converts a one-element array to a
+    scalar, which those NumPy versions refuse)."""
     if len(lat) < max(config.min_cluster_size, 2):
         return np.full(len(lat), -1)
     from sklearn.cluster import HDBSCAN  # pipeline-only dependency
 
+    points = np.radians(np.column_stack([lat, lon]))
     model = HDBSCAN(
         min_cluster_size=config.min_cluster_size,
         min_samples=config.min_samples,
         metric="haversine",
-        cluster_selection_epsilon=config.cluster_selection_epsilon_km / EARTH_RADIUS_KM,
         allow_single_cluster=True,
     )
-    return model.fit_predict(np.radians(np.column_stack([lat, lon])))
+    labels = model.fit_predict(points)
+    return merge_close_clusters(points, labels,
+                                config.cluster_selection_epsilon_km / EARTH_RADIUS_KM)
+
+
+def merge_close_clusters(points: np.ndarray, labels: np.ndarray, eps: float) -> np.ndarray:
+    """Join everything HDBSCAN's cluster_selection_epsilon would treat as one
+    cluster: each cluster stays whole, points within eps of each other are
+    linked (single linkage), and every linked group that holds a clustered
+    point becomes one cluster, its noise points included. Groups of noise
+    alone stay noise. points are (lat, lon) in radians, eps in radians;
+    labels are renumbered from 0."""
+    if eps <= 0 or not (labels >= 0).any():
+        return labels
+    from sklearn.neighbors import BallTree  # pipeline-only dependency
+
+    parent = np.arange(len(points))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = int(parent[i])
+        return i
+
+    # Each HDBSCAN cluster stays whole (the straggler trim deals with far members).
+    first_of: dict[int, int] = {}
+    for i, label in enumerate(labels.tolist()):
+        if label >= 0:
+            root, other = find(first_of.setdefault(label, i)), find(i)
+            if other != root:
+                parent[other] = root
+    neighbours = BallTree(points, metric="haversine").query_radius(points, r=eps)
+    for i, near in enumerate(neighbours):
+        root = find(i)
+        for j in near:
+            other = find(int(j))
+            if other != root:
+                parent[other] = root
+    roots = np.array([find(i) for i in range(len(points))])
+    clustered_roots = sorted(set(roots[labels >= 0].tolist()))
+    order = {root: n for n, root in enumerate(clustered_roots)}
+    return np.array([order.get(int(r), -1) for r in roots])
 
 
 def _cluster_tile(args: tuple[np.ndarray, np.ndarray, np.ndarray, SyntheticConfig]

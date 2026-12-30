@@ -112,3 +112,41 @@ def test_naming_summary_splits_typed_and_nominatim():
     grid = out["rule_grid"].set_index("min observers")
     assert grid.loc[3, "share 0.3"] == 2  # a looser share names Pond too
     assert list(out["nominatim_examples"]["locality_id"]) == [-2, -3]
+
+
+def test_close_groups_merge_without_hdbscan_epsilon():
+    # Six tight groups about 130 m apart, all within the 250 m epsilon: one
+    # cluster. HDBSCAN's own cluster_selection_epsilon crashed on this with
+    # NumPy 2.4+ ("only 0-dimensional arrays can be converted to Python scalars").
+    rng = np.random.default_rng(0)
+    lat = np.concatenate([rng.normal(44.0 + i * 0.0012, 0.0001, 8) for i in range(6)])
+    lon = rng.normal(-73.0, 0.0001, len(lat))
+    labels = syn.cluster_points(lat, lon, syn.SyntheticConfig())
+    assert set(labels) == {0}
+
+
+def test_far_groups_stay_separate():
+    rng = np.random.default_rng(1)
+    lat = np.concatenate([rng.normal(44.0, 0.0001, 10), rng.normal(44.02, 0.0001, 10)])  # 2.2 km
+    lon = rng.normal(-73.0, 0.0001, 20)
+    labels = syn.cluster_points(lat, lon, syn.SyntheticConfig())
+    assert len(set(labels[:10])) == 1 and len(set(labels[10:])) == 1
+    assert labels[0] != labels[10] and -1 not in labels
+
+
+def test_merge_close_clusters_joins_near_noise_and_keeps_far_noise():
+    points = np.radians(np.array([[44.0, -73.0], [44.001, -73.0], [44.0015, -73.0],
+                                  [44.1, -73.0], [44.1005, -73.0]]))
+    labels = np.array([0, 1, -1, -1, -1])
+    merged = syn.merge_close_clusters(points, labels, 0.25 / syn.EARTH_RADIUS_KM)
+    # 111 m apart: one cluster, with the noise point 56 m on; the far pair of
+    # noise points links only to itself, so it stays noise.
+    assert list(merged) == [0, 0, 0, -1, -1]
+
+
+def test_tight_group_keeps_its_outer_points():
+    # Five points within about 50 m: plain HDBSCAN calls two of them noise,
+    # HDBSCAN with epsilon (and this merge) keeps all five together.
+    lat = np.array([44.5018, 44.5021, 44.5016, 44.5020, 44.5019])
+    lon = np.array([-73.2000, -73.2004, -73.1996, -73.2002, -73.1998])
+    assert set(syn.cluster_points(lat, lon, syn.SyntheticConfig())) == {0}
