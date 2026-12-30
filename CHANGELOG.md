@@ -15,6 +15,18 @@ Entries from before 1.0.0 are grouped by date only.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
   folding it while the search runs.
 
+### Fixed
+- A date range that runs past the end of the year and ends on February 29 no longer fails.
+
+### Internal
+- `/api/optimize` returns at most 50 hotspots per request (`k` over 50 is lowered to 50) and serves hotspots only up
+  to an `offset` of 100: past that, the page is empty and `has_more` is false. `has_more` is also false once the
+  next page would pass that offset.
+- The state and county filter is a join against the requested pairs, so its cost no longer grows with the number of
+  counties.
+- `date_range_to_days_of_year` works a year at a time and returns each day of the year once, so a range spanning
+  many years costs no more than a few years.
+
 ## 1.4.2 - 2026-12-30
 
 ### Added

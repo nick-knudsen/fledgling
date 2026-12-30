@@ -412,6 +412,73 @@ def test_optimize_offset_continues_the_same_ranking(client):
     assert _optimize(client, k=2, offset=10)["hotspots"] == []
 
 
+def test_optimize_lowers_k_to_the_limit(client, monkeypatch):
+    seen: dict[str, int] = {}
+    real = api.optimize_hotspots
+
+    def spy(*args, **kwargs):
+        seen.update(k=kwargs["k"], offset=kwargs["offset"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "optimize_hotspots", spy)
+    body = _optimize(client, k=api.MAX_RESULTS_PER_REQUEST + 1_000_000)
+    assert seen == {"k": api.MAX_RESULTS_PER_REQUEST, "offset": 0}
+    assert [h["locality_id"] for h in body["hotspots"]] == [1, 2, 3]
+
+
+def test_optimize_past_the_offset_limit_is_an_empty_last_page(client, monkeypatch):
+    seen: dict[str, int] = {}
+    real = api.optimize_hotspots
+
+    def spy(*args, **kwargs):
+        seen.update(k=kwargs["k"], offset=kwargs["offset"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "optimize_hotspots", spy)
+    body = _optimize(client, k=10, offset=10**9)
+    assert seen == {"k": 0, "offset": api.MAX_OFFSET}
+    assert body["hotspots"] == []
+    assert body["has_more"] is False
+
+
+def test_optimize_takes_long_lists(client):
+    # Lists only narrow a search, so they aren't limited
+    body = _optimize(
+        client, k=5,
+        target_species=[f"Species {i}" for i in range(20_000)] + ["Blue Jay"],
+        state_counties=[{"state": "XX", "county": f"County {i}"} for i in range(10_000)]
+        + [{"state": "NH", "county": "County2"}],
+    )
+    assert [h["locality_id"] for h in body["hotspots"]] == [3]
+
+
+def test_every_load_more_page_up_to_the_limit_is_served(client):
+    # The site asks for 10 at a time, so Load more sends offsets 10, 20, ...
+    assert api.MAX_OFFSET == 100
+    for offset in range(0, api.MAX_OFFSET + 1, 10):
+        _optimize(client, k=10, offset=offset)
+    assert _optimize(client, k=10, offset=api.MAX_OFFSET + 10)["has_more"] is False
+
+
+def test_load_more_stops_at_the_offset_cap(client, monkeypatch):
+    # The fixture has 3 hotspots. With the cap at 1, the page at offset 1 is
+    # the last one the site may ask for, so it reports nothing more even
+    # though hotspot 3 is left.
+    monkeypatch.setattr(api, "MAX_OFFSET", 1)
+    assert _optimize(client, k=1)["has_more"] is True
+    last = _optimize(client, k=1, offset=1)
+    assert [h["locality_id"] for h in last["hotspots"]] == [2]
+    assert last["has_more"] is False
+
+
+def test_optimize_accepts_a_range_spanning_many_years(client):
+    # Not capped: the range is reduced to its days of the year first
+    resp = client.post(
+        "/api/optimize", json={"start_date": "2000-01-01", "end_date": "9999-12-31", "k": 1},
+    )
+    assert resp.status_code == 200
+
+
 def test_optimize_negative_offset_is_422(client):
     resp = client.post(
         "/api/optimize",

@@ -35,6 +35,29 @@ def test_date_range_wraps_year_boundary():
     assert days == [362, 363, 364, 365, 1, 2, 3]
 
 
+def test_date_range_wrap_ending_on_feb_29():
+    # Mar 1 - Feb 29 of a leap year: Feb 29 has no counterpart a year on,
+    # so this used to raise.
+    days = date_range_to_days_of_year(date(2024, 3, 1), date(2024, 2, 29))
+    assert sorted(days) == list(range(1, 367))
+    assert days[0] == 61 and days[-1] == 60
+
+
+def test_date_range_whole_leap_year_has_every_day_once():
+    assert date_range_to_days_of_year(date(2024, 1, 1), date(2024, 12, 31)) == list(range(1, 367))
+
+
+def test_date_range_spanning_centuries_is_every_day_once():
+    days = date_range_to_days_of_year(date(1897, 6, 1), date(9999, 12, 31))
+    assert sorted(days) == list(range(1, 367))
+    assert days[0] == 152
+
+
+def test_date_range_across_a_year_end_without_wrapping():
+    days = date_range_to_days_of_year(date(2023, 12, 30), date(2024, 1, 2))
+    assert days == [364, 365, 1, 2]
+
+
 # --- greedy_optimize ---------------------------------------------------
 # 3 hotspots x 3 species, hand-computable submodular selection order:
 #   hotspot 0: [0.9, 0.5, 0.0]
@@ -129,6 +152,34 @@ def test_load_probability_matrix_filters_by_state_county(sample_con):
         state_counties=[("NH", "County2")],
     )
     assert list(hotspot_info["locality_id"]) == [3]
+
+
+def test_state_county_join_matches_only_the_named_state(sample_con):
+    # County2 is in NH; the same county name under another state matches nothing
+    hotspot_info, _, _ = load_probability_matrix(
+        sample_con, days_of_year=[100], life_list_names=[],
+        state_counties=[("VT", "County2"), ("NH", "County2")],
+    )
+    assert list(hotspot_info["locality_id"]) == [3]
+    hotspot_info, _, _ = load_probability_matrix(
+        sample_con, days_of_year=[100], life_list_names=[],
+        state_counties=[("VT", "County2")],
+    )
+    assert hotspot_info.empty
+
+
+def test_state_county_join_picks_the_same_hotspots_as_each_county_alone(sample_db_path):
+    both = optimize_hotspots(
+        sample_db_path, [], date(2023, 4, 10), date(2023, 4, 10), k=5,
+        state_counties=[("VT", "County1"), ("NH", "County2")],
+    )
+    assert [h.locality_id for h in both.selected_hotspots] == [1, 2, 3]
+    # The views are gone afterwards, so the next search on the connection works
+    again = optimize_hotspots(
+        sample_db_path, ["Blue Jay"], date(2023, 4, 10), date(2023, 4, 10), k=5,
+        state_counties=[("NH", "County2")],
+    )
+    assert [h.locality_id for h in again.selected_hotspots] == [3]
 
 
 def test_load_probability_matrix_states_and_countries_combine_with_and(sample_con):
