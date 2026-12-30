@@ -133,8 +133,7 @@ def summarize(db: Path) -> dict[str, pd.DataFrame]:
             SELECT locality, county, total_checklists, {', '.join(flags) or 'NULL AS flags'}
             FROM hotspots WHERE {listed} ORDER BY total_checklists DESC""").fetchdf()
         out["synthetic_hotspots"] = con.execute("""
-            SELECT locality_id, locality, county, latitude, longitude, total_checklists,
-                first_year, last_year
+            SELECT locality_id, locality, county, latitude, longitude, total_checklists
             FROM hotspots WHERE synthetic ORDER BY total_checklists DESC""").fetchdf() \
             if "synthetic" in flags else pd.DataFrame()
         out["top_hotspots"] = con.execute("""
@@ -145,8 +144,7 @@ def summarize(db: Path) -> dict[str, pd.DataFrame]:
 
         if "regions" in tables:
             out["regions"] = con.execute("""
-                SELECT level, count(*) AS regions, min(first_year) AS first_year,
-                    max(last_year) AS last_year
+                SELECT level, count(*) AS regions
                 FROM regions GROUP BY 1 ORDER BY 1""").fetchdf()
 
         return out

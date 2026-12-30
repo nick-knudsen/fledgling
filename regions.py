@@ -28,8 +28,8 @@ Sources, merged in this order:
 
 Outputs, in the serving database:
 
-- regions (region_code, level, name, parent_code, first_year, last_year,
-  source): level is 'country', 'subnational1' or 'subnational2'.
+- regions (region_code, level, name, parent_code): level is 'country',
+  'subnational1' or 'subnational2'.
 - major_regions (major_code, name).
 - major_region_members (major_code, member_code, member_level): each major
   region as countries or states that don't overlap (Lower 48 becomes 49
@@ -102,15 +102,14 @@ def resolve_members(definitions: list[tuple[str, str, str, bool]],
 
 def build_regions(con, subnational1_csv: str | Path | None = None,
                   major_regions_csv: str | Path = MAJOR_REGIONS_CSV) -> dict[str, int]:
-    """(Re)build regions and region_members in con, and the major regions'
-    frequency rows. Returns row counts for logging."""
+    """(Re)build regions, major_regions and major_region_members in con.
+    Returns row counts for logging."""
     tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
     observed = (
-        "SELECT region_code, level, name, parent_code, first_year, last_year FROM regions"
+        "SELECT region_code, level, name, parent_code FROM regions"
         if "regions" in tables else
         "SELECT NULL::VARCHAR AS region_code, NULL::VARCHAR AS level, NULL::VARCHAR AS name, "
-        "NULL::VARCHAR AS parent_code, NULL::SMALLINT AS first_year, "
-        "NULL::SMALLINT AS last_year WHERE false"
+        "NULL::VARCHAR AS parent_code WHERE false"
     )
     listed: list[tuple[str, str, str, str | None]] = []
     if subnational1_csv and Path(subnational1_csv).exists():
@@ -133,11 +132,7 @@ def build_regions(con, subnational1_csv: str | Path | None = None,
         SELECT region_code,
             COALESCE(l.level, o.level) AS level,
             COALESCE(l.name, o.name) AS name,
-            COALESCE(l.parent_code, o.parent_code) AS parent_code,
-            o.first_year, o.last_year,
-            CASE WHEN l.region_code IS NULL THEN 'ebd'
-                 WHEN o.region_code IS NULL THEN 'subnational1.csv'
-                 ELSE 'ebd+subnational1.csv' END AS source
+            COALESCE(l.parent_code, o.parent_code) AS parent_code
         FROM ({observed}) o
         FULL OUTER JOIN _listed l USING (region_code)
     """)

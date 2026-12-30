@@ -112,12 +112,12 @@ Serving schema (`combined.duckdb`):
 
 | table | contents |
 |---|---|
-| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic` and `county_inferred` flags; `first_year`, `last_year` |
+| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic` and `county_inferred` flags |
 | `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
 | `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n, k_10y, n_10y, k_5y, n_5y)`, sorted by `(day_of_year, hotspot_idx)`; `k, n` cover all years, the others the latest 10 and 5 years (0 where that window has no detection) |
 | `species` | eBird taxonomy from the API (species picker, codes) |
 | `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
-| `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name, parent and years of data, from the eBird data and `subnational1.csv` |
+| `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name and parent, from the eBird data and `subnational1.csv` |
 | `major_regions`, `major_region_members` | regions above countries (Lower 48, ABA Area, ABA Continental, AOU Area, the continents, Eurasia, Middle East, Western Palearctic) and the countries or states in each, from `region_data/major_regions.csv` |
 
 ### Drive-time graph (driving-time filtering)

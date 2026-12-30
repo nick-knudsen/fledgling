@@ -112,9 +112,7 @@ STAGING_SCHEMA = """
         state VARCHAR,
         state_code VARCHAR,
         total_checklists BIGINT,
-        synthetic BOOLEAN,
-        first_year SMALLINT,
-        last_year SMALLINT
+        synthetic BOOLEAN
     );
     CREATE TABLE IF NOT EXISTS {prefix}region_counts (
         locality_id BIGINT,
@@ -131,9 +129,7 @@ STAGING_SCHEMA = """
         region_code VARCHAR,
         level VARCHAR,
         name VARCHAR,
-        parent_code VARCHAR,
-        first_year SMALLINT,
-        last_year SMALLINT
+        parent_code VARCHAR
     );
 """
 
@@ -344,9 +340,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         ANY_VALUE(s.state) AS state,
         ANY_VALUE(s.state_code) AS state_code,
         ANY_VALUE(c.total_checklists) AS total_checklists,
-        BOOL_OR(s.synthetic) AS synthetic,
-        MIN(YEAR(s.observation_date))::SMALLINT AS first_year,
-        MAX(YEAR(s.observation_date))::SMALLINT AS last_year
+        BOOL_OR(s.synthetic) AS synthetic
     FROM sightings s
     JOIN checklist_totals c USING (locality_id)
     GROUP BY s.locality_id
@@ -431,19 +425,17 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
 
 def build_region_names(con) -> None:
     """Build `region_names` in `con` from its `observations`: the name and parent
-    of every country, state and county, with its first and last year of data."""
+    of every country, state and county."""
     names = "\nUNION ALL\n".join(
         f"SELECT {code_col} AS region_code, '{level}' AS level, "
-        f"ANY_VALUE({name_col}) AS name, ANY_VALUE({parent_col}) AS parent_code, "
-        f"MIN(YEAR(observation_date)) AS first_year, MAX(YEAR(observation_date)) AS last_year "
+        f"ANY_VALUE({name_col}) AS name, ANY_VALUE({parent_col}) AS parent_code "
         f"FROM observations WHERE NULLIF({code_col}, '') IS NOT NULL GROUP BY 1"
         for level, code_col, name_col, parent_col in REGION_LEVELS
     )
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE region_names AS
     SELECT region_code, ANY_VALUE(level) AS level, ANY_VALUE(name) AS name,
-        ANY_VALUE(parent_code) AS parent_code,
-        MIN(first_year)::SMALLINT AS first_year, MAX(last_year)::SMALLINT AS last_year
+        ANY_VALUE(parent_code) AS parent_code
     FROM ({names})
     GROUP BY region_code
     ;
@@ -596,8 +588,7 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         con.execute("""--sql
         CREATE TABLE regions AS
         SELECT region_code, ANY_VALUE(level) AS level, ANY_VALUE(name) AS name,
-            ANY_VALUE(parent_code) AS parent_code,
-            MIN(first_year)::SMALLINT AS first_year, MAX(last_year)::SMALLINT AS last_year
+            ANY_VALUE(parent_code) AS parent_code
         FROM stg.region_names
         GROUP BY region_code
         ORDER BY region_code;

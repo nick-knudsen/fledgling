@@ -37,14 +37,13 @@ Entries from before 1.0.0 are grouped by date only.
   API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.
 - Escapee observations (eBird exotic code X) are dropped by default; `--exclude-exotic X,P` also drops provisional
   ones. The split now keeps the exotic code.
-- A `regions` table built from the eBird data and `subnational1.csv` (which `/api/region-names` now reads), with
-  years of data per region; major regions above countries in `major_regions` and `major_region_members` (Lower 48,
+- A `regions` table built from the eBird data and `subnational1.csv` (which `/api/region-names` now reads);
+  major regions above countries in `major_regions` and `major_region_members` (Lower 48,
   ABA Area, ABA Continental, AOU Area, North America, South America, Europe, Asia, Eurasia, Africa, Australasia,
   South Polar, Middle East, Western Palearctic, following eBird's listing regions), defined in
   `region_data/major_regions.csv`. A member eBird's region list
   doesn't know is logged.
 - Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).
-- `hotspots.first_year` and `last_year`, for showing how much data is behind a number.
 - `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See
   `docs/pipeline-stages.md`.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and

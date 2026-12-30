@@ -328,8 +328,6 @@ def test_regions_and_major_regions(pipeline_env, max_rows):
     ).fetchall()
     regions = con.execute(
         "SELECT region_code, level, name, parent_code FROM regions ORDER BY 1").fetchall()
-    years = con.execute(
-        "SELECT first_year, last_year FROM regions WHERE region_code = 'US-VT'").fetchone()
     con.close()
 
     # Lower 48 is the US minus Alaska and Hawaii (here VT and NH), the ABA
@@ -352,7 +350,6 @@ def test_regions_and_major_regions(pipeline_env, max_rows):
         ("US-VT-001", "subnational2", "Addison", "US-VT"),
         ("US-VT-007", "subnational2", "Chittenden", "US-VT"),
     ]
-    assert years == (2017, 2025)  # visits around New Year spill into 2017 and 2025
 
 
 def test_resume_refuses_a_split_without_locality_type(pipeline_env):
