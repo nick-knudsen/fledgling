@@ -182,20 +182,30 @@ def get_region_names():
     return lookup
 
 
+_search_areas_cache: dict[str, dict[str | None, list[str | None]]] | None = None
+
+
 @app.get("/api/search-areas")
 def get_search_areas():
-    """Return nested country/state/county hierarchy from the hotspots table."""
-    con = get_cursor()
-    try:
-        rows = con.execute(
-            "SELECT DISTINCT country, state, county FROM hotspots ORDER BY country, state, county"
-        ).fetchall()
+    """Return nested country/state/county hierarchy from the hotspots table.
+
+    Cached like the taxonomy: the database is read-only, and every page load
+    asks for this, so a shared link's region lists don't wait on the query."""
+    global _search_areas_cache
+    if _search_areas_cache is None:
+        con = get_cursor()
+        try:
+            rows = con.execute(
+                "SELECT DISTINCT country, state, county FROM hotspots "
+                "ORDER BY country, state, county"
+            ).fetchall()
+        finally:
+            con.close()
         result: dict[str, dict[str | None, list[str | None]]] = {}
         for country, state, county in rows:
             result.setdefault(country, {}).setdefault(state, []).append(county)
-        return result
-    finally:
-        con.close()
+        _search_areas_cache = result
+    return _search_areas_cache
 
 
 _taxonomy_cache: list[dict] | None = None

@@ -533,6 +533,21 @@ td { padding: 0.4rem 0; border-bottom: 1px solid var(--border-light); }
 .results-mode-btn:hover { background: var(--hover); }
 .results-mode-btn.active { background: var(--accent); color: #fff; }
 
+/* Link icon beside the Recommended Hotspots heading */
+.copy-link-btn {
+    position: relative; width: 28px; height: 28px; margin-left: 0.4rem; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center; vertical-align: middle;
+    border: none; border-radius: 6px; background: none; color: var(--text-secondary); cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+}
+.copy-link-btn:hover, .copy-link-btn.copied { background: var(--hover); color: var(--accent); }
+.copy-link-btn.copied::after {
+    content: "Link copied"; position: absolute; bottom: calc(100% + 4px); left: 50%; transform: translateX(-50%);
+    padding: 0.2rem 0.5rem; border-radius: 4px; background: var(--text); color: var(--bg-surface);
+    font-size: 0.75rem; font-weight: 500; white-space: nowrap; pointer-events: none; z-index: 5;
+}
+.copy-link-btn[hidden] { display: none; }
+
 /* Add to itinerary button */
 .add-itinerary-btn, .added-itinerary-btn {
     width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--input-border);
@@ -624,19 +639,19 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
     border: 1px solid var(--border); transform: rotate(45deg);
 }
 .walkthrough-bubble[data-arrow="top"]::after {
-    top: -6px; left: 50%; margin-left: -5px;
+    top: -6px; left: var(--arrow-pos, 50%); margin-left: -6px;
     border-right: none; border-bottom: none;
 }
 .walkthrough-bubble[data-arrow="bottom"]::after {
-    bottom: -6px; left: 50%; margin-left: -5px;
+    bottom: -6px; left: var(--arrow-pos, 50%); margin-left: -6px;
     border-left: none; border-top: none;
 }
 .walkthrough-bubble[data-arrow="left"]::after {
-    left: -6px; top: 50%; margin-top: -5px;
+    left: -6px; top: var(--arrow-pos, 50%); margin-top: -6px;
     border-right: none; border-top: none;
 }
 .walkthrough-bubble[data-arrow="right"]::after {
-    right: -6px; top: 50%; margin-top: -5px;
+    right: -6px; top: var(--arrow-pos, 50%); margin-top: -6px;
     border-left: none; border-bottom: none;
 }
 .walkthrough-title {
