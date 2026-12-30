@@ -13,6 +13,12 @@ Entries from before 1.0.0 are grouped by date only.
 - Search results can include unofficial spots: places where several birders log their own
   locations, which aren't eBird hotspots. They're tagged "Unofficial".
 
+### Changed
+- "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
+  the coordinates. Links made earlier that say "Current location" open with the coordinates too.
+- On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
+  folding it while the search runs.
+
 ### Internal
 - The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
   and detections (k) per country, state and county for each of eBird's 48 bar chart weeks, counted over every
