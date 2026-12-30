@@ -316,6 +316,30 @@ def run_pipeline(region_code, input_path, combined_db_path,
     return stats
 
 
+def sightings_sql(synthetic_members_sql: str | None = None) -> str:
+    """Hotspot observations from the `observations` table, with personal-location
+    rows folded into their synthetic (or merged) hotspot."""
+    return f"""
+    SELECT
+        o.common_name, o.country, o.state, o.state_code, o.county,
+        COALESCE(m.target_locality, o.locality) AS locality,
+        COALESCE(m.target_locality_id, o.locality_id) AS locality_id,
+        COALESCE(m.target_latitude, o.latitude) AS latitude,
+        COALESCE(m.target_longitude, o.longitude) AS longitude,
+        o.observation_date, o.checklist_id,
+        COALESCE(m.synthetic, false) AS synthetic, o.sampling_id,
+        o.protocol, o.start_time, o.duration_minutes, o.distance_km, o.number_observers
+    FROM observations o
+    LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
+        -- One equality, so DuckDB plans a hash join. A second condition here
+        -- (locality_type <> 'H' AND ...) made it a nested loop join over every
+        -- observation and member: most of each county's time in the Vermont run.
+        ON (CASE WHEN o.locality_type <> 'H' THEN o.locality_id END) = m.member_locality_id
+    WHERE o.locality_id IS NOT NULL
+        AND (o.locality_type = 'H' OR m.target_locality_id IS NOT NULL)
+    """
+
+
 def build_region_tables(con, source_sql: str, latest_year: int | None = None,
                         synthetic_members_sql: str | None = None,
                         exclude_exotic: tuple[str, ...] | list[str] = ()) -> None:
@@ -347,30 +371,15 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
 
     build_region_frequency_tables(con, windows, latest_year)
 
+    log.info("  Folding personal locations into hotspots...")
     # Hotspot tables use hotspot checklists, plus personal-location checklists
     # that the synthetic hotspot stage folded into a hotspot: a synthetic one
     # (a cluster of personal locations), or a real one nearby (a merge). Such
     # rows take their target's id, name and position.
-    con.execute(f"""--sql
-    CREATE OR REPLACE TABLE sightings AS
-    SELECT
-        o.common_name, o.country, o.state, o.state_code, o.county,
-        COALESCE(m.target_locality, o.locality) AS locality,
-        COALESCE(m.target_locality_id, o.locality_id) AS locality_id,
-        COALESCE(m.target_latitude, o.latitude) AS latitude,
-        COALESCE(m.target_longitude, o.longitude) AS longitude,
-        o.observation_date, o.checklist_id,
-        COALESCE(m.synthetic, false) AS synthetic, o.sampling_id,
-        o.protocol, o.start_time, o.duration_minutes, o.distance_km, o.number_observers
-    FROM observations o
-    LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
-        ON o.locality_type <> 'H' AND o.locality_id = m.member_locality_id
-    WHERE o.locality_id IS NOT NULL
-        AND (o.locality_type = 'H' OR m.target_locality_id IS NOT NULL)
-    ;
-    DROP TABLE observations;
-    """)
+    con.execute(f"CREATE OR REPLACE TABLE sightings AS {sightings_sql(synthetic_members_sql)}")
+    con.execute("DROP TABLE observations")
 
+    log.info("  Collecting hotspot checklist effort...")
     # One row per hotspot checklist with its effort (start time, duration,
     # distance, protocol, party size), kept for hotspot insight histograms.
     # Raw rows rather than pre-binned counts, so the bins can be chosen later

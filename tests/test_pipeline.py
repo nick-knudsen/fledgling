@@ -745,3 +745,38 @@ def test_hotspots_without_a_county_get_the_nearest_ones():
     assert stats == {"assigned": 1, "still_missing": 2}
     # A rerun starts over from what eBird gave, and lands in the same place.
     assert fdp.assign_missing_counties(con) == stats
+
+
+def test_sightings_join_is_a_hash_join():
+    # A second condition in the LEFT JOIN's ON clause (locality_type <> 'H')
+    # made DuckDB plan a nested loop join over every observation and synthetic
+    # member, most of each county's time in the Vermont test run.
+    con = duckdb.connect()
+    con.execute("""
+        CREATE TABLE observations AS SELECT
+            'Sp' AS common_name, 'US' AS country, 'VT' AS state, 'US-VT' AS state_code,
+            'C' AS county, 'L' AS locality, i::BIGINT AS locality_id,
+            CASE WHEN i % 2 = 0 THEN 'H' ELSE 'P' END AS locality_type,
+            44.0 AS latitude, -73.0 AS longitude, DATE '2025-05-01' AS observation_date,
+            i AS checklist_id, i AS sampling_id, 'Traveling' AS protocol,
+            NULL::TIME AS start_time, 10 AS duration_minutes, 1.0 AS distance_km,
+            1 AS number_observers
+        FROM range(100) t(i)
+    """)
+    con.execute("""
+        CREATE TABLE members AS SELECT
+            i::BIGINT AS member_locality_id, 1000::BIGINT AS target_locality_id,
+            'Synthetic' AS target_locality, 44.0::FLOAT AS target_latitude,
+            -73.0::FLOAT AS target_longitude, true AS synthetic
+        FROM range(0, 100, 3) t(i)
+    """)
+    sql = fdp.sightings_sql("SELECT * FROM members")
+    plan = con.execute(f"EXPLAIN {sql}").fetchall()[0][1]
+    assert "HASH_JOIN" in plan
+    assert "NL_JOIN" not in plan and "NESTED_LOOP" not in plan
+    rows = con.execute(f"SELECT locality_id, synthetic FROM ({sql})").fetchall()
+    # Hotspots keep their own id even when a member id matches; personal
+    # locations appear only when folded into a hotspot.
+    assert sorted(rows) == sorted(
+        [(i, False) for i in range(0, 100, 2)]
+        + [(1000, True) for i in range(1, 100, 2) if i % 3 == 0])
