@@ -20,6 +20,7 @@ Entries from before 1.0.0 are grouped by date only.
   folding it while the search runs.
 
 ### Internal
+- Region frequency counts aggregate per county, year, week and species before splitting into windows and region levels, so busy counties count about 2-3 times faster with the same results. The run log now calls processed pieces "pieces processed" and says the regions table lists every country and state.
 - The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
   and detections (k) per country, state and county for each of eBird's 48 bar chart weeks, counted over every
   complete checklist like eBird's bar charts, personal locations included.

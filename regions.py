@@ -193,6 +193,7 @@ def build_regions(con, subnational1_csv: str | Path | None = None,
     counts = {level: n for level, n in con.execute(
         "SELECT level, COUNT(*) FROM regions GROUP BY level").fetchall()}
     counts["major"] = len(names)
-    log.info("  Regions: " + ", ".join(f"{counts.get(lv, 0):,} {lv}"
-                                         for lv in ("major", *LEVELS)))
+    log.info("  Regions table: " + ", ".join(f"{counts.get(lv, 0):,} {lv}"
+                                               for lv in ("major", *LEVELS))
+             + " (every country and state is listed, observed or not)")
     return counts

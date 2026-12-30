@@ -540,52 +540,57 @@ def build_region_frequency_tables(con, windows: str, latest_year: int = 0) -> No
     back the years-present count used to tell regulars from vagrants.
     """
     log.info("  Counting region checklists and detections by week...")
+    # Aggregate once per county, year, week and species. A checklist has one
+    # date and one county, so these counts add up exactly to any window and
+    # region level, and the steps below work on a few rows per species and
+    # week instead of one row per checklist and species for every window and
+    # level (far slower for busy counties).
     week = ebird_week_sql("observation_date")
+    codes = "country_code, state_code, county_code"
     con.execute(f"""--sql
-    CREATE OR REPLACE TABLE checklist_detections AS
-    SELECT d.*, w.window_years::UTINYINT AS window_years
-    FROM (
-        SELECT DISTINCT
-            checklist_id, YEAR(observation_date) AS year, {week}::UTINYINT AS week,
-            common_name, country_code, state_code, county_code
-        FROM observations
-        WHERE checklist_id IS NOT NULL
-    ) d
-    JOIN {windows} w ON d.year >= w.first_year
+    CREATE OR REPLACE TABLE county_year_detections AS
+    SELECT {codes}, YEAR(observation_date) AS year, {week}::UTINYINT AS week, common_name,
+        COUNT(DISTINCT checklist_id)::UINTEGER AS k
+    FROM observations
+    WHERE checklist_id IS NOT NULL
+    GROUP BY ALL
+    ;
+    CREATE OR REPLACE TABLE county_year_checklists AS
+    SELECT {codes}, YEAR(observation_date) AS year, {week}::UTINYINT AS week,
+        COUNT(DISTINCT checklist_id)::UINTEGER AS n
+    FROM observations
+    WHERE checklist_id IS NOT NULL
+    GROUP BY ALL
     ;
     """)
 
-    def unpivot(columns: str) -> str:
+    def by_region(table: str, columns: str, aggregate: str) -> str:
+        """`aggregate` of `table` per region, window and `columns`, all levels."""
         return "\nUNION ALL\n".join(
-            f"SELECT {code_col} AS region_code, {columns} FROM checklist_detections "
-            f"WHERE NULLIF({code_col}, '') IS NOT NULL"
+            f"SELECT {code_col} AS region_code, w.window_years::UTINYINT AS window_years, "
+            f"{columns}, {aggregate} FROM {table} JOIN {windows} w ON year >= w.first_year "
+            f"WHERE NULLIF({code_col}, '') IS NOT NULL GROUP BY ALL"
             for _level, code_col, _name, _parent in REGION_LEVELS
         )
 
+    mask = year_mask_sql("year", latest_year)
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE region_checklists AS
-    SELECT region_code, window_years, week, COUNT(DISTINCT checklist_id)::UINTEGER AS n
-    FROM ({unpivot("window_years, week, checklist_id")})
-    GROUP BY ALL
+    {by_region("county_year_checklists", "week", "SUM(n)::UINTEGER AS n")}
     ;
     CREATE OR REPLACE TABLE region_detections AS
-    SELECT region_code, window_years, week, common_name,
-        COUNT(DISTINCT checklist_id)::UINTEGER AS k
-    FROM ({unpivot("window_years, week, common_name, checklist_id")})
-    GROUP BY ALL
+    {by_region("county_year_detections", "week, common_name", "SUM(k)::UINTEGER AS k")}
     ;
     CREATE OR REPLACE TABLE region_years AS
-    SELECT region_code, window_years, BIT_OR({year_mask_sql("year", latest_year)}) AS year_mask
-    FROM ({unpivot("window_years, year")})
-    GROUP BY ALL
+    SELECT region_code, window_years, year_mask FROM (
+        {by_region("county_year_checklists", "1 AS one", f"BIT_OR({mask}) AS year_mask")}
+    )
     ;
     CREATE OR REPLACE TABLE region_species_years AS
-    SELECT region_code, window_years, common_name,
-        BIT_OR({year_mask_sql("year", latest_year)}) AS year_mask
-    FROM ({unpivot("window_years, common_name, year")})
-    GROUP BY ALL
+    {by_region("county_year_detections", "common_name", f"BIT_OR({mask}) AS year_mask")}
     ;
-    DROP TABLE checklist_detections;
+    DROP TABLE county_year_detections;
+    DROP TABLE county_year_checklists;
     """)
 
     names = "\nUNION ALL\n".join(
@@ -839,7 +844,8 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         con.close()
     log.info(
         f"Final database: {stats['hotspots']:,} hotspots, {stats['taxa']:,} taxa, "
-        f"{stats['detection_rows']:,} detection rows, {stats['regions']} regions, "
+        f"{stats['detection_rows']:,} detection rows, "
+        f"{stats['regions']} pieces processed (counties or larger), "
         f"{stats['region_frequency_rows']:,} region frequency rows"
     )
     return stats
