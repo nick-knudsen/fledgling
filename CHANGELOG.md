@@ -10,13 +10,18 @@ Entries from before 1.0.0 are grouped by date only.
 ## Unreleased
 
 ### Changed
-- A search too large for the server now says so and suggests fewer regions or species, or a shorter date range.
+- A search too large for the server now says so and suggests fewer regions or species.
+
+### Fixed
+- A date range that runs past the end of the year and ends on February 29 no longer fails.
 
 ### Internal
-- **Breaking:** `/api/optimize` rejects with 422 a `k` over 50, an `offset` over 300, a date range over 366 days,
-  and lists longer than these: `life_list` 20,000, `target_species` 500, `countries` 300, `states` 5,000,
-  `state_counties` 3,500, `exclude_locality_ids` 1,000. `/api/hotspot-details` has the same date and species
-  limits. `has_more` is false once the next page would pass the offset limit.
+- **Breaking:** `/api/optimize` rejects with 422 a `k` over 50, an `offset` over 300, and lists longer than these:
+  `life_list` 20,000, `target_species` 500, `countries` 300, `states` 5,000, `state_counties` 3,500,
+  `exclude_locality_ids` 1,000. `/api/hotspot-details` has the same species limits. `has_more` is false once the
+  next page would pass the offset limit.
+- `date_range_to_days_of_year` works a year at a time and returns each day of the year once, so a range spanning
+  many years costs no more than a few years.
 
 ## 1.4.1 - 2026-12-29
 

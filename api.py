@@ -19,7 +19,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from drive_time import DriveTimeGraph, HotspotAccess, get_graph
 from hotspot_optimizer import (
@@ -87,32 +87,11 @@ MAX_STATES = 5_000
 MAX_STATE_COUNTIES = 3_500
 # Hotspots removed from results.
 MAX_EXCLUDED_HOTSPOTS = 1_000
-# The site's dates are a month and day; a span over the year end wraps.
-MAX_DATE_SPAN_DAYS = 366
 
 
-def date_span_days(start: date, end: date) -> int:
-    """Days covered from start to end, counting a range that wraps past the
-    year end (Dec 28 - Jan 3) the way date_range_to_days_of_year does."""
-    if end >= start:
-        return (end - start).days + 1
-    to_year_end = (date(start.year, 12, 31) - start).days + 1
-    from_year_start = (end - date(end.year, 1, 1)).days + 1
-    return to_year_end + from_year_start
-
-
-class SearchDates(BaseModel):
+class OptimizeRequest(BaseModel):
     start_date: date
     end_date: date
-
-    @model_validator(mode="after")
-    def date_span_within_a_year(self) -> "SearchDates":
-        if date_span_days(self.start_date, self.end_date) > MAX_DATE_SPAN_DAYS:
-            raise ValueError(f"the date range can cover at most {MAX_DATE_SPAN_DAYS} days")
-        return self
-
-
-class OptimizeRequest(SearchDates):
     life_list: list[str] = Field(default=[], max_length=MAX_LIFE_LIST)
     k: int = Field(default=5, le=MAX_RESULTS_PER_REQUEST)
     # How many of the best hotspots to skip, for loading more results.
@@ -669,8 +648,10 @@ def search_hotspots(
     ]
 
 
-class HotspotDetailRequest(SearchDates):
+class HotspotDetailRequest(BaseModel):
     locality_id: int
+    start_date: date
+    end_date: date
     life_list: list[str] = Field(default=[], max_length=MAX_LIFE_LIST)
     target_species: list[str] | None = Field(default=None, max_length=MAX_TARGET_SPECIES)
     confidence: Confidence = DEFAULT_CONFIDENCE

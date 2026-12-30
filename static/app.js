@@ -1663,7 +1663,7 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
                 // sidebar is a search past the server's size limits.
                 if (typeof err.detail === "string") msg = err.detail;
                 else if (resp.status === 422) {
-                    msg = "This search is too large. Try fewer regions or species, or a shorter date range.";
+                    msg = "This search is too large. Try fewer regions or species.";
                 }
             } catch {
                 if (resp.status === 502 || resp.status === 504) {

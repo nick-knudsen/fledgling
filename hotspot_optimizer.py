@@ -1,6 +1,7 @@
+import calendar
 import logging
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from statistics import NormalDist
 from typing import Final
 
@@ -103,18 +104,47 @@ def picks_are_exact(gains: list[float], wanted: int, best_excluded_gain: float |
     return len(gains) >= wanted and gains[-1] >= best_excluded_gain
 
 
-def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
-    """Convert a date range to a list of day_of_year integers (1-366).
+def _day_of_year(d: date) -> int:
+    return d.timetuple().tm_yday
 
-    Handles year-boundary wrapping (e.g., Dec 28 - Jan 3).
+
+def _year_length(year: int) -> int:
+    return 366 if calendar.isleap(year) else 365
+
+
+def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
+    """Convert a date range to its day_of_year integers (1-366), each once, in
+    calendar order from the start date.
+
+    Handles year-boundary wrapping (e.g., Dec 28 - Jan 3): an end date before
+    the start date means the range runs on into the next year. Works a year at
+    a time and stops once every day of the year is in, so a range spanning
+    many years costs no more than one spanning a few.
     """
-    days = []
-    current = start_date
     if end_date < start_date:
-        end_date = end_date.replace(year=end_date.year + 1)
-    while current <= end_date:
-        days.append(current.timetuple().tm_yday)
-        current += timedelta(days=1)
+        # The end's own calendar numbers its days, so Feb 29 needs no shifting
+        segments = [
+            (_day_of_year(start_date), _year_length(start_date.year)),
+            (1, _day_of_year(end_date)),
+        ]
+    else:
+        segments = []
+        for year in range(start_date.year, end_date.year + 1):
+            first = _day_of_year(start_date) if year == start_date.year else 1
+            last = _day_of_year(end_date) if year == end_date.year else _year_length(year)
+            segments.append((first, last))
+            # Day 366 only comes from a leap year, so up to 8 years can pass
+            # without one (1897 to 1903). Every day is in after that.
+            if year - start_date.year >= 8:
+                break
+
+    days: list[int] = []
+    seen: set[int] = set()
+    for first, last in segments:
+        for day in range(first, last + 1):
+            if day not in seen:
+                seen.add(day)
+                days.append(day)
     return days
 
 

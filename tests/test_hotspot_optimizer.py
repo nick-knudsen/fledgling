@@ -35,6 +35,29 @@ def test_date_range_wraps_year_boundary():
     assert days == [362, 363, 364, 365, 1, 2, 3]
 
 
+def test_date_range_wrap_ending_on_feb_29():
+    # Mar 1 - Feb 29 of a leap year: Feb 29 has no counterpart a year on,
+    # so this used to raise.
+    days = date_range_to_days_of_year(date(2024, 3, 1), date(2024, 2, 29))
+    assert sorted(days) == list(range(1, 367))
+    assert days[0] == 61 and days[-1] == 60
+
+
+def test_date_range_whole_leap_year_has_every_day_once():
+    assert date_range_to_days_of_year(date(2024, 1, 1), date(2024, 12, 31)) == list(range(1, 367))
+
+
+def test_date_range_spanning_centuries_is_every_day_once():
+    days = date_range_to_days_of_year(date(1897, 6, 1), date(9999, 12, 31))
+    assert sorted(days) == list(range(1, 367))
+    assert days[0] == 152
+
+
+def test_date_range_across_a_year_end_without_wrapping():
+    days = date_range_to_days_of_year(date(2023, 12, 30), date(2024, 1, 2))
+    assert days == [364, 365, 1, 2]
+
+
 # --- greedy_optimize ---------------------------------------------------
 # 3 hotspots x 3 species, hand-computable submodular selection order:
 #   hotspot 0: [0.9, 0.5, 0.0]

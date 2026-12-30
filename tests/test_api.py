@@ -446,19 +446,12 @@ def test_load_more_stops_at_the_offset_cap(client, monkeypatch):
     assert last["has_more"] is False
 
 
-@pytest.mark.parametrize("start, end, ok", [
-    ("2024-01-01", "2024-12-31", True),   # a whole leap year
-    ("2024-12-28", "2024-01-03", True),   # wraps past the year end
-    ("2023-01-01", "2024-01-02", False),  # 367 days
-    ("2020-01-01", "2026-12-31", False),
-])
-def test_date_span_is_capped_at_a_year(client, start, end, ok):
-    resp = client.post("/api/optimize", json={"start_date": start, "end_date": end, "k": 1})
-    assert (resp.status_code == 200) is ok
-    detail = client.post(
-        "/api/hotspot-details", json={"locality_id": 1, "start_date": start, "end_date": end},
+def test_optimize_accepts_a_range_spanning_many_years(client):
+    # Not capped: the range is reduced to its days of the year first
+    resp = client.post(
+        "/api/optimize", json={"start_date": "2000-01-01", "end_date": "9999-12-31", "k": 1},
     )
-    assert (detail.status_code != 422) is ok
+    assert resp.status_code == 200
 
 
 def test_optimize_negative_offset_is_422(client):
