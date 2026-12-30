@@ -14,6 +14,9 @@ Entries from before 1.0.0 are grouped by date only.
   locations, which aren't eBird hotspots. They're tagged "Unofficial".
 
 ### Changed
+- Only complete checklists of the Traveling, Stationary, pelagic and nocturnal flight call protocols count, in every
+  table and in synthetic hotspot clustering. Complete Incidental, Historical, Area and project-protocol checklists are
+  dropped.
 - "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
   the coordinates. Links made earlier that say "Current location" open with the coordinates too.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then

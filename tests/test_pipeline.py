@@ -84,7 +84,7 @@ def _make_observations(seed=7):
     gid = 1
 
     def add_checklist(loc, day, species, group=None, complete="1", loc_type="H",
-                      place=None, observer=None):
+                      place=None, observer=None, protocol=None):
         """species: [(name, count)] or [(name, count, exotic_code)]."""
         nonlocal sid
         sid += 1
@@ -99,7 +99,7 @@ def _make_observations(seed=7):
         start = f"{rng.randint(5, 18):02d}:{rng.choice([0, 15, 30]):02d}:00"
         effort = {
             "TIME OBSERVATIONS STARTED": start,
-            "PROTOCOL NAME": "Traveling" if traveling else "Stationary",
+            "PROTOCOL NAME": protocol or ("Traveling" if traveling else "Stationary"),
             "DURATION MINUTES": str(rng.randint(10, 240)),
             "EFFORT DISTANCE KM": f"{rng.uniform(0.2, 5):.3f}" if traveling else "",
             "NUMBER OBSERVERS": str(rng.randint(1, 3)),
@@ -159,6 +159,13 @@ def _make_observations(seed=7):
             add_checklist(None, date(year, 6, 1),
                           [("American Robin", "1"), ("Blue Jay", "2"), ("Cedar Waxwing", "3")],
                           place=place)
+    # Protocols: complete incidental and historical lists are dropped; pelagic
+    # and nocturnal flight call counts are kept (added last, so the random
+    # draws above stay the same).
+    for protocol in ("Incidental", "Historical", "eBird Pelagic Protocol",
+                     "Nocturnal Flight Call Count"):
+        for year in range(2020, 2024):
+            add_checklist(101, date(year, 6, 1), [("Cedar Waxwing", "2")], protocol=protocol)
     return rows
 
 
@@ -182,6 +189,7 @@ def _kept_observations(rows, hotspots_only, mapping=None, exclude_exotic=("X",))
     kept = []
     for r in rows:
         if (r["ALL SPECIES REPORTED"] != "1" or r["OBSERVATION COUNT"] == "0"
+                or r["PROTOCOL NAME"] not in fdp.KEPT_PROTOCOLS
                 or " sp." in r["COMMON NAME"] or r["EXOTIC CODE"] in exclude_exotic
                 or r["CATEGORY"] not in ("species", "issf", "form", "domestic")):
             continue
@@ -550,7 +558,13 @@ def test_hotspot_checklists_keep_effort(pipeline_env):
     stationary_distance = con.execute(
         "SELECT COUNT(*), COUNT(*) FILTER (WHERE distance_km = 0) FROM hotspot_checklists "
         "WHERE protocol = 'Stationary'").fetchone()
+    protocols = {p for (p,) in con.execute(
+        "SELECT DISTINCT protocol FROM hotspot_checklists").fetchall()}
     con.close()
+
+    # Incidental and Historical lists are dropped; pelagic and nocturnal
+    # flight call counts are kept beside Traveling and Stationary.
+    assert protocols == set(fdp.KEPT_PROTOCOLS)
 
     expected = defaultdict(set)
     for _, checklist, loc in _kept_observations(rows, True):

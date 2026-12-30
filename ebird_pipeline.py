@@ -353,7 +353,7 @@ def build_synthetic_stage(config, geocode_url, memory_limit):
             "complete. Delete the staging DB to rebuild with synthetic hotspots, or pass "
             "--no-synthetic.")
     source = (f"SELECT * FROM read_parquet('{SPLIT_DIR}/*/*.parquet', "
-              "hive_partitioning = false)")
+              f"hive_partitioning = false) WHERE true {fdp.protocol_filter()}")
     geocoder = syn.nominatim_geocoder(geocode_url) if geocode_url else None
     syn.build_synthetic_hotspots(source, SYNTHETIC_DIR, config, geocoder,
                                  memory_limit=memory_limit, temp_dir=str(TEMP_DIR))

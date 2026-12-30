@@ -231,6 +231,20 @@ def name_matches_sql(column: str, patterns: tuple[str, ...]) -> str:
     return f"COALESCE(REGEXP_MATCHES({column}, '{joined}', 'i'), false)"
 
 
+# Checklist protocols kept (Nick, Dec 30): the standard Traveling and
+# Stationary counts, plus pelagic and nocturnal flight call counts, as eBird's
+# data names them. Incidental, Historical, Area and the project protocols are
+# dropped from every table, along with incomplete checklists (_EBD_FILTER).
+KEPT_PROTOCOLS = ("Traveling", "Stationary", "eBird Pelagic Protocol",
+                  "Nocturnal Flight Call Count")
+
+
+def protocol_filter(column: str = "protocol") -> str:
+    """An `AND ...` clause keeping only checklists with a KEPT_PROTOCOLS protocol."""
+    names = ", ".join(f"'{p}'" for p in KEPT_PROTOCOLS)
+    return f"AND {column} IN ({names})"
+
+
 def exotic_filter(exclude: tuple[str, ...] | list[str]) -> str:
     """An `AND ...` clause dropping observations with these eBird exotic codes.
     Native observations (no code) always pass."""
@@ -368,7 +382,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
             AS checklist_id,
         sampling_id, protocol, start_time, duration_minutes, distance_km, number_observers
     FROM ({source_sql})
-    WHERE observation_date IS NOT NULL {exotic_filter(exclude_exotic)}
+    WHERE observation_date IS NOT NULL {protocol_filter()} {exotic_filter(exclude_exotic)}
     ;
     """)
     if latest_year is None:

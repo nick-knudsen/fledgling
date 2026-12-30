@@ -22,6 +22,20 @@ species, exotic code, region codes and names, locality id, name, type and positi
 time, observer, checklist and group ids, protocol, duration, distance and party size. An older
 split lacks some of these, and resuming from one stops with instructions to redo it.
 
+## Which checklists count
+
+Only complete checklists (eBird's "all species reported") of four protocols count: Traveling,
+Stationary, eBird Pelagic Protocol and Nocturnal Flight Call Count (`KEPT_PROTOCOLS`, Nick, Dec
+30). Completeness is filtered when the raw EBD is read, so the split holds complete lists only. The
+protocol is filtered where each region's observations are read and where personal locations are
+collected for synthetic hotspots, so an existing split stays usable. The rule applies to
+`detection_counts`, the region tables, `hotspot_checklists` and clustering alike.
+
+`hotspot_checklists` stays complete-only too. Adding incomplete lists there would mean keeping
+them in the split (a new split of the world file, with every incomplete list's rows), carrying an
+"all species reported" column through every read, and filtering on it everywhere else, for an
+effort table that complete lists already fill well.
+
 ## Recent years
 
 Every count table holds each count for all years and for only the latest 10 and 5 years. The

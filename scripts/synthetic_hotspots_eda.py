@@ -195,7 +195,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     parquet = (args.ebd_file if args.ebd_file.suffix == ".parquet"
                else to_parquet(args.ebd_file, out))
-    source = f"SELECT * FROM read_parquet('{parquet}')"
+    source = f"SELECT * FROM read_parquet('{parquet}') WHERE true {fdp.protocol_filter()}"
 
     # Rule "keep" with a wide Jaccard radius, so every cluster's numbers are
     # reported and the rules can be compared below.
