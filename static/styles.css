@@ -636,19 +636,19 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
     border: 1px solid var(--border); transform: rotate(45deg);
 }
 .walkthrough-bubble[data-arrow="top"]::after {
-    top: -6px; left: 50%; margin-left: -5px;
+    top: -6px; left: var(--arrow-pos, 50%); margin-left: -6px;
     border-right: none; border-bottom: none;
 }
 .walkthrough-bubble[data-arrow="bottom"]::after {
-    bottom: -6px; left: 50%; margin-left: -5px;
+    bottom: -6px; left: var(--arrow-pos, 50%); margin-left: -6px;
     border-left: none; border-top: none;
 }
 .walkthrough-bubble[data-arrow="left"]::after {
-    left: -6px; top: 50%; margin-top: -5px;
+    left: -6px; top: var(--arrow-pos, 50%); margin-top: -6px;
     border-right: none; border-top: none;
 }
 .walkthrough-bubble[data-arrow="right"]::after {
-    right: -6px; top: 50%; margin-top: -5px;
+    right: -6px; top: var(--arrow-pos, 50%); margin-top: -6px;
     border-left: none; border-bottom: none;
 }
 .walkthrough-title {

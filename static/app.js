@@ -3558,20 +3558,18 @@ speciesInput.addEventListener("focus", () => {
         frame(startTime);
     }
 
+    // The cutout ends where the highlight's ring does, with corners to match.
     function cutOutSpotlight() {
-        const pad = 8;
+        const pad = 6; // the ring's width
+        const r = 12; // the highlight's corner radius plus the ring
         const left = spotlight.left - pad;
         const top = spotlight.top - pad;
-        const right = spotlight.right + pad;
-        const bottom = spotlight.bottom + pad;
-        backdrop.style.clipPath = `polygon(
-            0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%,
-            ${left}px ${top}px,
-            ${left}px ${bottom}px,
-            ${right}px ${bottom}px,
-            ${right}px ${top}px,
-            ${left}px ${top}px
-        )`;
+        const width = spotlight.right - spotlight.left + 2 * pad;
+        const height = spotlight.bottom - spotlight.top + 2 * pad;
+        const corner = (x, y) => `a${r} ${r} 0 0 1 ${x} ${y}`;
+        backdrop.style.clipPath = `path(evenodd, "M0 0H9999V9999H0Z`
+            + `M${left + r} ${top}h${width - 2 * r}${corner(r, r)}v${height - 2 * r}${corner(-r, r)}`
+            + `h${2 * r - width}${corner(-r, -r)}v${2 * r - height}${corner(r, -r)}Z")`;
     }
 
     function getBubblePosition(targetRect, prefer, mobilePrefer) {
@@ -3618,6 +3616,13 @@ speciesInput.addEventListener("focus", () => {
         top = Math.max(8, Math.min(top, vh - bh - 8));
         left = Math.max(8, Math.min(left, vw - bw - 8));
 
+        // Aim the arrow at the target, which the clamping may have moved off the
+        // bubble's center, but keep it clear of the rounded corners.
+        const aim = (center, size) => Math.max(18, Math.min(center, size - 18)) + "px";
+        const vertical = arrow === "top" || arrow === "bottom";
+        bubble.style.setProperty("--arrow-pos", vertical
+            ? aim((targetRect.left + targetRect.right) / 2 - left, bubble.offsetWidth)
+            : aim((targetRect.top + targetRect.bottom) / 2 - top, bh));
         bubble.setAttribute("data-arrow", arrow);
         return { top, left };
     }

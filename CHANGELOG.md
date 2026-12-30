@@ -15,6 +15,9 @@ Entries from before 1.0.0 are grouped by date only.
   list out of the link, and the link opens ready for the other person to upload theirs.
 - A "Copy link" button next to Explore and Plan copies that link.
 
+### Fixed
+- In the site tour, the arrow on each bubble now points at the highlighted item, and the highlight fits it more closely.
+
 ### Internal
 - `/api/search-areas` is cached in memory after its first request, like `/api/species`.
 
