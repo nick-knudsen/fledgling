@@ -3216,7 +3216,7 @@ speciesInput.addEventListener("focus", () => {
             // Hidden until the address holds a search, which skips this stop
             selector: "#copy-link-btn:not([hidden])",
             title: "Share a Search",
-            desc: "Copy link copies a link that runs this same search, so you can share it or come back to it later. An uploaded life list stays out of the link.",
+            desc: "Copy a link that runs the same search, so you can share it or come back to it later. An uploaded life list stays out of the link.",
             prefer: "bottom"
         },
         {
