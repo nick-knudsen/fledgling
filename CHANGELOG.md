@@ -14,6 +14,9 @@ Entries from before 1.0.0 are grouped by date only.
   the coordinates. Links made earlier that say "Current location" open with the coordinates too.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
   folding it while the search runs.
+- The "Avg targets per hotspot" card under search results is gone. A species search now shows how many of your
+  target species turned up, such as "3 of 5", and other searches keep their count of potential targets or lifers,
+  which now updates when you load more hotspots.
 
 ## 1.4.2 - 2026-12-30
 

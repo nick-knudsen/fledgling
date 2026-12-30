@@ -2061,23 +2061,26 @@ function renderMetrics() {
     const noun = data.noun || "targets";
 
     if (resultsMode === "explore") {
-        const avgLifers = data.hotspots.length > 0
-            ? (data.hotspots.reduce((sum, h) => sum + h.target_species.reduce((s, sp) => s + sp.probability, 0), 0) / data.hotspots.length).toFixed(2)
-            : "0";
+        // Species with a chance at the hotspots loaded so far. "Load more"
+        // updates species_combined_probs; num_potential_lifers covers only the
+        // first page, and is all that trips saved before the list existed have.
+        const found = data.species_combined_probs?.length ?? data.num_potential_lifers;
+        const searched = lastRequestBody?.target_species?.length;
+        const foundCard = isSearch && searched
+            ? `<div class="value">${found} of ${searched}</div>
+                <div class="label">Target species found</div>`
+            : `<div class="value">${found}</div>
+                <div class="label">Potential ${noun}</div>`;
+        // A third card, checklists used across every hotspot evaluated, comes
+        // with the pipeline's per-checklist table (PR 21).
         metricsEl.innerHTML = `<div class="metrics">
             <div class="metric-card">
-                <div class="value">${avgLifers}</div>
-                <div class="label">Avg ${noun} per hotspot</div>
+                ${foundCard}
             </div>
             <div class="metric-card">
                 <div class="value">${data.num_candidate_hotspots}</div>
                 <div class="label">Hotspots evaluated</div>
             </div>
-            ${isSearch ? "" : `
-            <div class="metric-card">
-                <div class="value">${data.num_potential_lifers}</div>
-                <div class="label">Potential ${noun}</div>
-            </div>`}
         </div>`;
     } else {
         // Calculate expected lifers as sum of marginal gains in itinerary order
