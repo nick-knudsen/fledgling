@@ -176,45 +176,6 @@ def _write_ebd(path, rows):
             f.write("\t".join(r[c] for c in EBD_COLUMNS) + "\t\n")
 
 
-SAMPLING_COLUMNS = [
-    "LAST EDITED DATE", "COUNTRY", "COUNTRY CODE", "STATE", "STATE CODE", "COUNTY",
-    "COUNTY CODE", "LOCALITY", "LOCALITY ID", "LOCALITY TYPE", "LATITUDE", "LONGITUDE",
-    "OBSERVATION DATE", "TIME OBSERVATIONS STARTED", "OBSERVER ID", "SAMPLING EVENT IDENTIFIER",
-    "PROTOCOL NAME", "DURATION MINUTES", "EFFORT DISTANCE KM", "NUMBER OBSERVERS",
-    "ALL SPECIES REPORTED", "GROUP IDENTIFIER",
-]
-
-
-def _write_sampling(path, rows):
-    """eBird's sampling event file for `rows`: one row per checklist, whatever
-    its observations were."""
-    seen: dict[str, dict[str, str]] = {}
-    for r in rows:
-        seen.setdefault(r["SAMPLING EVENT IDENTIFIER"], {**r, "LAST EDITED DATE": ""})
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\t".join(SAMPLING_COLUMNS) + "\t\n")
-        for r in seen.values():
-            f.write("\t".join(r[c] for c in SAMPLING_COLUMNS) + "\t\n")
-
-
-def _expected_effort(rows, mapping=None):
-    """{locality_id: {checklist_id: complete}} for hotspot_checklists: every
-    checklist of a kept protocol, complete or not, at a hotspot or a personal
-    location `mapping` folds into one."""
-    mapping = mapping or {}
-    expected: defaultdict[int, dict[int, bool]] = defaultdict(dict)
-    for r in rows:
-        if r["PROTOCOL NAME"] not in fdp.KEPT_PROTOCOLS:
-            continue
-        loc = int(r["LOCALITY ID"][1:])
-        if r["LOCALITY TYPE"] != "H":
-            if loc not in mapping:
-                continue
-            loc = mapping[loc]
-        expected[loc].setdefault(_checklist_id(r), r["ALL SPECIES REPORTED"] == "1")
-    return expected
-
-
 def _checklist_id(r):
     gid = r["GROUP IDENTIFIER"]
     return -int(gid[1:]) if gid else int(r["SAMPLING EVENT IDENTIFIER"][1:])
@@ -321,7 +282,6 @@ def pipeline_env(tmp_path, monkeypatch):
     rows = _make_observations()
     world = raw / "ebd_relOct-2026.txt"
     _write_ebd(world, rows)
-    _write_sampling(raw / "ebd_relOct-2026_sampling.txt", rows)
     return paths, world, rows
 
 
@@ -341,9 +301,6 @@ def _run(paths, world, max_rows, synthetic_rule=None, exclude_exotic=("X",)):
         ).fetchall())
     _, failed = ep.process_regions(regions, "1GB", max_rows, options=options)
     assert failed == []
-    fdp.build_effort_stage(paths["COMBINED_STAGING"],
-                           paths["RAW_DIR"] / "ebd_relOct-2026_sampling.txt",
-                           options.get("synthetic_members_path"), "1GB", str(paths["TEMP_DIR"]))
     fdp.finalize_database(
         paths["COMBINED_STAGING"], paths["COMBINED_NEW"], "1GB", str(paths["TEMP_DIR"]),
         dataset_info={"release": "relOct-2026"},
@@ -586,45 +543,6 @@ def test_exotic_filter_is_a_setting(pipeline_env):
         fdp.exotic_filter(("Q",))
 
 
-def test_hotspot_checklists_keep_effort(pipeline_env):
-    paths, world, rows = pipeline_env
-    _run(paths, world, 10_000_000)
-    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
-    counts = dict(con.execute("""
-        SELECT h.locality_id, COUNT(*) FROM hotspot_checklists c
-        JOIN hotspots h USING (hotspot_idx) GROUP BY 1
-    """).fetchall())
-    row = con.execute("""
-        SELECT start_minute, duration_minutes, distance_km, protocol, number_observers
-        FROM hotspot_checklists WHERE protocol = 'Traveling' LIMIT 1
-    """).fetchone()
-    stationary_distance = con.execute(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE distance_km = 0) FROM hotspot_checklists "
-        "WHERE protocol = 'Stationary'").fetchone()
-    protocols = {p for (p,) in con.execute(
-        "SELECT DISTINCT protocol FROM hotspot_checklists").fetchall()}
-    incomplete_row = con.execute(
-        "SELECT COUNT(*) FROM hotspot_checklists WHERE NOT complete").fetchone()
-    assert incomplete_row is not None
-    incomplete = incomplete_row[0]
-    con.close()
-
-    # Incidental and Historical lists are dropped; pelagic and nocturnal
-    # flight call counts are kept beside Traveling and Stationary.
-    assert protocols == set(fdp.KEPT_PROTOCOLS)
-
-    # Built from the sampling file, so incomplete checklists count, and so do
-    # checklists whose only birds the observation filters drop (a spuh, a 0).
-    expected = _expected_effort(rows)
-    assert counts == {loc: len(c) for loc, c in expected.items()}
-    assert incomplete == sum(not done for c in expected.values() for done in c.values()) > 0
-    assert row is not None
-    start, duration, distance, _, observers = row
-    assert 5 * 60 <= start <= 18 * 60 + 30 and 10 <= duration <= 240
-    assert 0.2 <= distance <= 5 and 1 <= observers <= 3
-    # Stationary checklists have no distance in eBird; they count as 0 km.
-    assert stationary_distance is not None and stationary_distance[0] > 0
-    assert stationary_distance[0] == stationary_distance[1]
 
 
 @pytest.mark.parametrize("rule", ["keep", "merge"])
@@ -836,43 +754,3 @@ def test_sightings_join_is_a_hash_join():
     assert sorted(rows) == sorted(
         [(i, False) for i in range(0, 100, 2)]
         + [(1000, True) for i in range(1, 100, 2) if i % 3 == 0])
-
-
-def test_hotspot_checklists_fold_personal_locations(pipeline_env):
-    paths, world, rows = pipeline_env
-    mapping = _run(paths, world, 10_000_000, synthetic_rule="keep")
-    assert mapping
-    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
-    counts = dict(con.execute("""
-        SELECT h.locality_id, COUNT(*) FROM hotspot_checklists c
-        JOIN hotspots h USING (hotspot_idx) GROUP BY 1
-    """).fetchall())
-    con.close()
-    expected = _expected_effort(rows, mapping)
-    assert counts == {loc: len(c) for loc, c in expected.items()}
-    assert any(loc < 0 for loc in counts)  # synthetic hotspots have checklists
-
-
-def test_effort_stage_runs_once_per_sampling_file(pipeline_env):
-    paths, world, rows = pipeline_env
-    staging = paths["COMBINED_STAGING"]
-    sampling = paths["RAW_DIR"] / "ebd_relOct-2026_sampling.txt"
-    ep.init_staging_db(staging, "relOct-2026")
-    assert not fdp.effort_stage_done(staging, sampling)
-    fdp.build_effort_stage(staging, sampling, None, "1GB", str(paths["TEMP_DIR"]))
-    assert fdp.effort_stage_done(staging, sampling)
-    assert not fdp.effort_stage_done(staging, paths["RAW_DIR"] / "other_sampling.txt")
-
-
-def test_find_sampling_file(pipeline_env, caplog):
-    paths, _, _ = pipeline_env
-    test_run_name = paths["RAW_DIR"] / "ebd_relOct-2026_sampling.txt"
-    assert ep.find_sampling_file("relOct-2026") == test_run_name
-    test_run_name.unlink()
-    assert ep.find_sampling_file("relOct-2026") is None
-    world_name = paths["RAW_DIR"] / "ebd_sampling_relOct-2026.txt.gz"
-    world_name.write_bytes(b"")
-    assert ep.find_sampling_file("relOct-2026") == world_name
-    world_name.unlink()
-    ep.log_sampling_instructions("relOct-2026")
-    assert "ebd_relOct-2026_sampling.txt" in caplog.text and "--no-effort" in caplog.text

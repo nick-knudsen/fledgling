@@ -71,10 +71,6 @@ the world EBD download, copy its link from the browser's downloads list, cancel 
 wget -c -O data/raw/ebd_relOct-2026.tar '<copied link>'   # re-run to resume if it drops
 ```
 
-Download the Sampling Event Data the same way into `data/raw/ebd_sampling_relOct-2026.tar`:
-`hotspot_checklists` is built from it. Without it the build stops before any region work
-(`--no-effort` builds without it).
-
 If that saves an HTML login page instead of the tar, add `--header='Cookie: ...'` with the
 `Cookie` header your browser sends to `download.ebird.org`. That header is your logged-in
 session: don't share it.
@@ -119,7 +115,6 @@ Serving schema (`combined.duckdb`):
 | `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic` and `county_inferred` flags; `first_year`, `last_year` |
 | `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
 | `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n, k_10y, n_10y, k_5y, n_5y)`, sorted by `(day_of_year, hotspot_idx)`; `k, n` cover all years, the others the latest 10 and 5 years (0 where that window has no detection) |
-| `hotspot_checklists` | one row per hotspot checklist with its date and effort (start, duration, distance, protocol, party size) and whether it was complete, from eBird's sampling event file |
 | `species` | eBird taxonomy from the API (species picker, codes) |
 | `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
 | `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name, parent and years of data, from the eBird data and `subnational1.csv` |
