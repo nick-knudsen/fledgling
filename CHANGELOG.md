@@ -7,6 +7,16 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## 1.4.2 - 2026-12-30
+
+### Added
+- The page address now holds your search: species, area, dates and confidence. Copy it to share a search, and
+  whoever opens it sees the same search. A search against an uploaded life list does not include your data, the link opens ready for the other person to upload theirs.
+- A link icon next to "Recommended Hotspots" copies that link.
+
+### Internal
+- `/api/search-areas` is cached in memory after its first request, like `/api/species`.
+
 ## 1.4.1 - 2026-12-29
 
 ### Changed
