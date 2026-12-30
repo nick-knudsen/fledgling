@@ -43,6 +43,9 @@ windows end at the release's year: with relOct-2026, "5 years" is 2022 to 2026. 
   checklists are a subset), so storing the windows side by side keeps one row per key instead of up
   to three (Nick, Dec 30). Zeros rather than NULLs: they compress just as well, and the Wilson bound
   needs no NULL handling.
+- The region tables (`region_checklists`, `region_detections`, `region_years`,
+  `region_species_years`) keep one row per window in a `window_years` column (0, 10 or 5). They are
+  small, and Birdbrain's endpoint reads one window at a time.
 
 The alternative was per-period rows (e.g. 5-year bins) summed at query time. It allows any span,
 but every all-years query would then sum several rows per hotspot, species and day. Windows keep
@@ -92,6 +95,20 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
 
 `data/synthetic/clusters.parquet` keeps every cluster with the numbers behind its outcome.
 
+## Years present (vagrant cutoff)
+
+`region_years` (`years_with_data`) and `region_species_years` (`years_present`) count, per region and
+window, the distinct years with any checklist and the distinct years each species was reported. A
+species reported in only a year or two of the window is likely a vagrant; the cutoff is still open
+and gets chosen from the Vermont and Massachusetts test runs (the Vagrant cutoff section of
+`notebooks/pipeline_test_runs.py`). Unlike the hotspot tables, nothing is dropped here, so the
+cutoff can be applied and changed later without a rebuild.
+
+Both tables keep a `year_mask` too: bit i is set when there's data in the release year minus i.
+Partial rows from a country processed in pieces, and the rows of major regions, combine with a
+bitwise OR, so the counts stay exact. The mask holds 64 years, so for the all-years window the
+count covers the latest 64.
+
 ## Regions and major regions
 
 `regions.py` builds `regions` (country, subnational1, subnational2, with name, parent, the first and
@@ -134,7 +151,9 @@ were checked against eBird Explore (Nick, Dec 30). Every member code was checked
 An included region with an excluded part is replaced by its children, so Lower 48 becomes 49
 states (DC included) and members never overlap. A country whose excluded parts have no known
 subregions (no data and no `subnational1.csv`) is left out with a warning. Major codes can't look like eBird codes (two
-letters, or a dash).
+letters, or a dash). Each major region also gets rows in `region_checklists` and
+`region_detections`, keyed by its code: the sums of its members' rows, which is exact because a
+checklist is in exactly one country and state, so they can be queried like any other region.
 
 ## Hotspots without a county
 
@@ -176,5 +195,6 @@ time uv run --all-groups python ebird_pipeline.py --release relNov-2026 --data-d
 
 `subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
 `notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
-reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspots
-with an inferred county, synthetic hotspots, regions, window sizes and the EDA report. It writes `data/test-runs/summary.md` to share.
+reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspot
+flags, synthetic hotspots, regions, window sizes, the EDA report, and a bar chart for any
+species and region to check against eBird's. It writes `data/test-runs/summary.md` to share.

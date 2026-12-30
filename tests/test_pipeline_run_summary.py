@@ -53,7 +53,22 @@ def test_summaries_of_a_run(pipeline_env, tmp_path):  # noqa: F811
     s = prs.summarize(prs.database(run))
     assert int(s["hotspots"].iloc[0]["synthetic"]) >= 1
     assert set(s["windows"]["window_years"]) == {0, 5, 10}
-    assert "subnational1" in set(s["regions"]["level"])
+    state = s["region_checklists"]["region_code"].iloc[0]
+    species = prs.species_in(prs.database(run), state)
+    chart = prs.bar_chart(prs.database(run), state, species[0])
+    assert list(chart["week"]) == list(range(1, 49))
+    assert chart["frequency"].max() > 0
+
+    db = prs.database(run)
+    assert prs.has_year_masks(db) and prs.latest_year(db) == 2026
+    cuts = prs.vagrant_cutoffs(db, 10).set_index("region_code")
+    vt = cuts.loc["US-VT"]
+    assert vt["drop under 2 yrs"] <= vt["drop under 3 yrs"] <= vt["drop under 5 yrs"]
+    assert {"L48", "ABA"} <= set(cuts.index)
+    near = prs.boundary_species(db, "US-VT-007", 0)
+    owl = near.set_index("common_name").loc["Snowy Owl"]
+    assert owl["years_present"] == 2 and len(owl["years"].split(", ")) == 2
+    assert prs.mask_years(0b101, 2026) == [2026, 2024]
 
     naming = prs.synthetic_naming(run)
     assert naming is not None

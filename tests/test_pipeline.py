@@ -206,6 +206,25 @@ def _in_window(day, window):
     return day.year >= WINDOW_FIRST_YEAR[window]
 
 
+def _reference_region_counts(rows, exclude_exotic=("X",)):
+    """Brute-force ({(region_code, window, week): n}, {(region_code, window, week,
+    common_name): k}) over complete checklists at any locality type, with no
+    vagrant filter."""
+    checklists = defaultdict(set)
+    detections = defaultdict(set)
+    for r, checklist, _ in _kept_observations(rows, False, exclude_exotic=exclude_exotic):
+        day = date.fromisoformat(r["OBSERVATION DATE"])
+        week = fdp.ebird_week(day)
+        for window in WINDOW_FIRST_YEAR:
+            if not _in_window(day, window):
+                continue
+            for code in (r["COUNTRY CODE"], r["STATE CODE"], r["COUNTY CODE"]):
+                checklists[(code, window, week)].add(checklist)
+                detections[(code, window, week, r["COMMON NAME"])].add(checklist)
+    return ({key: len(v) for key, v in checklists.items()},
+            {key: len(v) for key, v in detections.items()})
+
+
 def _reference_counts(rows, mapping=None, exclude_exotic=("X",)):
     """Brute-force {(locality_id, window, day_of_year, common_name): (k, n)}."""
     obs = []
@@ -316,13 +335,19 @@ def test_pipeline_matches_reference(pipeline_env, max_rows):
 
 
 @pytest.mark.parametrize("max_rows", [10_000_000, 1], ids=["whole-country", "subdivided"])
-def test_regions_and_major_regions(pipeline_env, max_rows):
-    # Subdividing by state then county stages each country and state several
-    # times, which finalize must collapse to one row each.
-    paths, world, _ = pipeline_env
+def test_region_tables_match_reference(pipeline_env, max_rows):
+    # Subdividing by state then county stages partial country and state rows,
+    # which finalize must sum back to the same totals.
+    paths, world, rows = pipeline_env
     _run(paths, world, max_rows)
+    expected_n, expected_k = _reference_region_counts(rows)
 
     con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    actual_n = {(code, w, week): n for code, w, week, n in con.execute(
+        "SELECT region_code, window_years, week, n FROM region_checklists").fetchall()}
+    actual_k = {(code, w, week, sp): k for code, w, week, sp, k in con.execute(
+        "SELECT region_code, window_years, week, common_name, k FROM region_detections"
+    ).fetchall()}
     members = con.execute(
         "SELECT major_code, member_code, member_level FROM major_region_members ORDER BY 1, 2"
     ).fetchall()
@@ -330,8 +355,9 @@ def test_regions_and_major_regions(pipeline_env, max_rows):
         "SELECT region_code, level, name, parent_code FROM regions ORDER BY 1").fetchall()
     con.close()
 
-    # Lower 48 is the US minus Alaska and Hawaii (here VT and NH), the ABA
-    # Area the US, Canada, St. Pierre et Miquelon and Midway.
+    # Major regions are the sums of their members: Lower 48 is the US minus
+    # Alaska and Hawaii (here VT and NH), the ABA Area the US, Canada, St.
+    # Pierre et Miquelon and Midway.
     by_major = defaultdict(list)
     for major, code, _level in members:
         by_major[major].append(code)
@@ -339,6 +365,13 @@ def test_regions_and_major_regions(pipeline_env, max_rows):
     assert by_major["ABA"] == ["CA", "PM", "UM-71", "US"]
     assert by_major["ABAC"] == ["CA", "PM", "US-NH", "US-VT"]  # no Hawaii
     assert ("US", "country") in [(c, lv) for m, c, lv in members if m == "AOU"]
+    for major, parts in by_major.items():
+        for key in {(w, week) for code, w, week in expected_n if code in parts}:
+            expected_n[(major, *key)] = sum(expected_n.get((p, *key), 0) for p in parts)
+        for kkey in {(w, week, sp) for code, w, week, sp in expected_k if code in parts}:
+            expected_k[(major, *kkey)] = sum(expected_k.get((p, *kkey), 0) for p in parts)
+    assert actual_n == expected_n
+    assert actual_k == expected_k
     assert regions == [
         ("CA", "country", "Canada", None),
         ("CA-ON", "subnational1", "Ontario", "CA"),
@@ -350,6 +383,84 @@ def test_regions_and_major_regions(pipeline_env, max_rows):
         ("US-VT-001", "subnational2", "Addison", "US-VT"),
         ("US-VT-007", "subnational2", "Chittenden", "US-VT"),
     ]
+
+
+@pytest.mark.parametrize("max_rows", [10_000_000, 1], ids=["whole-country", "subdivided"])
+def test_region_years_present_match_reference(pipeline_env, max_rows):
+    # Partial rows from subdivided countries must OR back to the same years.
+    paths, world, rows = pipeline_env
+    _run(paths, world, max_rows)
+    major_parts: dict[str, set[str]] = defaultdict(set)
+    with duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True) as con:
+        for major, code in con.execute(
+                "SELECT major_code, member_code FROM major_region_members").fetchall():
+            major_parts[major].add(code)
+    region_years = defaultdict(set)
+    species_years = defaultdict(set)
+    for r, _, _ in _kept_observations(rows, False):
+        day = date.fromisoformat(r["OBSERVATION DATE"])
+        codes = [r["COUNTRY CODE"], r["STATE CODE"], r["COUNTY CODE"]]
+        majors = [m for m, parts in major_parts.items() if parts & set(codes)]
+        for w in WINDOW_FIRST_YEAR:
+            if not _in_window(day, w):
+                continue
+            for code in codes + majors:
+                if code:
+                    region_years[(code, w)].add(day.year)
+                    species_years[(code, w, r["COMMON NAME"])].add(day.year)
+
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    actual_regions = {(c, w): (m, n) for c, w, m, n in con.execute(
+        "SELECT region_code, window_years, year_mask, years_with_data FROM region_years"
+    ).fetchall()}
+    actual_species = {(c, w, sp): (m, n) for c, w, sp, m, n in con.execute(
+        "SELECT region_code, window_years, common_name, year_mask, years_present "
+        "FROM region_species_years").fetchall()}
+    con.close()
+
+    def mask(years):
+        return sum(1 << (LATEST_YEAR - y) for y in years)
+
+    assert actual_regions == {k: (mask(v), len(v)) for k, v in region_years.items()}
+    assert actual_species == {k: (mask(v), len(v)) for k, v in species_years.items()}
+    # Snowy Owl turned up in Chittenden County in two years: under a 3-year cutoff.
+    assert actual_species[("US-VT-007", 0, "Snowy Owl")][1] == 2
+
+
+def test_region_tables_count_personal_locations_and_vagrants(pipeline_env):
+    paths, world, rows = pipeline_env
+    _run(paths, world, 10_000_000)
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    # Snowy Owl is a vagrant at every hotspot, but the region tables keep it.
+    assert con.execute(
+        "SELECT SUM(k) FROM region_detections WHERE region_code = 'US-VT-007' "
+        "AND common_name = 'Snowy Owl' AND window_years = 0").fetchone() == (2,)
+    # Each hotspot has one personal-location checklist on Jun 1 2022 (week 21),
+    # which the hotspot tables drop and the region tables count.
+    region_n = con.execute(
+        "SELECT n FROM region_checklists WHERE region_code = 'US-VT-007' AND week = 21 "
+        "AND window_years = 0"
+    ).fetchone()
+    con.close()
+    in_week = [(r, checklist) for r, checklist, _ in _kept_observations(rows, False)
+               if r["COUNTY CODE"] == "US-VT-007"
+               and fdp.ebird_week(date.fromisoformat(r["OBSERVATION DATE"])) == 21]
+    hotspot_only = {c for r, c in in_week if r["LOCALITY TYPE"] == "H"}
+    personal = {c for r, c in in_week if r["LOCALITY TYPE"] == "P"}
+    assert personal
+    assert region_n == (len(hotspot_only) + len(personal),)
+
+
+@pytest.mark.parametrize("day,week", [
+    (date(2024, 1, 1), 1), (date(2024, 1, 7), 1), (date(2024, 1, 8), 2),
+    (date(2024, 1, 21), 3), (date(2024, 1, 22), 4), (date(2024, 1, 31), 4),
+    (date(2024, 2, 29), 8), (date(2024, 12, 31), 48),
+])
+def test_ebird_week(day, week):
+    assert fdp.ebird_week(day) == week
+    con = duckdb.connect()
+    sql = f"SELECT {fdp.ebird_week_sql('d')} FROM (SELECT ?::DATE AS d)"
+    assert con.execute(sql, [day]).fetchone() == (week,)
 
 
 def test_resume_refuses_a_split_without_locality_type(pipeline_env):
@@ -421,8 +532,10 @@ def test_exotic_filter_is_a_setting(pipeline_env):
     _run(paths, world, 10_000_000, exclude_exotic=())
     con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
     names = {r[0] for r in con.execute("SELECT common_name FROM taxa").fetchall()}
+    region_names = {r[0] for r in con.execute(
+        "SELECT DISTINCT common_name FROM region_detections").fetchall()}
     con.close()
-    assert "Mute Swan" in names
+    assert "Mute Swan" in names and "Mute Swan" in region_names
     with pytest.raises(ValueError, match="Q"):
         fdp.exotic_filter(("Q",))
 

@@ -24,7 +24,10 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Internal
 - The synthetic hotspot join in each region uses a hash join instead of a nested loop join, which took most of each county's time in the Vermont test run.
-- The run log calls processed pieces "pieces processed" and says the regions table lists every country and state.
+- Region frequency counts aggregate per county, year, week and species before splitting into windows and region levels, so busy counties count about 2-3 times faster with the same results. The run log now calls processed pieces "pieces processed" and says the regions table lists every country and state.
+- The pipeline builds region frequency tables (`regions`, `region_checklists`, `region_detections`): checklists (n)
+  and detections (k) per country, state and county for each of eBird's 48 bar chart weeks, counted over every
+  complete checklist like eBird's bar charts, personal locations included.
 - The world split now keeps personal-location rows (with a `locality_type` column) and the hotspot tables drop them
   later, so an existing split must be redone. Resuming from an old split stops with instructions.
 - Each region's staging inserts run in one transaction.
@@ -41,9 +44,11 @@ Entries from before 1.0.0 are grouped by date only.
   major regions above countries in `major_regions` and `major_region_members` (Lower 48,
   ABA Area, ABA Continental, AOU Area, North America, South America, Europe, Asia, Eurasia, Africa, Australasia,
   South Polar, Middle East, Western Palearctic, following eBird's listing regions), defined in
-  `region_data/major_regions.csv`. A member eBird's region list
+  `region_data/major_regions.csv`, with frequency rows summed from their members. A member eBird's region list
   doesn't know is logged.
 - Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).
+- `region_years` and `region_species_years` count the distinct years with data per region and species and
+  window, for choosing a vagrant cutoff; the test-run notebook compares cutoffs of 1 to 5 years.
 - `scripts/synthetic_hotspots_eda.py` reports on one state's file before a world build. See
   `docs/pipeline-stages.md`.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and
