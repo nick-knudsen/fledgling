@@ -24,6 +24,7 @@ def client(monkeypatch, sample_db_path):
     monkeypatch.setattr(api, "DB_PATH", sample_db_path)
     monkeypatch.setattr(api, "_db", None)
     monkeypatch.setattr(api, "_taxonomy_cache", None)
+    monkeypatch.setattr(api, "_search_areas_cache", None)
     monkeypatch.setattr(api, "_dataset_info_cache", None)
     # Never make real calls to the eBird API from tests.
     monkeypatch.setattr(api, "fetch_recent_species", lambda locality_id: set())
@@ -603,6 +604,13 @@ def test_search_areas_shape(client):
     # DISTINCT collapses hotspots 1 and 2, which share (US, VT, County1).
     assert body["US"]["VT"] == ["County1"]
     assert body["US"]["NH"] == ["County2"]
+
+
+def test_search_areas_is_cached_across_calls(client, monkeypatch):
+    first = client.get("/api/search-areas").json()
+    assert api._search_areas_cache is not None
+    monkeypatch.setattr(api, "get_cursor", lambda: pytest.fail("queried the database again"))
+    assert client.get("/api/search-areas").json() == first
 
 
 def test_species_excludes_non_species_categories(client):
