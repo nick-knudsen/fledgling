@@ -9,6 +9,12 @@ Entries from before 1.0.0 are grouped by date only.
 
 ## Unreleased
 
+### Changed
+- "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
+  the coordinates. Links made earlier that say "Current location" open with the coordinates too.
+- On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
+  folding it while the search runs.
+
 ### Fixed
 - A date range that runs past the end of the year and ends on February 29 no longer fails.
 

@@ -46,3 +46,11 @@ no stop is affected, say so in one line.
 When stops change, keep the "Explore & Plan" stop first among those that need search results, or update
 `FIRST_RESULTS_STEP`, which finds it by its selector. Then run through the whole tour, forwards and back, at desktop and
 phone widths.
+
+## Screenshots
+
+A pull request with a visual change includes screenshots. Commit the images to the long-lived `screenshots` branch,
+which holds only images and is never merged, under `pr-<number>/`. Link each one in the PR description by commit, not
+by branch, so later pushes can't break it:
+`https://raw.githubusercontent.com/nick-knudsen/fledgling/<commit>/pr-<number>/<name>.png`. Add commits on top of
+that branch; don't rewrite or force-push it.
