@@ -61,6 +61,11 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   `/reverse` endpoint, gives "road or park, town"; without one the name is "Unnamed spot (lat,
   lon)". The public Nominatim server doesn't allow bulk jobs, so a world build needs a
   self-hosted server or a paid provider.
+- How many clusters each way: `clusters.parquet` keeps every cluster's best typed name
+  (`top_name`) and how many observers typed it (`top_name_observers`), even when it falls short.
+  The state EDA report and the test-run notebook count how many synthetic hotspots are named
+  from typed names and how many would need Nominatim, under the current rule and under looser
+  or stricter ones, with examples, without calling any geocoder.
 - Overlap (`--overlap-rule`): each cluster is compared with the nearest real hotspot in its county
   (distance, and Jaccard similarity of their species lists). `keep` (default for now) keeps every
   cluster separate; `merge` folds a cluster within 1 km whose Jaccard is at least 0.5 into that

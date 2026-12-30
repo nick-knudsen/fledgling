@@ -91,6 +91,24 @@ def _(mo, prs, runs):
     summaries = {state: prs.summarize(prs.database(run)) for state, run in runs.items()}
     logs = {state: prs.parse_log(run / "pipeline.log") for state, run in runs.items()}
 
+    def _naming_view(state):
+        naming = prs.synthetic_naming(runs[state])
+        if naming is None:
+            return mo.md("No naming numbers: this run has no `synthetic/clusters.parquet` "
+                         "from this branch.")
+        return mo.vstack([
+            mo.md("**How synthetic hotspots get their names.** Rule: at least 3 observers, and "
+                  "at least 40% of the cluster's observers, typed the same name (after "
+                  "normalizing). Otherwise the name has to come from Nominatim."),
+            mo.ui.table(naming["split"], selection=None),
+            mo.md("Named from typed names under other rules (min observers by share):"),
+            mo.ui.table(naming["rule_grid"], selection=None),
+            mo.md("Busiest named from typed names:"),
+            mo.ui.table(naming["agreed_examples"], selection=None),
+            mo.md("Busiest that would need Nominatim, with their best typed name:"),
+            mo.ui.table(naming["nominatim_examples"], selection=None),
+        ])
+
     def _run_view(state):
         s, log, run = summaries[state], logs[state], runs[state]
         report = run / "eda" / "report.md"
@@ -109,7 +127,9 @@ def _(mo, prs, runs):
                                    mo.md("**Busiest hotspots**"),
                                    mo.ui.table(s["top_hotspots"], selection=None)]),
             "Flags": mo.ui.table(s["flagged_hotspots"], page_size=25, selection=None),
-            "Synthetic": mo.ui.table(s["synthetic_hotspots"], page_size=25, selection=None),
+            "Synthetic": mo.vstack([
+                mo.ui.table(s["synthetic_hotspots"], page_size=25, selection=None),
+                _naming_view(state)]),
             "Regions": mo.vstack([mo.ui.table(s.get("regions"), selection=None),
                                   mo.ui.table(s.get("region_checklists"), page_size=25,
                                               selection=None)]),
@@ -236,6 +256,12 @@ def _(Path, comparison, logs, mo, prs, root, runs, summaries):
                    "### Synthetic hotspots", "",
                    prs.markdown_table(_s["synthetic_hotspots"]), "",
                    "### Windows", "", prs.markdown_table(_s["windows"])]
+        _naming = prs.synthetic_naming(runs[_state])
+        if _naming is not None:
+            _lines += ["", "### Synthetic hotspot names: typed names or Nominatim", "",
+                       prs.markdown_table(_naming["split"]), "",
+                       prs.markdown_table(_naming["rule_grid"]), "",
+                       prs.markdown_table(_naming["nominatim_examples"])]
         _db = prs.database(runs[_state])
         if prs.has_year_masks(_db):
             _cuts = prs.vagrant_cutoffs(_db, 10)

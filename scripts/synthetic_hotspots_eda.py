@@ -236,11 +236,18 @@ def main() -> None:
             merge = near & (eligible["jaccard"] >= j)
             lines.append(f"| merge | {km(overlap_km)} | {j} | {int(merge.sum())} | 0 | "
                          f"{int((~merge).sum())} |")
-    lines += ["", "### How clusters are named", ""]
-    names = eligible["typed_name"].notna().map({True: "typed name agreed",
-                                                False: "no agreement (geocoder or coordinates)"})
-    for source_name, count in names.value_counts().items():
-        lines.append(f"- {source_name}: {count:,}")
+    naming = syn.naming_summary(clusters, config)
+    lines += ["", "### How synthetic hotspots get their names", "",
+              f"Rule: at least {config.name_min_observers} observers, and at least "
+              f"{config.name_min_share:.0%} of the cluster's observers, typed the same name "
+              "(after normalizing case, punctuation and common abbreviations). Otherwise the "
+              "name comes from Nominatim. No geocoder was called for this report.", "",
+              table(naming["split"]), "",
+              "Clusters named from typed names under other rules (min observers by share of "
+              "observers):", "", table(naming["rule_grid"]), "",
+              "Busiest clusters named from typed names:", "", table(naming["agreed_examples"]), "",
+              "Busiest clusters that would need Nominatim, with their best typed name:", "",
+              table(naming["nominatim_examples"]), ""]
     lines += ["", "### Observers per cluster", "",
               histogram(eligible["n_observers"].astype(float), [5, 6, 8, 10, 15, 25, 50, np.inf],
                         lambda x: "∞" if np.isinf(x) else f"{x:g}"), ""]

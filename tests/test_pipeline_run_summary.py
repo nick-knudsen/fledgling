@@ -42,6 +42,7 @@ def test_summaries_of_a_run(pipeline_env, tmp_path):  # noqa: F811
     run.mkdir(parents=True)
     shutil.copy(paths["COMBINED_NEW"], run / "combined_new.duckdb")
     (run / "pipeline.log").write_text(LOG, encoding="utf-8")
+    shutil.copytree(paths["SYNTHETIC_DIR"], run / "synthetic")
 
     runs = prs.find_runs(tmp_path / "test-runs")
     assert list(runs) == ["US-VT"]
@@ -68,6 +69,15 @@ def test_summaries_of_a_run(pipeline_env, tmp_path):  # noqa: F811
     owl = near.set_index("common_name").loc["Snowy Owl"]
     assert owl["years_present"] == 2 and len(owl["years"].split(", ")) == 2
     assert prs.mask_years(0b101, 2026) == [2026, 2024]
+
+    naming = prs.synthetic_naming(run)
+    assert naming is not None
+    split = dict(zip(naming["split"]["named by"], naming["split"]["clusters"], strict=True))
+    # Gore Road's observers mostly typed the same name; Lake path is named too.
+    assert split["typed names agree"] >= 1
+    assert sum(split.values()) == int(s["hotspots"].iloc[0]["synthetic"])
+    assert "Gore" in " ".join(naming["agreed_examples"]["top_name"].dropna())
+    assert list(naming["rule_grid"]["min observers"]) == [2, 3, 4, 5]
 
     table = prs.compare(runs)
     assert table.loc["run minutes", "US-VT"] == 15.0

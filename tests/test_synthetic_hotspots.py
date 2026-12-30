@@ -95,3 +95,20 @@ def test_nearest_hotspot_stays_in_the_tile():
     out = syn.nearest_hotspots(clusters, hotspots)
     assert out["nearest_hotspot"].tolist() == ["Near", "Far"]
     assert out["nearest_km"].round(2).tolist() == [0.11, 55.6]
+
+
+def test_naming_summary_splits_typed_and_nominatim():
+    clusters = pd.DataFrame({
+        "locality_id": [-1, -2, -3, -4], "county": ["A"] * 4, "action": ["keep"] * 3 + ["merge"],
+        "n_observers": [6, 10, 5, 8], "n_checklists": [40, 30, 20, 10],
+        "top_name": ["Gore Rd", "Pond", None, "Elsewhere"],
+        "top_name_observers": [4, 3, 0, 8],
+    })
+    out = syn.naming_summary(clusters, syn.SyntheticConfig())
+    split = dict(zip(out["split"]["named by"], out["split"]["clusters"], strict=True))
+    # Gore Rd: 4 of 6 agree. Pond: 3 of 10 is under 40%. -3 has no typed name. -4 is merged.
+    assert split == {"typed names agree": 1, "needs Nominatim: no typed name": 1,
+                     "needs Nominatim: typed names disagree": 1}
+    grid = out["rule_grid"].set_index("min observers")
+    assert grid.loc[3, "share 0.3"] == 2  # a looser share names Pond too
+    assert list(out["nominatim_examples"]["locality_id"]) == [-2, -3]

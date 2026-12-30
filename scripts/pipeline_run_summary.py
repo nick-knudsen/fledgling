@@ -14,11 +14,14 @@ Everything here reads those files only.
 """
 
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 
 import duckdb
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 DEFAULT_ROOT = Path("data/test-runs")
 LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ (\w+) ?(.*)$")
@@ -250,6 +253,25 @@ def boundary_species(db: Path, region_code: str, window_years: int = 10,
         df["years"] = [", ".join(map(str, mask_years(m, latest))) for m in df["year_mask"]]
     df["frequency_pct"] = (100 * df["detections"] / df["checklists"]).round(3)
     return df.drop(columns=["year_mask"])
+
+
+def synthetic_naming(run: Path) -> dict[str, pd.DataFrame] | None:
+    """How the run's synthetic hotspots were (or would be) named: typed names
+    that agree, or Nominatim. None when the run kept no synthetic stage output,
+    or it was built before the naming columns."""
+    import synthetic_hotspots as syn  # the repo root, added to sys.path above
+
+    path = run / "synthetic" / "clusters.parquet"
+    if not path.exists():
+        return None
+    con = duckdb.connect()
+    try:
+        clusters = con.execute(f"SELECT * FROM read_parquet('{path}')").fetchdf()
+    finally:
+        con.close()
+    if "top_name_observers" not in clusters:
+        return None
+    return syn.naming_summary(clusters, syn.SyntheticConfig())
 
 
 def species_in(db: Path, region_code: str) -> list[str]:

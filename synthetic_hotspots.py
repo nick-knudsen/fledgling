@@ -228,12 +228,11 @@ def normalize_name(name: str | None) -> str | None:
     return key or None
 
 
-def agreed_name(names: Iterable[str | None], observers: Iterable[Iterable[int]],
-                total_observers: int, config: SyntheticConfig) -> str | None:
-    """The typed name enough of a cluster's observers agree on, or None.
-
-    names[i] is the name of a member location and observers[i] its observers.
-    """
+def name_votes(names: Iterable[str | None], observers: Iterable[Iterable[int]]
+               ) -> tuple[str | None, int]:
+    """The typed name the most observers used (after normalizing), in its
+    commonest spelling, and how many observers used it. (None, 0) when no
+    member location has a usable typed name."""
     by_key: dict[str, set[int]] = {}
     spellings: dict[str, Counter] = {}
     for name, obs in zip(names, observers, strict=True):
@@ -244,11 +243,63 @@ def agreed_name(names: Iterable[str | None], observers: Iterable[Iterable[int]],
         by_key.setdefault(key, set()).update(obs_set)
         spellings.setdefault(key, Counter())[clean_name(name)] += max(1, len(obs_set))
     if not by_key:
-        return None
+        return None, 0
     key, obs = max(by_key.items(), key=lambda kv: (len(kv[1]), kv[0]))
-    if len(obs) < config.name_min_observers or len(obs) < config.name_min_share * total_observers:
-        return None
-    return spellings[key].most_common(1)[0][0]
+    return spellings[key].most_common(1)[0][0], len(obs)
+
+
+def name_is_agreed(top_observers: int, total_observers: int, config: SyntheticConfig) -> bool:
+    """The naming rule: at least name_min_observers observers, and at least
+    name_min_share of the cluster's observers, typed the same name."""
+    return (top_observers >= config.name_min_observers
+            and top_observers >= config.name_min_share * total_observers)
+
+
+def agreed_name(names: Iterable[str | None], observers: Iterable[Iterable[int]],
+                total_observers: int, config: SyntheticConfig) -> str | None:
+    """The typed name enough of a cluster's observers agree on, or None.
+
+    names[i] is the name of a member location and observers[i] its observers.
+    """
+    name, top = name_votes(names, observers)
+    return name if name is not None and name_is_agreed(top, total_observers, config) else None
+
+
+def naming_summary(clusters: pd.DataFrame, config: SyntheticConfig) -> dict[str, pd.DataFrame]:
+    """How the clusters that become synthetic hotspots get their names: from
+    the typed names of their personal locations, or from the geocoder
+    (Nominatim) because those don't agree. Also how a looser or stricter rule
+    would change the split, and examples of each. Needs the top_name and
+    top_name_observers columns; calls no geocoder."""
+    kept = clusters[clusters["action"] == "keep"] if "action" in clusters else clusters
+    top = kept["top_name_observers"].fillna(0).astype(int)
+    total = kept["n_observers"].astype(int)
+    agreed = [name_is_agreed(t, n, config) for t, n in zip(top, total, strict=True)]
+    kept = kept.assign(agreed=agreed, top_share=(top / total).round(2))
+    split = pd.DataFrame([
+        {"named by": "typed names agree", "clusters": int(kept["agreed"].sum())},
+        {"named by": "needs Nominatim: no typed name", "clusters":
+            int((~kept["agreed"] & kept["top_name"].isna()).sum())},
+        {"named by": "needs Nominatim: typed names disagree", "clusters":
+            int((~kept["agreed"] & kept["top_name"].notna()).sum())},
+    ])
+    grid = []
+    for min_obs in (2, 3, 4, 5):
+        row: dict[str, object] = {"min observers": min_obs}
+        for share in (0.3, 0.4, 0.5, 0.6):
+            rule = SyntheticConfig(name_min_observers=min_obs, name_min_share=share)
+            row[f"share {share}"] = sum(name_is_agreed(t, n, rule)
+                                        for t, n in zip(top, total, strict=True))
+        grid.append(row)
+    show = ["locality_id", "county", "n_observers", "n_checklists", "top_name",
+            "top_name_observers", "top_share"]
+    busiest = kept.sort_values("n_checklists", ascending=False)
+    return {
+        "split": split,
+        "rule_grid": pd.DataFrame(grid),
+        "agreed_examples": busiest[busiest["agreed"]][show].head(10),
+        "nominatim_examples": busiest[~busiest["agreed"]][show].head(10),
+    }
 
 
 def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
@@ -275,6 +326,10 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
         "radius_km": float(np.quantile(dist, 0.9)),
         "typed_name": agreed_name(members["locality"], members["observers"], len(observers),
                                   config),
+        # The best candidate even when it falls short of the rule, so the EDA
+        # can show how many clusters a looser rule would name.
+        **dict(zip(("top_name", "top_name_observers"),
+                   name_votes(members["locality"], members["observers"]), strict=True)),
     }
 
 
@@ -449,7 +504,8 @@ def find_clusters(con, config: SyntheticConfig) -> tuple[pd.DataFrame, pd.DataFr
             pool.shutdown()
     clusters = pd.DataFrame(summaries, columns=[
         "locality_id", "latitude", "longitude", "tile", "country", "state", "county",
-        "n_locations", "n_observers", "n_checklists", "radius_km", "typed_name"])
+        "n_locations", "n_observers", "n_checklists", "radius_km", "typed_name", "top_name",
+        "top_name_observers"])
     members = pd.DataFrame(member_rows, columns=["cluster_id", "member_locality_id"])
     return clusters, members
 

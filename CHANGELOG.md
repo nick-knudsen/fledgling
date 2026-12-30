@@ -51,7 +51,8 @@ Entries from before 1.0.0 are grouped by date only.
   `scripts/hotspot_access_names_eda.py` count how hotspot names say restricted access, general area or stakeout, in any
   language, to settle those flags' patterns.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and
-  `notebooks/pipeline_test_runs.py` (Marimo) compares the Vermont and Massachusetts test runs.
+  `notebooks/pipeline_test_runs.py` (Marimo) compares the Vermont and Massachusetts test runs. It also counts how many synthetic
+  hotspots get a name from their personal locations' typed names and how many would need Nominatim.
 
 ## 1.4.2 - 2026-12-30
 
