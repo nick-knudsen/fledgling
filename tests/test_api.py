@@ -412,7 +412,7 @@ def test_optimize_offset_continues_the_same_ranking(client):
 
 
 def test_optimize_lowers_k_to_the_limit(client, monkeypatch):
-    seen = {}
+    seen: dict[str, int] = {}
     real = api.optimize_hotspots
 
     def spy(*args, **kwargs):
@@ -426,7 +426,7 @@ def test_optimize_lowers_k_to_the_limit(client, monkeypatch):
 
 
 def test_optimize_past_the_offset_limit_is_an_empty_last_page(client, monkeypatch):
-    seen = {}
+    seen: dict[str, int] = {}
     real = api.optimize_hotspots
 
     def spy(*args, **kwargs):
