@@ -7,6 +7,13 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Changed
+- The "Avg targets per hotspot" card under search results is gone. A species search now shows how many of your
+  target species turned up, such as "3 of 5", and other searches keep their count of potential targets or lifers,
+  which now updates when you load more hotspots.
+
 ## 1.4.1 - 2026-12-29
 
 ### Changed
