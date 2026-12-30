@@ -140,11 +140,13 @@ Eurasia, Africa, Australasia, South Polar, Middle East and Western Palearctic. O
 and `WPAL`, since eBird's own ("na", "sa", "af") are two letters and clash with Namibia, Saudi
 Arabia and Afghanistan. Where eBird splits a country, the rows name states: Russia east of the
 Urals is Asia, Turkey west of the Bosporus and West Kazakhstan and Atyrau are Europe, Port Said and
-the Sinai are Asia, Socotra and the Canary Islands are Africa, Papua and Maluku are Australasia,
-and the Western Palearctic takes the northern states of Mauritania, Mali, Niger, Chad and Saudi
-Arabia. The glossary doesn't list those states, Middle East's countries, or which side Cyprus is on,
-so those rows are best guesses to check against eBird's Explore page. With `subnational1.csv`
-loaded, members it doesn't list are logged, since eBird spells some state codes its own way.
+the Sinai are Asia, the Canary Islands are Africa, Papua (`ID-IJ`) is Australasia and Maluku
+(`ID-MA`) is both Australasia and Asia, as the glossary has it, and the Western Palearctic takes the
+northern states of Mauritania, Mali, Niger, Chad (`TD-BET`) and Saudi Arabia. eBird has no code of
+its own for Socotra, so all of Yemen is Asia. The glossary doesn't list the Western Palearctic's
+states or which side Cyprus is on, so those rows are best guesses; the Middle East's 17 countries
+were checked against eBird Explore (Nick, Dec 30). Every member code was checked against eBird's
+`subnational1.csv` on Dec 30, and with that file loaded, members it doesn't list are logged.
 
 An included region with an excluded part is replaced by its children, so Lower 48 becomes 49
 states (DC included) and members never overlap. A country whose excluded parts have no known

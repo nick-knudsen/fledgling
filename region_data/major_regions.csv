@@ -162,12 +162,9 @@ EUR,Europe,UA,false
 EUR,Europe,GB,false
 EUR,Europe,VA,false
 EUR,Europe,SJ,false
-EUR,Europe,AX,false
 EUR,Europe,RU,false
 EUR,Europe,KZ-ZAP,false
 EUR,Europe,KZ-ATY,false
-EUR,Europe,KZ-27,false
-EUR,Europe,KZ-23,false
 EUR,Europe,TR-22,false
 EUR,Europe,TR-39,false
 EUR,Europe,TR-59,false
@@ -190,7 +187,7 @@ EUR,Europe,RU-TOM,true
 EUR,Europe,RU-TY,true
 EUR,Europe,RU-KK,true
 EUR,Europe,RU-BU,true
-EUR,Europe,RU-ZAB,true
+EUR,Europe,RU-CHI,true
 EUR,Europe,RU-AMU,true
 EUR,Europe,RU-CHU,true
 EUR,Europe,RU-YEV,true
@@ -266,7 +263,7 @@ ASIA,Asia,RU-TOM,false
 ASIA,Asia,RU-TY,false
 ASIA,Asia,RU-KK,false
 ASIA,Asia,RU-BU,false
-ASIA,Asia,RU-ZAB,false
+ASIA,Asia,RU-CHI,false
 ASIA,Asia,RU-AMU,false
 ASIA,Asia,RU-CHU,false
 ASIA,Asia,RU-YEV,false
@@ -281,26 +278,17 @@ ASIA,Asia,EG-SIN,false
 ASIA,Asia,EG-JS,false
 ASIA,Asia,KZ-ZAP,true
 ASIA,Asia,KZ-ATY,true
-ASIA,Asia,KZ-27,true
-ASIA,Asia,KZ-23,true
 ASIA,Asia,TR-22,true
 ASIA,Asia,TR-39,true
 ASIA,Asia,TR-59,true
 ASIA,Asia,TR-34,true
-ASIA,Asia,YE-SU,true
-ASIA,Asia,ID-PA,true
-ASIA,Asia,ID-PB,true
-ASIA,Asia,ID-PD,true
-ASIA,Asia,ID-PE,true
-ASIA,Asia,ID-PS,true
-ASIA,Asia,ID-PT,true
+ASIA,Asia,ID-IJ,true
 EURASIA,Eurasia,AD,false
 EURASIA,Eurasia,AE,false
 EURASIA,Eurasia,AF,false
 EURASIA,Eurasia,AL,false
 EURASIA,Eurasia,AM,false
 EURASIA,Eurasia,AT,false
-EURASIA,Eurasia,AX,false
 EURASIA,Eurasia,AZ,false
 EURASIA,Eurasia,BA,false
 EURASIA,Eurasia,BD,false
@@ -400,13 +388,7 @@ EURASIA,Eurasia,EG-PTS,false
 EURASIA,Eurasia,EG-SIN,false
 EURASIA,Eurasia,EG-JS,false
 EURASIA,Eurasia,ES-CN,true
-EURASIA,Eurasia,YE-SU,true
-EURASIA,Eurasia,ID-PA,true
-EURASIA,Eurasia,ID-PB,true
-EURASIA,Eurasia,ID-PD,true
-EURASIA,Eurasia,ID-PE,true
-EURASIA,Eurasia,ID-PS,true
-EURASIA,Eurasia,ID-PT,true
+EURASIA,Eurasia,ID-IJ,true
 AFR,Africa,DZ,false
 AFR,Africa,AO,false
 AFR,Africa,BJ,false
@@ -459,7 +441,6 @@ AFR,Africa,EH,false
 AFR,Africa,ZM,false
 AFR,Africa,ZW,false
 AFR,Africa,ES-CN,false
-AFR,Africa,YE-SU,false
 AFR,Africa,EG-PTS,true
 AFR,Africa,EG-SIN,true
 AFR,Africa,EG-JS,true
@@ -470,14 +451,8 @@ AUSL,Australasia,SB,false
 AUSL,Australasia,VU,false
 AUSL,Australasia,NC,false
 AUSL,Australasia,PG,false
-AUSL,Australasia,ID-PA,false
-AUSL,Australasia,ID-PB,false
-AUSL,Australasia,ID-PD,false
-AUSL,Australasia,ID-PE,false
-AUSL,Australasia,ID-PS,false
-AUSL,Australasia,ID-PT,false
+AUSL,Australasia,ID-IJ,false
 AUSL,Australasia,ID-MA,false
-AUSL,Australasia,ID-MU,false
 SPOLAR,South Polar,AQ,false
 SPOLAR,South Polar,BV,false
 SPOLAR,South Polar,GS,false
@@ -550,12 +525,9 @@ WPAL,Western Palearctic,UA,false
 WPAL,Western Palearctic,GB,false
 WPAL,Western Palearctic,VA,false
 WPAL,Western Palearctic,SJ,false
-WPAL,Western Palearctic,AX,false
 WPAL,Western Palearctic,RU,false
 WPAL,Western Palearctic,KZ-ZAP,false
 WPAL,Western Palearctic,KZ-ATY,false
-WPAL,Western Palearctic,KZ-27,false
-WPAL,Western Palearctic,KZ-23,false
 WPAL,Western Palearctic,CV,false
 WPAL,Western Palearctic,EH,false
 WPAL,Western Palearctic,MA,false
@@ -581,10 +553,7 @@ WPAL,Western Palearctic,MR-12,false
 WPAL,Western Palearctic,ML-6,false
 WPAL,Western Palearctic,ML-8,false
 WPAL,Western Palearctic,NE-1,false
-WPAL,Western Palearctic,TD-BO,false
-WPAL,Western Palearctic,TD-EE,false
-WPAL,Western Palearctic,TD-EO,false
-WPAL,Western Palearctic,TD-TI,false
+WPAL,Western Palearctic,TD-BET,false
 WPAL,Western Palearctic,SA-07,false
 WPAL,Western Palearctic,SA-08,false
 WPAL,Western Palearctic,SA-12,false
@@ -605,7 +574,7 @@ WPAL,Western Palearctic,RU-TOM,true
 WPAL,Western Palearctic,RU-TY,true
 WPAL,Western Palearctic,RU-KK,true
 WPAL,Western Palearctic,RU-BU,true
-WPAL,Western Palearctic,RU-ZAB,true
+WPAL,Western Palearctic,RU-CHI,true
 WPAL,Western Palearctic,RU-AMU,true
 WPAL,Western Palearctic,RU-CHU,true
 WPAL,Western Palearctic,RU-YEV,true
