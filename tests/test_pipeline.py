@@ -350,11 +350,16 @@ def test_region_tables_match_reference(pipeline_env, max_rows):
     con.close()
 
     # Major regions are the sums of their members: Lower 48 is the US minus
-    # Alaska and Hawaii (here VT and NH), the ABA Area the US and Canada.
-    assert members == [("ABA", "CA", "country"), ("ABA", "PM", "country"),
-                       ("ABA", "US", "country"), ("L48", "US-NH", "subnational1"),
-                       ("L48", "US-VT", "subnational1")]
-    for major, parts in [("L48", ["US-VT", "US-NH"]), ("ABA", ["US", "CA"])]:
+    # Alaska and Hawaii (here VT and NH), the ABA Area the US, Canada, St.
+    # Pierre et Miquelon and Midway.
+    by_major = defaultdict(list)
+    for major, code, _level in members:
+        by_major[major].append(code)
+    assert by_major["L48"] == ["US-NH", "US-VT"]
+    assert by_major["ABA"] == ["CA", "PM", "UM-71", "US"]
+    assert by_major["ABAC"] == ["CA", "PM", "US-NH", "US-VT"]  # no Hawaii
+    assert ("US", "country") in [(c, lv) for m, c, lv in members if m == "AOU"]
+    for major, parts in by_major.items():
         for key in {(w, week) for code, w, week in expected_n if code in parts}:
             expected_n[(major, *key)] = sum(expected_n.get((p, *key), 0) for p in parts)
         for kkey in {(w, week, sp) for code, w, week, sp in expected_k if code in parts}:
@@ -380,13 +385,17 @@ def test_region_years_present_match_reference(pipeline_env, max_rows):
     # Partial rows from subdivided countries must OR back to the same years.
     paths, world, rows = pipeline_env
     _run(paths, world, max_rows)
+    major_parts: dict[str, set[str]] = defaultdict(set)
+    with duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True) as con:
+        for major, code in con.execute(
+                "SELECT major_code, member_code FROM major_region_members").fetchall():
+            major_parts[major].add(code)
     region_years = defaultdict(set)
     species_years = defaultdict(set)
     for r, _, _ in _kept_observations(rows, False):
         day = date.fromisoformat(r["OBSERVATION DATE"])
         codes = [r["COUNTRY CODE"], r["STATE CODE"], r["COUNTY CODE"]]
-        majors = [m for m, parts in (("L48", {"US-VT", "US-NH"}), ("ABA", {"US", "CA"}))
-                  if parts & set(codes)]
+        majors = [m for m, parts in major_parts.items() if parts & set(codes)]
         for w in WINDOW_FIRST_YEAR:
             if not _in_window(day, w):
                 continue

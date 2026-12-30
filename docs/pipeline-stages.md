@@ -133,8 +133,22 @@ ABA,ABA Area,CA,false
 ABA,ABA Area,PM,false
 ```
 
+The file also holds eBird's listing regions, as its glossary defines them (Dec 30, Nick): ABA Area
+(with Midway), ABA Continental (no Hawaii), AOU Area, North America, South America, Europe, Asia,
+Eurasia, Africa, Australasia, South Polar, Middle East and Western Palearctic. Our codes are
+`ABA`, `ABAC`, `AOU`, `NAM`, `SAM`, `EUR`, `ASIA`, `EURASIA`, `AFR`, `AUSL`, `SPOLAR`, `MIDEAST`
+and `WPAL`, since eBird's own ("na", "sa", "af") are two letters and clash with Namibia, Saudi
+Arabia and Afghanistan. Where eBird splits a country, the rows name states: Russia east of the
+Urals is Asia, Turkey west of the Bosporus and West Kazakhstan and Atyrau are Europe, Port Said and
+the Sinai are Asia, Socotra and the Canary Islands are Africa, Papua and Maluku are Australasia,
+and the Western Palearctic takes the northern states of Mauritania, Mali, Niger, Chad and Saudi
+Arabia. The glossary doesn't list those states, Middle East's countries, or which side Cyprus is on,
+so those rows are best guesses to check against eBird's Explore page. With `subnational1.csv`
+loaded, members it doesn't list are logged, since eBird spells some state codes its own way.
+
 An included region with an excluded part is replaced by its children, so Lower 48 becomes 49
-states (DC included) and members never overlap. Major codes can't look like eBird codes (two
+states (DC included) and members never overlap. A country whose excluded parts have no known
+subregions (no data and no `subnational1.csv`) is left out with a warning. Major codes can't look like eBird codes (two
 letters, or a dash). Each major region also gets rows in `region_checklists` and
 `region_detections`, keyed by its code: the sums of its members' rows, which is exact because a
 checklist is in exactly one country and state, so they can be queried like any other region.

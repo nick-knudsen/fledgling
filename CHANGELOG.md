@@ -43,8 +43,11 @@ Entries from before 1.0.0 are grouped by date only.
   more specific one), matched from hotspot names in a stage of their own
   (`--hotspots-only` reruns it in seconds).
 - A `regions` table built from the eBird data and `subnational1.csv` (which `/api/region-names` now reads), with
-  years of data per region; major regions of our own (Lower 48, ABA Area) in `major_regions` and
-  `major_region_members`, defined in `region_data/major_regions.csv`, with frequency rows summed from their members.
+  years of data per region; major regions above countries in `major_regions` and `major_region_members` (Lower 48,
+  ABA Area, ABA Continental, AOU Area, North America, South America, Europe, Asia, Eurasia, Africa, Australasia,
+  South Polar, Middle East, Western Palearctic, following eBird's listing regions), defined in
+  `region_data/major_regions.csv`, with frequency rows summed from their members. A member eBird's region list
+  doesn't know is logged.
 - Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).
 - `hotspots.first_year` and `last_year`, for showing how much data is behind a number.
 - `region_years` and `region_species_years` count the distinct years with data per region and species and

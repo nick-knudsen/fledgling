@@ -20,7 +20,11 @@ Sources, merged in this order:
 
    A major region is the regions it includes minus the ones it excludes, so
    Lower 48 is the US minus Alaska and Hawaii, and the ABA Area is the US,
-   Canada and St. Pierre et Miquelon. Add a region by adding rows.
+   Canada, St. Pierre et Miquelon and Midway. Add a region by adding rows.
+   The regions follow eBird's listing regions (ABA Area, ABA Continental, AOU
+   Area, the continents, Eurasia, Middle East, Western Palearctic), as its
+   glossary defines them; codes are our own, since eBird's ("na", "sa", ...)
+   are two letters and would clash with country codes.
 
 Outputs, in the serving database:
 
@@ -86,8 +90,11 @@ def resolve_members(definitions: list[tuple[str, str, str, bool]],
             if any(e.startswith(code + "-") for e in exclude):
                 kids = children.get(code, [])
                 if not kids:
-                    raise ValueError(f"{major}: can't exclude part of {code}, "
-                                     "which has no known subregions")
+                    # Neither the data nor subnational1.csv lists its states, so
+                    # this build has no data for it either: leave it out.
+                    log.warning(f"  {major}: left out {code}, whose excluded parts have "
+                                "no known subregions to split it by")
+                    continue
                 stack.extend(reversed(kids))
             else:
                 members.append(code)
@@ -147,6 +154,14 @@ def build_regions(con, subnational1_csv: str | Path | None = None,
         children.setdefault(parent, []).append(code)
     members = resolve_members(definitions, children)
     names = {code: name for code, name, *_ in definitions}
+    if listed:
+        # With eBird's full list loaded, a member it doesn't know is a typo or
+        # a code eBird spells differently; it would quietly add no data.
+        known = {r[0] for r in con.execute("SELECT region_code FROM _base").fetchall()}
+        unknown = sorted({c for codes in members.values() for c in codes} - known)
+        if unknown:
+            log.warning(f"  Major region members not in eBird's region list: "
+                        f"{', '.join(unknown)}")
 
     con.execute("CREATE OR REPLACE TABLE regions AS SELECT * FROM _base ORDER BY region_code")
     con.execute("CREATE OR REPLACE TABLE major_regions (major_code VARCHAR, name VARCHAR)")

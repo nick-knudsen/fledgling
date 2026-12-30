@@ -5,3 +5,613 @@ L48,Lower 48,US-HI,true
 ABA,ABA Area,US,false
 ABA,ABA Area,CA,false
 ABA,ABA Area,PM,false
+ABA,ABA Area,UM-71,false
+ABAC,ABA Continental,US,false
+ABAC,ABA Continental,CA,false
+ABAC,ABA Continental,PM,false
+ABAC,ABA Continental,US-HI,true
+AOU,AOU Area,US,false
+AOU,AOU Area,CA,false
+AOU,AOU Area,PM,false
+AOU,AOU Area,MX,false
+AOU,AOU Area,BZ,false
+AOU,AOU Area,GT,false
+AOU,AOU Area,HN,false
+AOU,AOU Area,SV,false
+AOU,AOU Area,NI,false
+AOU,AOU Area,CR,false
+AOU,AOU Area,PA,false
+AOU,AOU Area,BS,false
+AOU,AOU Area,TC,false
+AOU,AOU Area,CU,false
+AOU,AOU Area,KY,false
+AOU,AOU Area,JM,false
+AOU,AOU Area,HT,false
+AOU,AOU Area,DO,false
+AOU,AOU Area,PR,false
+AOU,AOU Area,VI,false
+AOU,AOU Area,VG,false
+AOU,AOU Area,AI,false
+AOU,AOU Area,MF,false
+AOU,AOU Area,SX,false
+AOU,AOU Area,BL,false
+AOU,AOU Area,AG,false
+AOU,AOU Area,KN,false
+AOU,AOU Area,MS,false
+AOU,AOU Area,GP,false
+AOU,AOU Area,DM,false
+AOU,AOU Area,MQ,false
+AOU,AOU Area,LC,false
+AOU,AOU Area,VC,false
+AOU,AOU Area,BB,false
+AOU,AOU Area,GD,false
+AOU,AOU Area,BQ-SA,false
+AOU,AOU Area,BQ-SE,false
+AOU,AOU Area,UM-71,false
+AOU,AOU Area,UM-67,false
+AOU,AOU Area,BM,false
+AOU,AOU Area,CP,false
+AOU,AOU Area,CO-SAP,false
+NAM,North America,US,false
+NAM,North America,CA,false
+NAM,North America,PM,false
+NAM,North America,GL,false
+NAM,North America,MX,false
+NAM,North America,BZ,false
+NAM,North America,GT,false
+NAM,North America,HN,false
+NAM,North America,SV,false
+NAM,North America,NI,false
+NAM,North America,CR,false
+NAM,North America,PA,false
+NAM,North America,BS,false
+NAM,North America,TC,false
+NAM,North America,CU,false
+NAM,North America,KY,false
+NAM,North America,JM,false
+NAM,North America,HT,false
+NAM,North America,DO,false
+NAM,North America,PR,false
+NAM,North America,VI,false
+NAM,North America,VG,false
+NAM,North America,AI,false
+NAM,North America,MF,false
+NAM,North America,SX,false
+NAM,North America,BL,false
+NAM,North America,AG,false
+NAM,North America,KN,false
+NAM,North America,MS,false
+NAM,North America,GP,false
+NAM,North America,DM,false
+NAM,North America,MQ,false
+NAM,North America,LC,false
+NAM,North America,VC,false
+NAM,North America,BB,false
+NAM,North America,GD,false
+NAM,North America,BQ-SA,false
+NAM,North America,BQ-SE,false
+NAM,North America,CO-SAP,false
+NAM,North America,US-HI,true
+SAM,South America,AR,false
+SAM,South America,BO,false
+SAM,South America,BR,false
+SAM,South America,CL,false
+SAM,South America,CO,false
+SAM,South America,EC,false
+SAM,South America,GY,false
+SAM,South America,PY,false
+SAM,South America,PE,false
+SAM,South America,SR,false
+SAM,South America,UY,false
+SAM,South America,VE,false
+SAM,South America,GF,false
+SAM,South America,TT,false
+SAM,South America,AW,false
+SAM,South America,CW,false
+SAM,South America,BQ-BO,false
+SAM,South America,CO-SAP,true
+SAM,South America,EC-W,true
+EUR,Europe,AL,false
+EUR,Europe,AD,false
+EUR,Europe,AT,false
+EUR,Europe,BY,false
+EUR,Europe,BE,false
+EUR,Europe,BA,false
+EUR,Europe,BG,false
+EUR,Europe,HR,false
+EUR,Europe,CY,false
+EUR,Europe,CZ,false
+EUR,Europe,DK,false
+EUR,Europe,EE,false
+EUR,Europe,FO,false
+EUR,Europe,FI,false
+EUR,Europe,FR,false
+EUR,Europe,DE,false
+EUR,Europe,GI,false
+EUR,Europe,GR,false
+EUR,Europe,GG,false
+EUR,Europe,HU,false
+EUR,Europe,IS,false
+EUR,Europe,IE,false
+EUR,Europe,IM,false
+EUR,Europe,IT,false
+EUR,Europe,JE,false
+EUR,Europe,XK,false
+EUR,Europe,LV,false
+EUR,Europe,LI,false
+EUR,Europe,LT,false
+EUR,Europe,LU,false
+EUR,Europe,MT,false
+EUR,Europe,MD,false
+EUR,Europe,MC,false
+EUR,Europe,ME,false
+EUR,Europe,NL,false
+EUR,Europe,MK,false
+EUR,Europe,NO,false
+EUR,Europe,PL,false
+EUR,Europe,PT,false
+EUR,Europe,RO,false
+EUR,Europe,SM,false
+EUR,Europe,RS,false
+EUR,Europe,SK,false
+EUR,Europe,SI,false
+EUR,Europe,ES,false
+EUR,Europe,SE,false
+EUR,Europe,CH,false
+EUR,Europe,UA,false
+EUR,Europe,GB,false
+EUR,Europe,VA,false
+EUR,Europe,SJ,false
+EUR,Europe,AX,false
+EUR,Europe,RU,false
+EUR,Europe,KZ-ZAP,false
+EUR,Europe,KZ-ATY,false
+EUR,Europe,KZ-27,false
+EUR,Europe,KZ-23,false
+EUR,Europe,TR-22,false
+EUR,Europe,TR-39,false
+EUR,Europe,TR-59,false
+EUR,Europe,TR-34,false
+EUR,Europe,ES-CN,true
+EUR,Europe,RU-SVE,true
+EUR,Europe,RU-CHE,true
+EUR,Europe,RU-KGN,true
+EUR,Europe,RU-TYU,true
+EUR,Europe,RU-KHM,true
+EUR,Europe,RU-YAN,true
+EUR,Europe,RU-ALT,true
+EUR,Europe,RU-AL,true
+EUR,Europe,RU-IRK,true
+EUR,Europe,RU-KEM,true
+EUR,Europe,RU-KYA,true
+EUR,Europe,RU-NVS,true
+EUR,Europe,RU-OMS,true
+EUR,Europe,RU-TOM,true
+EUR,Europe,RU-TY,true
+EUR,Europe,RU-KK,true
+EUR,Europe,RU-BU,true
+EUR,Europe,RU-ZAB,true
+EUR,Europe,RU-AMU,true
+EUR,Europe,RU-CHU,true
+EUR,Europe,RU-YEV,true
+EUR,Europe,RU-KAM,true
+EUR,Europe,RU-KHA,true
+EUR,Europe,RU-MAG,true
+EUR,Europe,RU-PRI,true
+EUR,Europe,RU-SA,true
+EUR,Europe,RU-SAK,true
+ASIA,Asia,AF,false
+ASIA,Asia,AM,false
+ASIA,Asia,AZ,false
+ASIA,Asia,BH,false
+ASIA,Asia,BD,false
+ASIA,Asia,BT,false
+ASIA,Asia,BN,false
+ASIA,Asia,KH,false
+ASIA,Asia,CN,false
+ASIA,Asia,GE,false
+ASIA,Asia,HK,false
+ASIA,Asia,IN,false
+ASIA,Asia,ID,false
+ASIA,Asia,IR,false
+ASIA,Asia,IQ,false
+ASIA,Asia,IL,false
+ASIA,Asia,JP,false
+ASIA,Asia,JO,false
+ASIA,Asia,KZ,false
+ASIA,Asia,KW,false
+ASIA,Asia,KG,false
+ASIA,Asia,LA,false
+ASIA,Asia,LB,false
+ASIA,Asia,MO,false
+ASIA,Asia,MY,false
+ASIA,Asia,MN,false
+ASIA,Asia,MM,false
+ASIA,Asia,NP,false
+ASIA,Asia,KP,false
+ASIA,Asia,KR,false
+ASIA,Asia,OM,false
+ASIA,Asia,PK,false
+ASIA,Asia,PS,false
+ASIA,Asia,PH,false
+ASIA,Asia,QA,false
+ASIA,Asia,SA,false
+ASIA,Asia,SG,false
+ASIA,Asia,LK,false
+ASIA,Asia,SY,false
+ASIA,Asia,TW,false
+ASIA,Asia,TJ,false
+ASIA,Asia,TH,false
+ASIA,Asia,TL,false
+ASIA,Asia,TR,false
+ASIA,Asia,TM,false
+ASIA,Asia,AE,false
+ASIA,Asia,UZ,false
+ASIA,Asia,VN,false
+ASIA,Asia,YE,false
+ASIA,Asia,RU-SVE,false
+ASIA,Asia,RU-CHE,false
+ASIA,Asia,RU-KGN,false
+ASIA,Asia,RU-TYU,false
+ASIA,Asia,RU-KHM,false
+ASIA,Asia,RU-YAN,false
+ASIA,Asia,RU-ALT,false
+ASIA,Asia,RU-AL,false
+ASIA,Asia,RU-IRK,false
+ASIA,Asia,RU-KEM,false
+ASIA,Asia,RU-KYA,false
+ASIA,Asia,RU-NVS,false
+ASIA,Asia,RU-OMS,false
+ASIA,Asia,RU-TOM,false
+ASIA,Asia,RU-TY,false
+ASIA,Asia,RU-KK,false
+ASIA,Asia,RU-BU,false
+ASIA,Asia,RU-ZAB,false
+ASIA,Asia,RU-AMU,false
+ASIA,Asia,RU-CHU,false
+ASIA,Asia,RU-YEV,false
+ASIA,Asia,RU-KAM,false
+ASIA,Asia,RU-KHA,false
+ASIA,Asia,RU-MAG,false
+ASIA,Asia,RU-PRI,false
+ASIA,Asia,RU-SA,false
+ASIA,Asia,RU-SAK,false
+ASIA,Asia,EG-PTS,false
+ASIA,Asia,EG-SIN,false
+ASIA,Asia,EG-JS,false
+ASIA,Asia,KZ-ZAP,true
+ASIA,Asia,KZ-ATY,true
+ASIA,Asia,KZ-27,true
+ASIA,Asia,KZ-23,true
+ASIA,Asia,TR-22,true
+ASIA,Asia,TR-39,true
+ASIA,Asia,TR-59,true
+ASIA,Asia,TR-34,true
+ASIA,Asia,YE-SU,true
+ASIA,Asia,ID-PA,true
+ASIA,Asia,ID-PB,true
+ASIA,Asia,ID-PD,true
+ASIA,Asia,ID-PE,true
+ASIA,Asia,ID-PS,true
+ASIA,Asia,ID-PT,true
+EURASIA,Eurasia,AD,false
+EURASIA,Eurasia,AE,false
+EURASIA,Eurasia,AF,false
+EURASIA,Eurasia,AL,false
+EURASIA,Eurasia,AM,false
+EURASIA,Eurasia,AT,false
+EURASIA,Eurasia,AX,false
+EURASIA,Eurasia,AZ,false
+EURASIA,Eurasia,BA,false
+EURASIA,Eurasia,BD,false
+EURASIA,Eurasia,BE,false
+EURASIA,Eurasia,BG,false
+EURASIA,Eurasia,BH,false
+EURASIA,Eurasia,BN,false
+EURASIA,Eurasia,BT,false
+EURASIA,Eurasia,BY,false
+EURASIA,Eurasia,CH,false
+EURASIA,Eurasia,CN,false
+EURASIA,Eurasia,CY,false
+EURASIA,Eurasia,CZ,false
+EURASIA,Eurasia,DE,false
+EURASIA,Eurasia,DK,false
+EURASIA,Eurasia,EE,false
+EURASIA,Eurasia,ES,false
+EURASIA,Eurasia,FI,false
+EURASIA,Eurasia,FO,false
+EURASIA,Eurasia,FR,false
+EURASIA,Eurasia,GB,false
+EURASIA,Eurasia,GE,false
+EURASIA,Eurasia,GG,false
+EURASIA,Eurasia,GI,false
+EURASIA,Eurasia,GR,false
+EURASIA,Eurasia,HK,false
+EURASIA,Eurasia,HR,false
+EURASIA,Eurasia,HU,false
+EURASIA,Eurasia,ID,false
+EURASIA,Eurasia,IE,false
+EURASIA,Eurasia,IL,false
+EURASIA,Eurasia,IM,false
+EURASIA,Eurasia,IN,false
+EURASIA,Eurasia,IQ,false
+EURASIA,Eurasia,IR,false
+EURASIA,Eurasia,IS,false
+EURASIA,Eurasia,IT,false
+EURASIA,Eurasia,JE,false
+EURASIA,Eurasia,JO,false
+EURASIA,Eurasia,JP,false
+EURASIA,Eurasia,KG,false
+EURASIA,Eurasia,KH,false
+EURASIA,Eurasia,KP,false
+EURASIA,Eurasia,KR,false
+EURASIA,Eurasia,KW,false
+EURASIA,Eurasia,KZ,false
+EURASIA,Eurasia,LA,false
+EURASIA,Eurasia,LB,false
+EURASIA,Eurasia,LI,false
+EURASIA,Eurasia,LK,false
+EURASIA,Eurasia,LT,false
+EURASIA,Eurasia,LU,false
+EURASIA,Eurasia,LV,false
+EURASIA,Eurasia,MC,false
+EURASIA,Eurasia,MD,false
+EURASIA,Eurasia,ME,false
+EURASIA,Eurasia,MK,false
+EURASIA,Eurasia,MM,false
+EURASIA,Eurasia,MN,false
+EURASIA,Eurasia,MO,false
+EURASIA,Eurasia,MT,false
+EURASIA,Eurasia,MY,false
+EURASIA,Eurasia,NL,false
+EURASIA,Eurasia,NO,false
+EURASIA,Eurasia,NP,false
+EURASIA,Eurasia,OM,false
+EURASIA,Eurasia,PH,false
+EURASIA,Eurasia,PK,false
+EURASIA,Eurasia,PL,false
+EURASIA,Eurasia,PS,false
+EURASIA,Eurasia,PT,false
+EURASIA,Eurasia,QA,false
+EURASIA,Eurasia,RO,false
+EURASIA,Eurasia,RS,false
+EURASIA,Eurasia,RU,false
+EURASIA,Eurasia,SA,false
+EURASIA,Eurasia,SE,false
+EURASIA,Eurasia,SG,false
+EURASIA,Eurasia,SI,false
+EURASIA,Eurasia,SJ,false
+EURASIA,Eurasia,SK,false
+EURASIA,Eurasia,SM,false
+EURASIA,Eurasia,SY,false
+EURASIA,Eurasia,TH,false
+EURASIA,Eurasia,TJ,false
+EURASIA,Eurasia,TL,false
+EURASIA,Eurasia,TM,false
+EURASIA,Eurasia,TR,false
+EURASIA,Eurasia,TW,false
+EURASIA,Eurasia,UA,false
+EURASIA,Eurasia,UZ,false
+EURASIA,Eurasia,VA,false
+EURASIA,Eurasia,VN,false
+EURASIA,Eurasia,XK,false
+EURASIA,Eurasia,YE,false
+EURASIA,Eurasia,EG-PTS,false
+EURASIA,Eurasia,EG-SIN,false
+EURASIA,Eurasia,EG-JS,false
+EURASIA,Eurasia,ES-CN,true
+EURASIA,Eurasia,YE-SU,true
+EURASIA,Eurasia,ID-PA,true
+EURASIA,Eurasia,ID-PB,true
+EURASIA,Eurasia,ID-PD,true
+EURASIA,Eurasia,ID-PE,true
+EURASIA,Eurasia,ID-PS,true
+EURASIA,Eurasia,ID-PT,true
+AFR,Africa,DZ,false
+AFR,Africa,AO,false
+AFR,Africa,BJ,false
+AFR,Africa,BW,false
+AFR,Africa,BF,false
+AFR,Africa,BI,false
+AFR,Africa,CV,false
+AFR,Africa,CM,false
+AFR,Africa,CF,false
+AFR,Africa,TD,false
+AFR,Africa,CG,false
+AFR,Africa,CD,false
+AFR,Africa,CI,false
+AFR,Africa,DJ,false
+AFR,Africa,EG,false
+AFR,Africa,GQ,false
+AFR,Africa,ER,false
+AFR,Africa,SZ,false
+AFR,Africa,ET,false
+AFR,Africa,GA,false
+AFR,Africa,GM,false
+AFR,Africa,GH,false
+AFR,Africa,GN,false
+AFR,Africa,GW,false
+AFR,Africa,KE,false
+AFR,Africa,LS,false
+AFR,Africa,LR,false
+AFR,Africa,LY,false
+AFR,Africa,MW,false
+AFR,Africa,ML,false
+AFR,Africa,MR,false
+AFR,Africa,MA,false
+AFR,Africa,MZ,false
+AFR,Africa,NA,false
+AFR,Africa,NE,false
+AFR,Africa,NG,false
+AFR,Africa,RW,false
+AFR,Africa,ST,false
+AFR,Africa,SN,false
+AFR,Africa,SL,false
+AFR,Africa,SO,false
+AFR,Africa,ZA,false
+AFR,Africa,SS,false
+AFR,Africa,SD,false
+AFR,Africa,TZ,false
+AFR,Africa,TG,false
+AFR,Africa,TN,false
+AFR,Africa,UG,false
+AFR,Africa,EH,false
+AFR,Africa,ZM,false
+AFR,Africa,ZW,false
+AFR,Africa,ES-CN,false
+AFR,Africa,YE-SU,false
+AFR,Africa,EG-PTS,true
+AFR,Africa,EG-SIN,true
+AFR,Africa,EG-JS,true
+AUSL,Australasia,AU,false
+AUSL,Australasia,NF,false
+AUSL,Australasia,NZ,false
+AUSL,Australasia,SB,false
+AUSL,Australasia,VU,false
+AUSL,Australasia,NC,false
+AUSL,Australasia,PG,false
+AUSL,Australasia,ID-PA,false
+AUSL,Australasia,ID-PB,false
+AUSL,Australasia,ID-PD,false
+AUSL,Australasia,ID-PE,false
+AUSL,Australasia,ID-PS,false
+AUSL,Australasia,ID-PT,false
+AUSL,Australasia,ID-MA,false
+AUSL,Australasia,ID-MU,false
+SPOLAR,South Polar,AQ,false
+SPOLAR,South Polar,BV,false
+SPOLAR,South Polar,GS,false
+SPOLAR,South Polar,HM,false
+MIDEAST,Middle East,BH,false
+MIDEAST,Middle East,CY,false
+MIDEAST,Middle East,EG,false
+MIDEAST,Middle East,IR,false
+MIDEAST,Middle East,IQ,false
+MIDEAST,Middle East,IL,false
+MIDEAST,Middle East,JO,false
+MIDEAST,Middle East,KW,false
+MIDEAST,Middle East,LB,false
+MIDEAST,Middle East,OM,false
+MIDEAST,Middle East,PS,false
+MIDEAST,Middle East,QA,false
+MIDEAST,Middle East,SA,false
+MIDEAST,Middle East,SY,false
+MIDEAST,Middle East,TR,false
+MIDEAST,Middle East,AE,false
+MIDEAST,Middle East,YE,false
+WPAL,Western Palearctic,AL,false
+WPAL,Western Palearctic,AD,false
+WPAL,Western Palearctic,AT,false
+WPAL,Western Palearctic,BY,false
+WPAL,Western Palearctic,BE,false
+WPAL,Western Palearctic,BA,false
+WPAL,Western Palearctic,BG,false
+WPAL,Western Palearctic,HR,false
+WPAL,Western Palearctic,CY,false
+WPAL,Western Palearctic,CZ,false
+WPAL,Western Palearctic,DK,false
+WPAL,Western Palearctic,EE,false
+WPAL,Western Palearctic,FO,false
+WPAL,Western Palearctic,FI,false
+WPAL,Western Palearctic,FR,false
+WPAL,Western Palearctic,DE,false
+WPAL,Western Palearctic,GI,false
+WPAL,Western Palearctic,GR,false
+WPAL,Western Palearctic,GG,false
+WPAL,Western Palearctic,HU,false
+WPAL,Western Palearctic,IS,false
+WPAL,Western Palearctic,IE,false
+WPAL,Western Palearctic,IM,false
+WPAL,Western Palearctic,IT,false
+WPAL,Western Palearctic,JE,false
+WPAL,Western Palearctic,XK,false
+WPAL,Western Palearctic,LV,false
+WPAL,Western Palearctic,LI,false
+WPAL,Western Palearctic,LT,false
+WPAL,Western Palearctic,LU,false
+WPAL,Western Palearctic,MT,false
+WPAL,Western Palearctic,MD,false
+WPAL,Western Palearctic,MC,false
+WPAL,Western Palearctic,ME,false
+WPAL,Western Palearctic,NL,false
+WPAL,Western Palearctic,MK,false
+WPAL,Western Palearctic,NO,false
+WPAL,Western Palearctic,PL,false
+WPAL,Western Palearctic,PT,false
+WPAL,Western Palearctic,RO,false
+WPAL,Western Palearctic,SM,false
+WPAL,Western Palearctic,RS,false
+WPAL,Western Palearctic,SK,false
+WPAL,Western Palearctic,SI,false
+WPAL,Western Palearctic,ES,false
+WPAL,Western Palearctic,SE,false
+WPAL,Western Palearctic,CH,false
+WPAL,Western Palearctic,UA,false
+WPAL,Western Palearctic,GB,false
+WPAL,Western Palearctic,VA,false
+WPAL,Western Palearctic,SJ,false
+WPAL,Western Palearctic,AX,false
+WPAL,Western Palearctic,RU,false
+WPAL,Western Palearctic,KZ-ZAP,false
+WPAL,Western Palearctic,KZ-ATY,false
+WPAL,Western Palearctic,KZ-27,false
+WPAL,Western Palearctic,KZ-23,false
+WPAL,Western Palearctic,CV,false
+WPAL,Western Palearctic,EH,false
+WPAL,Western Palearctic,MA,false
+WPAL,Western Palearctic,TN,false
+WPAL,Western Palearctic,DZ,false
+WPAL,Western Palearctic,LY,false
+WPAL,Western Palearctic,EG,false
+WPAL,Western Palearctic,PS,false
+WPAL,Western Palearctic,IL,false
+WPAL,Western Palearctic,JO,false
+WPAL,Western Palearctic,LB,false
+WPAL,Western Palearctic,KW,false
+WPAL,Western Palearctic,IQ,false
+WPAL,Western Palearctic,SY,false
+WPAL,Western Palearctic,AZ,false
+WPAL,Western Palearctic,AM,false
+WPAL,Western Palearctic,GE,false
+WPAL,Western Palearctic,TR,false
+WPAL,Western Palearctic,MR-07,false
+WPAL,Western Palearctic,MR-08,false
+WPAL,Western Palearctic,MR-11,false
+WPAL,Western Palearctic,MR-12,false
+WPAL,Western Palearctic,ML-6,false
+WPAL,Western Palearctic,ML-8,false
+WPAL,Western Palearctic,NE-1,false
+WPAL,Western Palearctic,TD-BO,false
+WPAL,Western Palearctic,TD-EE,false
+WPAL,Western Palearctic,TD-EO,false
+WPAL,Western Palearctic,TD-TI,false
+WPAL,Western Palearctic,SA-07,false
+WPAL,Western Palearctic,SA-08,false
+WPAL,Western Palearctic,SA-12,false
+WPAL,Western Palearctic,RU-SVE,true
+WPAL,Western Palearctic,RU-CHE,true
+WPAL,Western Palearctic,RU-KGN,true
+WPAL,Western Palearctic,RU-TYU,true
+WPAL,Western Palearctic,RU-KHM,true
+WPAL,Western Palearctic,RU-YAN,true
+WPAL,Western Palearctic,RU-ALT,true
+WPAL,Western Palearctic,RU-AL,true
+WPAL,Western Palearctic,RU-IRK,true
+WPAL,Western Palearctic,RU-KEM,true
+WPAL,Western Palearctic,RU-KYA,true
+WPAL,Western Palearctic,RU-NVS,true
+WPAL,Western Palearctic,RU-OMS,true
+WPAL,Western Palearctic,RU-TOM,true
+WPAL,Western Palearctic,RU-TY,true
+WPAL,Western Palearctic,RU-KK,true
+WPAL,Western Palearctic,RU-BU,true
+WPAL,Western Palearctic,RU-ZAB,true
+WPAL,Western Palearctic,RU-AMU,true
+WPAL,Western Palearctic,RU-CHU,true
+WPAL,Western Palearctic,RU-YEV,true
+WPAL,Western Palearctic,RU-KAM,true
+WPAL,Western Palearctic,RU-KHA,true
+WPAL,Western Palearctic,RU-MAG,true
+WPAL,Western Palearctic,RU-PRI,true
+WPAL,Western Palearctic,RU-SA,true
+WPAL,Western Palearctic,RU-SAK,true
