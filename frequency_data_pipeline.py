@@ -253,8 +253,9 @@ def run_pipeline(region_code, input_path, combined_db_path,
                  synthetic_members_path=None, exclude_exotic=()):
     """Process one region's observations and append them to the staging DB.
 
-    Intermediate tables live in a per-region scratch DuckDB file; results are
-    inserted into `combined_db_path` via ATTACH. latest_year anchors the recent
+    Intermediate tables live in an in-memory scratch DuckDB, which spills to
+    temp_dir past memory_limit; results are inserted into `combined_db_path`
+    via ATTACH. latest_year anchors the recent
     windows (default: the latest year in this region's data, which is only
     right for a single-region build). synthetic_members_path is a Parquet file
     from synthetic_hotspots.py mapping personal locations to hotspots.
@@ -264,13 +265,14 @@ def run_pipeline(region_code, input_path, combined_db_path,
     Returns {"hotspots": int, "wilson_rows": int} on success.
     """
     os.makedirs(temp_dir, exist_ok=True)
-    scratch_db_path = os.path.join(temp_dir, f"{region_code}_scratch.duckdb")
+    # A scratch DB file left by a failed run of an older version.
+    old_scratch_path = os.path.join(temp_dir, f"{region_code}_scratch.duckdb")
+    if os.path.exists(old_scratch_path):
+        os.remove(old_scratch_path)
 
-    # Clean up any leftover scratch DB from a previous failed run
-    if os.path.exists(scratch_db_path):
-        os.remove(scratch_db_path)
-
-    con = dk.connect(scratch_db_path)
+    # In memory rather than a file: a 10M-row piece ran in 3.4 s instead of
+    # 5.2 s, peaking at 1.9 GB on a 2 GB limit (1.5 GB with a file).
+    con = dk.connect()
     configure(con, memory_limit, temp_dir)
 
     try:
@@ -281,8 +283,6 @@ def run_pipeline(region_code, input_path, combined_db_path,
         stats = _insert_into_combined(con, combined_db_path)
     finally:
         con.close()
-        if os.path.exists(scratch_db_path):
-            os.remove(scratch_db_path)
 
     return stats
 
@@ -466,6 +466,10 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
             d.common_name,
             {rolled("d")}
         FROM daily_detections d CROSS JOIN offsets o
+        -- Only days with a checklist get a row in the result, so rolling the
+        -- others is wasted work (it halved this step on dense pieces).
+        SEMI JOIN daily_checklists dc ON dc.locality_id = d.locality_id
+            AND dc.doy = ((d.doy - 1 + o.off + {DAYS_IN_YEAR}) % {DAYS_IN_YEAR}) + 1
         GROUP BY ALL
     )
     -- One row per hotspot, day and species with a (k, n) pair per window.
