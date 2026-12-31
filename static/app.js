@@ -419,7 +419,7 @@ function restoreDrivingArea(body, name) {
         document.getElementById("destination-selected").textContent =
             `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
         document.getElementById("route-extra-minutes").value = body.extra_minutes;
-        routePins = new Map((body.pinned_stops || []).map(p => [p.locality_id, p.stay_minutes ?? null]));
+        routePins = new Map((body.pinned_stops || []).map(p => [p.locality_id, null]));
         routeExcluded = [...(body.exclude_locality_ids || [])];
         return;
     }
@@ -1883,12 +1883,11 @@ async function loadMoreResults() {
 }
 
 // --- Birding along a route --------------------------------------------------
-// The user's changes to the suggested stops: stops to keep (with the stay they
-// set, or null to let the optimizer pick it) and stops to leave out. The rest
-// of the plan is refitted around them on every change.
-let routePins = new Map(); // locality_id -> stay minutes or null
+// The user's changes to the suggested stops: stops to keep and stops to leave
+// out. The rest of the plan is refitted around them on every change. Stays
+// are always the optimizer's suggestion (Nick, Dec 31: not adjustable).
+let routePins = new Map(); // locality_id -> null (the optimizer picks the stay)
 let routeExcluded = [];
-const ROUTE_STAY_STEP = 10;
 // A plan with a ferry anywhere gets this line. One place to change or remove it.
 const FERRY_NOTE = "This trip crosses a ferry. Check the ferry schedule before you go.";
 
@@ -1908,8 +1907,7 @@ async function runRoutePlan() {
         destination_lat: destLat,
         destination_lon: destLon,
         extra_minutes: parseInt(document.getElementById("route-extra-minutes").value),
-        pinned_stops: [...routePins].map(([id, stay]) =>
-            stay == null ? { locality_id: id } : { locality_id: id, stay_minutes: stay }),
+        pinned_stops: [...routePins.keys()].map(id => ({ locality_id: id })),
         exclude_locality_ids: routeExcluded,
         confidence: getConfidence(),
         include_recent: false,
@@ -1994,9 +1992,8 @@ function escapeText(text) {
 }
 
 function routeStopMeta(h) {
-    const parts = [`${formatDriveMinutes(h.minutes_from_start)} from the start`];
-    parts.push(h.detour_minutes > 0 ? `+${h.detour_minutes} min driving` : "on the way");
-    if (h.by_ferry) parts.push("+ ferry");
+    const parts = [h.detour_minutes > 0 ? `Adds ${h.detour_minutes} min to the drive` : "On the way"];
+    if (h.by_ferry) parts.push("crosses a ferry");
     if (h.off_road_km != null) {
         parts.push(`${h.off_road_km} km from ${h.from_landing ? "ferry landing" : "nearest road"}`);
     }
@@ -2044,20 +2041,15 @@ function renderRouteView() {
                 <div class="hotspot-header">
                     <span class="rank">${stopLetter(i)}</span>
                     <span class="name">${h.locality}${routeStopMeta(h)}</span>
-                    <span class="stay-control" title="Time birding here">
-                        <button type="button" class="stay-btn" data-locality-id="${h.locality_id}" data-delta="-${ROUTE_STAY_STEP}" aria-label="Shorter stay"${h.stay_minutes <= ROUTE_STAY_STEP ? " disabled" : ""}>&minus;</button>
-                        <span class="stay-value${h.stay_fixed ? " stay-set" : ""}">${h.stay_minutes} min</span>
-                        <button type="button" class="stay-btn" data-locality-id="${h.locality_id}" data-delta="${ROUTE_STAY_STEP}" aria-label="Longer stay">+</button>
-                    </span>
                     <span class="gain-group">
                         <span class="gain">+${h.added_expected.toFixed(2)} ${noun}</span>
-                        <span class="gain-marginal">${h.added_minutes} min in all</span>
                     </span>
                     <button class="remove-itinerary-btn route-remove-btn" data-locality-id="${h.locality_id}" title="Remove this stop"></button>
                 </div>
                 <div class="hotspot-body">
                     <div class="hotspot-meta">${hotspotLinks(h)}</div>
-                    <div class="form-hint" style="margin: 0.25rem 0 0.5rem;">Chances below are for a ${h.stay_minutes}-minute stay. Dropping this stop would lose ${h.added_expected.toFixed(2)} expected ${noun} and give back ${h.added_minutes} minutes.</div>
+                    <div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>
+                    <div class="form-hint" style="margin: 0.25rem 0 0.5rem;">Chances below are for that time. Dropping this stop would lose ${h.added_expected.toFixed(2)} expected ${noun} and give back ${h.added_minutes} minutes.</div>
                     ${speciesTable(h)}
                 </div>
             </div>
@@ -2070,18 +2062,18 @@ function renderRouteView() {
         html += `<div class="section-title" style="margin-top: 1.5rem;">Other Stops You Could Add</div>`;
         alternatives.forEach(h => {
             html += `
-                <div class="hotspot-card route-alt${h.fits ? "" : " route-alt-tight"}" data-locality-id="${h.locality_id}">
+                <div class="hotspot-card route-alt" data-locality-id="${h.locality_id}">
                     <div class="hotspot-header">
                         <span class="name">${h.locality}${routeStopMeta(h)}</span>
                         <span class="gain-group">
                             <span class="gain">+${h.added_expected.toFixed(2)} ${noun}</span>
-                            <span class="gain-marginal">${h.added_minutes} min, with a ${h.stay_minutes}-min stay</span>
                             ${h.fits ? "" : `<span class="gain-note">More than the time left</span>`}
                         </span>
                         <button class="add-itinerary-btn route-add-btn" data-locality-id="${h.locality_id}" title="Add this stop">+</button>
                     </div>
                     <div class="hotspot-body">
                         <div class="hotspot-meta">${hotspotLinks(h)}</div>
+                        <div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>
                         ${speciesTable(h)}
                     </div>
                 </div>
@@ -2099,15 +2091,6 @@ function renderRouteView() {
         });
         card.addEventListener("mouseenter", () => highlightHotspot(locId, true));
         card.addEventListener("mouseleave", () => highlightHotspot(locId, false));
-    });
-    container.querySelectorAll(".stay-btn").forEach(btn => {
-        btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            const id = parseInt(btn.dataset.localityId);
-            const stop = byId[id];
-            routePins.set(id, Math.max(ROUTE_STAY_STEP, stop.stay_minutes + parseInt(btn.dataset.delta)));
-            replanRoute();
-        });
     });
     container.querySelectorAll(".route-remove-btn").forEach(btn => {
         btn.addEventListener("click", (e) => {
@@ -3032,7 +3015,7 @@ function renderPlanView() {
                 <div class="hotspot-header">
                     <span class="drag-handle" title="Drag to reorder">&#9776;</span>
                     <span class="rank">${stopLetter(i)}</span>
-                    <span class="name">${h.locality}${h.stay_minutes ? `<span class="drive-info">Stay ${h.stay_minutes} min</span>` : ""}</span>
+                    <span class="name">${h.locality}</span>
                     <span class="gain-group">
                         <span class="gain">+${marginalGains[i].toFixed(2)} marginal ${noun}</span>
                     </span>
@@ -3045,6 +3028,7 @@ function renderPlanView() {
                         <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
                         <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a>
                     </div>
+                    ${h.stay_minutes ? `<div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>` : ""}
                     ${speciesTable(h)}
                 </div>
             </div>
