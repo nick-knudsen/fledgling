@@ -542,6 +542,8 @@ def clean_up(by_id: pd.DataFrame, clusters: list[tuple[dict, np.ndarray]],
     leaves. Then every location outside a cluster that is still good enough to
     keep (it left, its cluster was dropped, or it was never in one) joins its
     nearest hotspot if that is within cleanup_km, and otherwise goes unused.
+    Except from a cluster that is mostly one observer's: those go unused, or a
+    busy home would swamp the hotspot next to it.
     Clusters are judged again on what they have left, and go if that is under
     min_cluster_size locations.
     by_id is the tile's locations no hotspot has yet, indexed by locality_id.
@@ -579,7 +581,7 @@ def clean_up(by_id: pd.DataFrame, clusters: list[tuple[dict, np.ndarray]],
                 continue
             if len(remaining) < len(ids):
                 summary = summarize_cluster(by_id.loc[remaining], config)
-            if drop_reason(summary, config) is None:
+            if drop_reason(summary, config) in (None, "mostly_one_observer"):
                 joins.loc[remaining] = False
                 left.append((summary, remaining))
                 break

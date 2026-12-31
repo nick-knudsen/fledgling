@@ -75,7 +75,8 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   must have at least 10 pins, 10 distinct observers and a 90th-percentile radius of at most 1.5 km.
 - A cluster is dropped if one observer logged more than half of its checklists
   (`--max-observer-share`): most of those are someone's home that a few others visited, and on
-  Vermont they held three quarters of the synthetic checklists.
+  Vermont they held three quarters of the synthetic checklists. Its locations go unused rather
+  than to a real hotspot nearby, which one busy home would swamp.
 - Name: the typed name at least 3 observers (and 40% of the cluster's) agree on, after
   normalizing ("Gore Road" = "Gore Rd."). Names that look like a home ("my yard", "Mom's house")
   or a street address are never used. Otherwise `--geocode-url`, a Nominatim-compatible
