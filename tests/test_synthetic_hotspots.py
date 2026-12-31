@@ -2,6 +2,7 @@
 
 import math
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
@@ -150,3 +151,34 @@ def test_tight_group_keeps_its_outer_points():
     lat = np.array([44.5018, 44.5021, 44.5016, 44.5020, 44.5019])
     lon = np.array([-73.2000, -73.2004, -73.1996, -73.2002, -73.1998])
     assert set(syn.cluster_points(lat, lon, syn.SyntheticConfig())) == {0}
+
+
+def _personal_table(con):
+    """A `personal` table with two tiles: two groups of pins in one, one in the other."""
+    spots = [("US-VT-011", (44.95, -73.05), "Gore Rd"), ("US-VT-011", (44.80, -73.00), None),
+             ("US-VT-021", (43.60, -72.90), "Mill Pond")]
+    frames = []
+    for n, (tile, center, name) in enumerate(spots):
+        lat, lon = _points(center, 8, seed=n)
+        frames.append(pd.DataFrame({
+            "locality_id": np.arange(8) + 1 + 100 * n, "latitude": lat, "longitude": lon,
+            "locality": name, "tile": tile, "country": "United States", "state": "Vermont",
+            "county": tile[-3:], "observers": [[i, i + 1] for i in range(8)],
+            "checklists": np.arange(1, 9)}))
+    personal = pd.concat(frames, ignore_index=True)  # noqa: F841  (read by DuckDB)
+    con.execute("CREATE TABLE personal AS SELECT * FROM personal")
+
+
+def test_workers_give_the_same_clusters_as_one_process():
+    con = duckdb.connect()
+    _personal_table(con)
+    clusters, members = syn.find_clusters(con, CONFIG)
+    assert clusters["locality_id"].tolist() == [-101, -1, -201]
+    assert clusters["tile"].tolist() == ["US-VT-011", "US-VT-011", "US-VT-021"]
+    assert clusters["n_observers"].tolist() == [9, 9, 9]
+    assert clusters["typed_name"].fillna("").tolist() == ["", "Gore Rd", "Mill Pond"]
+    assert len(members) == 24
+    # Several batches, in worker processes: same rows in the same order.
+    pooled = syn.find_clusters(con, syn.SyntheticConfig(workers=2, batch_locations=10))
+    pd.testing.assert_frame_equal(pooled[0], clusters, check_exact=True)
+    pd.testing.assert_frame_equal(pooled[1], members, check_exact=True)

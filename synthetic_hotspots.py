@@ -380,6 +380,18 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
     }
 
 
+def _cluster_and_summarize_tile(args: tuple[pd.DataFrame, SyntheticConfig]
+                                ) -> list[tuple[dict, np.ndarray]]:
+    """One worker's job: cluster a tile's `personal` rows and summarize each
+    cluster. Returns (summary, member locality_ids) per cluster."""
+    locations, config = args
+    tile_clusters = _cluster_tile((
+        locations["locality_id"].to_numpy(), locations["latitude"].to_numpy(np.float64),
+        locations["longitude"].to_numpy(np.float64), config))
+    by_id = locations.set_index("locality_id", drop=False)
+    return [(summarize_cluster(by_id.loc[ids], config), ids) for ids in tile_clusters]
+
+
 # ---------------------------------------------------------------------------
 # Naming fallback
 # ---------------------------------------------------------------------------
@@ -528,20 +540,22 @@ def find_clusters(con, config: SyntheticConfig) -> tuple[pd.DataFrame, pd.DataFr
         "SELECT tile, COUNT(*) FROM personal GROUP BY tile ORDER BY tile").fetchall()
     batches = _tile_batches(tile_counts, config.batch_locations)
     summaries, member_rows = [], []
+    # Imported here so forked workers (Linux) inherit scikit-learn instead of
+    # each loading it, which can take over 10 s on a slow disk.
+    import sklearn.cluster  # noqa: F401
+    import sklearn.neighbors  # noqa: F401
+
     pool = ProcessPoolExecutor(config.workers) if config.workers > 1 else None
     try:
         for b, tiles in enumerate(batches, 1):
             df = con.execute(
                 "SELECT * FROM personal WHERE tile IN (SELECT UNNEST(?::VARCHAR[])) "
                 "ORDER BY tile, locality_id", [tiles]).fetchdf()
-            jobs = [(g["locality_id"].to_numpy(), g["latitude"].to_numpy(np.float64),
-                     g["longitude"].to_numpy(np.float64), config)
-                    for _, g in df.groupby("tile", sort=False)]
-            results = pool.map(_cluster_tile, jobs) if pool else map(_cluster_tile, jobs)
-            by_id = df.set_index("locality_id", drop=False)
+            jobs = [(g, config) for _, g in df.groupby("tile", sort=False)]
+            results = (pool.map(_cluster_and_summarize_tile, jobs) if pool
+                       else map(_cluster_and_summarize_tile, jobs))
             for tile_clusters in results:
-                for ids in tile_clusters:
-                    summary = summarize_cluster(by_id.loc[ids], config)
+                for summary, ids in tile_clusters:
                     summaries.append(summary)
                     member_rows += [(summary["locality_id"], int(i)) for i in ids]
             log.info(f"  Clustered batch {b}/{len(batches)} ({len(tiles)} tiles, "
