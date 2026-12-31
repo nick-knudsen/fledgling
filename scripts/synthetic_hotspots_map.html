@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Synthetic hotspots</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--ink:#191919;--ink2:#5c5c5c;--line:#dcdcdc;--kept:#257de0;--merged:#f47230;--real:#00b894;--dropped:#666}
+html,body{height:100%;margin:0}
+body{display:flex;color:var(--ink);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+#map{flex:1;background:#fff}
+.leaflet-tile-pane{opacity:.65}
+.leaflet-container{font:inherit}
+aside{width:270px;flex:none;box-sizing:border-box;padding:16px;overflow:auto;background:#fff;border-right:1px solid var(--line)}
+h1{font-size:18px;margin:0 0 4px}
+h2{font-size:13px;margin:18px 0 6px;color:var(--ink2);font-weight:600}
+p{margin:0 0 10px;color:var(--ink2);font-size:13px}
+label.row{display:flex;align-items:center;gap:8px;padding:4px 0;cursor:pointer}
+label.row svg{width:18px;height:18px;flex:none}
+label.row b{margin-left:auto;font-weight:500;font-variant-numeric:tabular-nums;color:var(--ink2)}
+input[type=search]{width:100%;box-sizing:border-box;font:inherit;padding:7px 9px;border:1px solid #aaa;border-radius:6px}
+#hits{list-style:none;margin:4px 0 0;padding:0}
+#hits button{display:flex;gap:8px;align-items:center;width:100%;text-align:left;font:inherit;padding:5px 4px;border:0;background:none;cursor:pointer;border-radius:4px}
+#hits button:hover,#hits button:focus-visible{background:#f0f0f0}
+#hits svg{width:14px;height:14px;flex:none}
+#map.over-mark{cursor:pointer}
+.pop b{display:block;font-size:15px;margin-bottom:2px}
+.pop div{margin:2px 0}
+.pop .why{color:var(--ink2)}
+#note{display:none;color:#a02020}
+@media(max-width:700px){body{flex-direction:column}aside{width:auto;max-height:42%;border-right:0;border-bottom:1px solid var(--line)}}
+</style>
+</head>
+<body>
+<aside>
+  <h1>Synthetic hotspots</h1>
+  <p id="setting"></p>
+  <p id="note">The map library couldn't load. This page needs an internet connection.</p>
+  <input type="search" id="q" placeholder="Find a hotspot" aria-label="Find a hotspot">
+  <ul id="hits"></ul>
+  <h2>Hotspots</h2><div id="kinds"></div>
+  <h2>Details</h2><div id="extras"></div>
+  <p id="hint"></p>
+</aside>
+<div id="map"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const DATA = /*DATA*/null;
+const SHAPE_ZOOM = 11, PIN_ZOOM = 13;
+const css = getComputedStyle(document.documentElement);
+const KINDS = {
+  kept: {label: "Kept", mark: '<circle cx="9" cy="9" r="6.5"/>'},
+  merged: {label: "Merged into a real one", mark: '<path d="M9 1.5L16.5 9L9 16.5L1.5 9Z"/>'},
+  dropped: {label: "Dropped", mark: '<path d="M4 4L14 14M14 4L4 14" fill="none" stroke-width="3" stroke-linecap="round"/>'},
+  real: {label: "Real eBird hotspot", mark: '<rect x="3.5" y="3.5" width="11" height="11" rx="1.5"/>'},
+};
+for (const k in KINDS) KINDS[k].color = css.getPropertyValue("--" + k).trim();
+const EXTRAS = {links: "Merge arrows", shapes: "Shapes around pins", pins: "Personal pins"};
+const on = {kept: true, merged: true, dropped: true, real: true, links: true, shapes: true, pins: true};
+const el = id => document.getElementById(id);
+const n = x => x.toLocaleString("en-US");
+const count = (x, word) => n(x) + " " + word + (x === 1 || word === "species" ? "" : "s");
+const C = DATA.config;
+
+const real = DATA.real.map(h => ({...h, kind: "real", merged: []}));
+const synthetic = DATA.synthetic.map(s => ({...s,
+  kind: s.outcome === "keep" ? "kept" : s.outcome === "merge" ? "merged" : "dropped",
+  target: s.near === null ? null : real[s.near]}));
+for (const s of synthetic) if (s.kind === "merged") s.target.merged.push(s);
+const all = [...real, ...synthetic];
+const title = s => s.name || (s.target ? "Unnamed, near " + s.target.name : "Unnamed");
+
+function why(s) {
+  const near = s.target ? s.target.name + ", " + s.km + " km away" : "";
+  const alike = s.jaccard === null ? "" : " (species similarity " + s.jaccard + ")";
+  return {
+    keep: s.target && s.km <= C.overlap_km && C.overlap_rule === "merge"
+      ? "Kept: its species differ too much from " + near + alike
+      : "Kept. Nearest real hotspot: " + (near || "none nearby"),
+    merge: "Merged into " + near + alike,
+    discard: "Dropped: already covered by " + near,
+    too_few_observers: "Dropped: " + count(s.observers, "observer") + ", needs " + C.min_observers,
+    mostly_one_observer: "Dropped: one observer logged more than half of its checklists",
+    too_spread_out: "Dropped: too spread out (" + s.radius + " km, limit " + C.max_radius_km + " km)",
+    vagrant_filter: "Dropped: no species seen there in more than two different years",
+  }[s.outcome];
+}
+function popup(s) {
+  const box = document.createElement("div");
+  box.className = "pop";
+  const add = (tag, text, cls) => { const e = box.appendChild(document.createElement(tag)); e.textContent = text; if (cls) e.className = cls; };
+  add("b", title(s));
+  if (s.kind === "real") {
+    add("div", "Real eBird hotspot, " + count(s.species, "species"));
+    if (s.joined) add("div", count(s.joined, "personal pin") + " joined it, " + count(s.joined_checklists, "checklist"));
+    if (s.merged.length) add("div", count(s.merged.length, "synthetic hotspot") + " merged into it: " + s.merged.map(m => m.name || "unnamed").join("; "));
+    if (!s.in_db) add("div", "Not in the database: no species seen there in more than two different years", "why");
+  } else {
+    add("div", why(s));
+    add("div", count(s.pins.length, "pin") + ", " + count(s.observers, "observer"));
+    add("div", count(s.checklists, "checklist") + ", " + count(s.species, "species"));
+    add("div", "90% of locations within " + s.radius + " km of the centre", "why");
+  }
+  return box;
+}
+const icon = k => `<svg viewBox="0 0 18 18" fill="${KINDS[k].color}" stroke="${k === "dropped" ? KINDS[k].color : "none"}" aria-hidden="true">${KINDS[k].mark}</svg>`;
+
+function rows(id, items) {
+  for (const [key, label, total, svg] of items) {
+    const row = el(id).appendChild(document.createElement("label"));
+    row.className = "row";
+    row.innerHTML = '<input type="checkbox" checked>' + (svg || "");
+    row.append(label);
+    if (total !== null) row.appendChild(document.createElement("b")).textContent = n(total);
+    row.firstChild.addEventListener("change", e => { on[key] = e.target.checked; draw(); });
+  }
+}
+rows("kinds", Object.keys(KINDS).map(k => [k, KINDS[k].label, all.filter(s => s.kind === k).length, icon(k)]));
+rows("extras", Object.entries(EXTRAS).map(([k, label]) => [k, label, null]));
+el("setting").textContent = `At least ${C.min_cluster_size} pins and ${C.min_observers} observers, pins joined within ${C.epsilon_km} km, 90% of them within ${C.max_radius_km} km of the centre. ` +
+  (C.hotspot_km || C.hotspot_name_km ? `First, pins joined the nearest real hotspot within ${C.hotspot_km} km` + (C.hotspot_density_pins ? ", less where pins are dense" : "") +
+    (C.hotspot_name_km ? `, or one within ${C.hotspot_name_km} km that shares a rare word with their name` : "") + ". " : "") +
+  (C.cleanup_km ? `After clustering, pins closer to a real hotspot than to their cluster, or in no kept cluster, joined one within ${C.cleanup_km} km. ` : "") +
+  (C.max_observer_share < 1 ? `One-birder rule: clusters where one person logged over ${100 * C.max_observer_share}% of the checklists` + (C.solo_observer_share ? ", not counting shared ones," : "") + " are dropped, and their pins go unused. " : "") +
+  (C.home_checklists ? `Home-pin rule: pins with ${C.home_checklists}+ checklists, over ${100 * C.home_observer_share}% by one person who mostly stayed put, are left out. ` : "") +
+  ({merge: `Merged into a real hotspot within ${C.overlap_km} km when species similarity is ${C.min_jaccard} or more.`, keep: "Nothing is merged.", discard: `Dropped if a real hotspot is within ${C.overlap_km} km.`})[C.overlap_rule];
+
+let map, draw = () => {}, select = () => {};
+if (!window.L) el("note").style.display = "block"; else start();
+
+function start() {
+  map = L.map("map");
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 19, attribution: "&copy; OpenStreetMap contributors"}).addTo(map);
+
+  // Everything is painted on one canvas, once per move, with no Leaflet object
+  // per marker. Positions are worked out once, in pixels at zoom 0.
+  const world = at => map.project(at, 0);
+  for (const s of all) {
+    s.p = world(s.at);
+    s.box = L.bounds([s.p]);
+    s.hullPx = s.hull.map(world);
+    s.pinsPx = s.pins.map(([a, b]) => world([s.at[0] + a / 1e4, s.at[1] + b / 1e4]));
+    for (const p of s.hullPx) s.box.extend(p);
+  }
+  for (const s of synthetic) if (s.kind === "merged") s.box.extend(s.target.p);
+
+  const PAD = 0.3;  // drawn beyond each edge, so a drag doesn't show blank map
+  const pane = map.createPane("hotspots");
+  pane.style.zIndex = 450;
+  pane.style.pointerEvents = "none";
+  const canvas = pane.appendChild(document.createElement("canvas")), ctx = canvas.getContext("2d");
+  canvas.className = "leaflet-zoom-animated";
+  let drawnZoom, drawnAt, size, hits = [], picked = null;
+
+  function mark(s, x, y, r) {
+    const k = s.kind, c = ctx;
+    c.beginPath();
+    if (k === "kept") c.arc(x, y, r, 0, 7);
+    else if (k === "merged") { const d = r * 1.25; c.moveTo(x, y - d); c.lineTo(x + d, y); c.lineTo(x, y + d); c.lineTo(x - d, y); c.closePath(); }
+    else if (k === "real") c.rect(x - r * .85, y - r * .85, r * 1.7, r * 1.7);
+    else { const d = r * .75; c.moveTo(x - d, y - d); c.lineTo(x + d, y + d); c.moveTo(x + d, y - d); c.lineTo(x - d, y + d); }
+    if (k === "dropped") {
+      c.strokeStyle = "#fff"; c.lineWidth = r * .55 + 2.5; c.stroke();
+      c.strokeStyle = KINDS[k].color; c.lineWidth = r * .55; c.stroke();
+    } else {
+      c.fillStyle = KINDS[k].color; c.fill();
+      c.strokeStyle = s === picked ? "#191919" : "#fff"; c.lineWidth = s === picked ? 2.5 : 1.5; c.stroke();
+    }
+  }
+  function arrow(a, b, bold) {
+    const d = a.distanceTo(b);
+    if (d < 14) return;
+    const ux = (b.x - a.x) / d, uy = (b.y - a.y) / d, tx = b.x - ux * 7, ty = b.y - uy * 7, bx = tx - ux * 9, by = ty - uy * 9;
+    ctx.lineWidth = bold ? 3 : 2;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(bx - uy * 5, by + ux * 5); ctx.lineTo(bx + uy * 5, by - ux * 5); ctx.closePath(); ctx.fill();
+  }
+
+  draw = () => {
+    const z = map.getZoom(), view = map.getSize(), pad = view.multiplyBy(PAD).round(), full = view.add(pad.multiplyBy(2));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2), scale = map.getZoomScale(z, 0);
+    const corner = map.containerPointToLayerPoint(pad.multiplyBy(-1)), origin = map.getPixelOrigin().add(corner);
+    const at = p => L.point(p.x * scale - origin.x, p.y * scale - origin.y);
+    const seen = L.bounds(origin.divideBy(scale), origin.add(full).divideBy(scale));
+    const w = Math.round(full.x * dpr), h = Math.round(full.y * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w; canvas.height = h;
+      canvas.style.width = full.x + "px"; canvas.style.height = full.y + "px";
+    }
+    drawnZoom = z; drawnAt = map.layerPointToLatLng(corner);
+    L.DomUtil.setTransform(canvas, corner, 1);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, full.x, full.y);
+    ctx.lineJoin = ctx.lineCap = "round";
+    size = z < 9 ? 3 : z < 11 ? 4 : z < 13 ? 5.5 : 7;
+
+    const own = s => s === picked || (picked && picked.kind === "real" && s.kind === "merged" && s.target === picked);
+    const near = all.filter(s => on[s.kind] && seen.intersects(s.box));
+    if (on.shapes) for (const s of near) {
+      const bold = own(s);
+      if (!s.hullPx.length || (z < SHAPE_ZOOM && !bold)) continue;
+      ctx.beginPath();
+      for (const p of s.hullPx) { const q = at(p); ctx.lineTo(q.x, q.y); }
+      ctx.closePath();
+      ctx.fillStyle = ctx.strokeStyle = KINDS[s.kind].color;
+      ctx.globalAlpha = bold ? .22 : .12; ctx.fill();
+      ctx.globalAlpha = 1; ctx.lineWidth = bold ? 3 : 1.5; ctx.stroke();
+    }
+    if (on.pins) {
+      const r = z >= PIN_ZOOM ? 3 : 2;
+      ctx.globalAlpha = .75;
+      for (const s of near) {
+        if (z < PIN_ZOOM && !own(s)) continue;
+        ctx.fillStyle = KINDS[s.kind].color;
+        ctx.beginPath();
+        for (const p of s.pinsPx) if (seen.contains(p)) { const q = at(p); ctx.moveTo(q.x + r, q.y); ctx.arc(q.x, q.y, r, 0, 7); }
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    if (on.links && on.real) {
+      ctx.strokeStyle = ctx.fillStyle = "#191919";
+      for (const s of near) if (s.kind === "merged") arrow(at(s.p), at(s.target.p), own(s));
+    }
+    hits = [];
+    let top = null;
+    for (const s of all) if (on[s.kind] && seen.contains(s.p)) {
+      const q = at(s.p);
+      hits.push([s, q.x + corner.x, q.y + corner.y]);
+      if (s === picked) top = q; else mark(s, q.x, q.y, size);
+    }
+    if (top) mark(picked, top.x, top.y, size + 2);
+    el("hint").textContent = z < SHAPE_ZOOM ? "Zoom in to see the shapes, then the pins, or click a hotspot to show its own."
+      : z < PIN_ZOOM ? "Zoom in further to see every pin." : "";
+  };
+
+  // The nearest marker under the pointer.
+  function hit(p) {
+    let best = null, least = (size + 6) ** 2;
+    for (const [s, x, y] of hits) {
+      const d = (x - p.x) ** 2 + (y - p.y) ** 2;
+      if (d <= least) { least = d; best = s; }
+    }
+    return best;
+  }
+  const tip = L.tooltip({direction: "top", offset: [0, -6]});
+  let over = null, pointer = null;
+  const hover = s => {
+    if (s === over) return;
+    over = s;
+    map.getContainer().classList.toggle("over-mark", !!s);
+    if (!s) return void map.closeTooltip(tip);
+    const text = document.createElement("span");
+    text.textContent = title(s);
+    map.openTooltip(tip.setLatLng(s.at).setContent(text));
+  };
+  map.on("mousemove", e => {
+    if (!pointer) requestAnimationFrame(() => { const p = pointer; pointer = null; if (p && !map.dragging.moving()) hover(hit(p)); });
+    pointer = e.layerPoint;
+  });
+  map.on("mouseout zoomstart", () => { pointer = null; hover(null); });
+  // Leaflet scales the drawn canvas while a zoom animates; moveend redraws it.
+  map.on("zoomanim", e => L.DomUtil.setTransform(canvas, map._latLngToNewLayerPoint(drawnAt, e.zoom, e.center), map.getZoomScale(e.zoom, drawnZoom)));
+
+  select = (s, fly) => {
+    picked = s;
+    on[s.kind] || (on[s.kind] = true, document.querySelectorAll("#kinds input")[Object.keys(KINDS).indexOf(s.kind)].checked = true);
+    if (fly) map.setView(s.at, Math.max(map.getZoom(), 13));
+    draw();
+    L.popup({maxWidth: 300, offset: [0, -4]}).setLatLng(s.at).setContent(popup(s)).openOn(map);
+  };
+  map.on("click", e => { const s = hit(e.layerPoint); if (s) select(s); else { picked = null; draw(); } });
+  map.on("resize", () => draw());
+  map.on("moveend", () => { const c = map.getCenter(); try { history.replaceState(null, "", `#${map.getZoom()}/${c.lat.toFixed(4)}/${c.lng.toFixed(4)}`); } catch {} draw(); });
+  const [z, lat, lng] = location.hash.slice(1).split("/").map(Number);
+  if (lng) map.setView([lat, lng], z); else map.fitBounds(all.map(s => s.at));
+}
+// So "gore road" finds "Gore Rd".
+const SHORT = {road: "rd", street: "st", avenue: "ave", drive: "dr", lane: "ln", route: "rte", mountain: "mtn", mount: "mt", north: "n", south: "s", east: "e", west: "w"};
+const plain = t => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").map(w => SHORT[w] || w).join(" ");
+el("q").addEventListener("input", e => {
+  const words = plain(e.target.value).split(" ").filter(Boolean);
+  const hits = words.length ? [...synthetic, ...real].filter(s => s.name && words.every(w => plain(s.name).includes(w))).slice(0, 12) : [];
+  el("hits").replaceChildren(...hits.map(s => {
+    const li = document.createElement("li"), b = li.appendChild(document.createElement("button"));
+    b.innerHTML = icon(s.kind); b.append(s.name);
+    b.addEventListener("click", () => select(s, true));
+    return li;
+  }));
+  if (words.length && !hits.length) el("hits").textContent = "No hotspot by that name.";
+});
+</script>
+</body>
+</html>
