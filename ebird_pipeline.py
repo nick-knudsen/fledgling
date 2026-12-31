@@ -760,7 +760,7 @@ def main():
     parser.add_argument("--overlap-rule", choices=syn.OVERLAP_RULES,
                         default=syn.SyntheticConfig.overlap_rule,
                         help="Synthetic clusters near a real hotspot: keep them separate, "
-                             "merge similar ones into it, or discard them "
+                             "or discard them "
                              f"(default: {syn.SyntheticConfig.overlap_rule})")
     parser.add_argument("--geocode-url",
                         help="Nominatim-compatible /reverse URL for naming synthetic hotspots "

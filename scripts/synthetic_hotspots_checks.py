@@ -1,29 +1,23 @@
-"""Run the species checks on the clusters a sampling-file sweep saved.
+"""Run the species check on the clusters a sampling-file sweep saved.
 
 The second half of the synthetic hotspot EDA. scripts/synthetic_hotspots_sweep.py
-clusters locations from the sampling event file alone; the two steps here need
-species, so they read the observations file:
-
-- Merge: a cluster near a real hotspot is folded into it when their species lists
-  are similar enough (Jaccard).
-- Vagrant filter: a hotspot where no species was seen in more than two different
-  years never reaches the database.
+clusters locations from the sampling event file alone; the vagrant filter needs
+species, so this reads the observations file. A hotspot where no species was seen
+in more than two different years never reaches the database.
 
     uv run --group pipeline python scripts/synthetic_hotspots_checks.py \\
         ebd_US-VT_smp_relNov-2026.txt --out ~/fledgling-runs/US-VT/sweep
 
 Reads every clusters_*.parquet in --out and writes checks.csv there: how many
-clusters each check keeps, merges or drops. Changes no pipeline default.
+clusters each check keeps or drops. Changes no pipeline default.
 """
 
 import argparse
-import itertools
 import logging
 import sys
 from pathlib import Path
 
 import duckdb
-import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -34,8 +28,6 @@ import frequency_data_pipeline as fdp  # noqa: E402
 import synthetic_hotspots as syn  # noqa: E402
 
 MIN_OBSERVERS = (5, 8, 10, 15, 20)
-# km, min Jaccard; 0 km merges nothing
-MERGE_RULES = ((0.0, 0.5), (0.5, 0.5), (1.0, 0.3), (1.0, 0.5), (1.0, 0.7))
 
 
 def species_years(observations: Path, out: Path) -> duckdb.DuckDBPyConnection:
@@ -81,36 +73,26 @@ def joined_locations(con: duckdb.DuckDBPyConnection, out: Path, setting: str) ->
 def check_clusters(con: duckdb.DuckDBPyConnection, clusters: pd.DataFrame,
                    members: pd.DataFrame, joined: pd.DataFrame, max_radius_km: float
                    ) -> list[dict]:
-    close = clusters[clusters["nearest_km"] <= max(km for km, _ in MERGE_RULES)]
-    clusters = clusters.assign(jaccard=clusters["locality_id"].map(syn.species_jaccard(
-        con, "SELECT * FROM species_years",
-        close[["locality_id", "nearest_hotspot_id"]].astype("int64"), members)).astype(np.float64))
     rows = []
-    for min_obs, (km, jaccard) in itertools.product(MIN_OBSERVERS, MERGE_RULES):
-        config = syn.SyntheticConfig(min_observers=min_obs, max_radius_km=max_radius_km,
-                                     overlap_rule="merge", overlap_km=km,
-                                     merge_min_jaccard=jaccard)
+    for min_obs in MIN_OBSERVERS:
+        config = syn.SyntheticConfig(min_observers=min_obs, max_radius_km=max_radius_km)
         action = pd.Series([syn.decide(c, config) for c in clusters.to_dict("records")],
                            index=clusters.index)
-        kept, merged = clusters[action == "keep"], clusters[action == "merge"]
-        targets = pd.concat([
-            pd.DataFrame({"cluster_id": kept["locality_id"], "target": kept["locality_id"]}),
-            pd.DataFrame({"cluster_id": merged["locality_id"],
-                          "target": merged["nearest_hotspot_id"].astype("int64")})])
+        kept = clusters[action == "keep"]
+        targets = pd.DataFrame({"cluster_id": kept["locality_id"], "target": kept["locality_id"]})
         left = surviving(con, pd.concat([
             members.merge(targets, on="cluster_id")[["member_locality_id", "target"]],
             joined[["member_locality_id", "target"]]]))
         synthetic = int(kept["locality_id"].isin(left).sum())
         real = len(left) - synthetic
         rows.append({
-            "min_observers": min_obs, "merge_km": km, "min_jaccard": jaccard,
+            "min_observers": min_obs,
             "joined_locations": len(joined), "clusters": len(clusters),
             "too_few_observers": int((action == "too_few_observers").sum()),
             "mostly_one_observer": int((action == "mostly_one_observer").sum()),
             "too_spread_out": int((action == "too_spread_out").sum()),
-            "near_a_hotspot": int(((action.isin(["keep", "merge"]))
-                                   & (clusters["nearest_km"] <= km)).sum()),
-            "merged": len(merged), "dropped_by_vagrant_filter": len(kept) - synthetic,
+            "near_a_hotspot": int((kept["nearest_km"] <= config.overlap_km).sum()),
+            "dropped_by_vagrant_filter": len(kept) - synthetic,
             "synthetic": synthetic, "real": real,
             "synthetic_per_real": round(synthetic / max(1, real), 2)})
     return rows
