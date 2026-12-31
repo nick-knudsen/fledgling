@@ -23,6 +23,8 @@ def test_defaults_are_the_ones_picked_on_vermont():
     config = syn.SyntheticConfig()
     assert (config.min_cluster_size, config.min_observers) == (10, 10)
     assert config.max_observer_share == 0.5
+    assert (config.home_checklists, config.home_observer_share,
+            config.home_stationary_share) == (200, 0.9, 0.8)
     assert (config.hotspot_km, config.hotspot_density_pins, config.cleanup_km) == (1.0, 25, 1.0)
     assert (config.hotspot_name_km, config.overlap_rule) == (0.0, "keep")
 
@@ -189,7 +191,7 @@ def _personal_table(con):
             "locality_id": np.arange(8) + 1 + 100 * n, "latitude": lat, "longitude": lon,
             "locality": name, "tile": tile, "country": "United States", "state": "Vermont",
             "county": tile[-3:], "observers": [[i, i + 1] for i in range(8)],
-            "observer_checklists": [[1, 1]] * 8,
+            "observer_checklists": [[1, 1]] * 8, "stationary_share": 0.0,
             "checklists": np.arange(1, 9)}))
     personal = pd.concat(frames, ignore_index=True)  # noqa: F841  (read by DuckDB)
     con.execute("CREATE TABLE personal AS SELECT * FROM personal")
@@ -265,6 +267,7 @@ def test_personal_locations_count_checklists_per_observer():
     rows = pd.DataFrame([(1, None, 11), (1, None, 11), (1, None, 12), (1, 7, 13), (2, 7, 14)],
                         columns=["observer_id", "group_id", "sampling_id"])
     rows = rows.astype({"group_id": "Int64"}).assign(
+        protocol=["Stationary", "Stationary", "Traveling", "Stationary", "Traveling"],
         locality_type="P", locality_id=5, latitude=44.5, longitude=-73.0, locality="Pond",
         country="", country_code="US", state="", state_code="US-VT", county="",
         county_code="US-VT-007")
@@ -274,8 +277,38 @@ def test_personal_locations_count_checklists_per_observer():
     assert list(location["observers"]) == [1, 2]
     assert list(location["observer_checklists"]) == [3, 1]
     assert (location["checklists"], location["tile"]) == (3, "US-VT-007")
+    assert location["stationary_share"] == pytest.approx(2 / 3)
     summary = syn.summarize_cluster(pd.DataFrame([location, location]), _config())
     assert (summary["n_observers"], summary["top_observer_checklists"]) == (2, 6)
+
+
+def test_busy_homes_are_left_out():
+    # (checklists, the busiest observer's, their stationary share)
+    rows = {"home": (200, 190, 0.8), "quiet": (199, 199, 1.0), "patch": (500, 500, 0.7),
+            "shared": (200, 180, 1.0)}
+    con = duckdb.connect()
+    con.execute("CREATE TABLE personal (name VARCHAR, checklists BIGINT, "
+                "observer_checklists BIGINT[], stationary_share DOUBLE)")
+    con.executemany("INSERT INTO personal VALUES (?, ?, [?], ?)",
+                    [(name, *row) for name, row in rows.items()])
+
+    def homes(**settings):
+        return con.execute("SELECT name FROM personal WHERE "
+                           f"{syn.busy_home_sql(_config(**settings))}").fetchall()
+
+    assert homes() == [("home",)]
+    assert homes(home_checklists=0) == []
+
+
+def test_a_busy_home_joins_no_hotspot():
+    con = duckdb.connect()
+    _personal_table(con)
+    con.execute("UPDATE personal SET checklists = 300, observer_checklists = [300, 1], "
+                "stationary_share = 1 WHERE locality_id = 101")  # by the hotspot Far Meadow
+    clusters, members, joined = syn.find_clusters(
+        con, _config(workers=1, hotspot_km=0.2), HOTSPOTS)
+    assert sorted(joined["member_locality_id"]) == list(range(102, 109))
+    assert 101 not in set(members["member_locality_id"])
 
 
 def test_clean_up_moves_locations_to_closer_hotspots():
