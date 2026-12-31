@@ -42,6 +42,7 @@ Entries from before 1.0.0 are grouped by date only.
   whose closer hotspot is out of reach is in neither.
 - Synthetic hotspots need at least 10 pins and 10 observers, up from 3 and 5, and are dropped if one observer logged
   more than half of the checklists (`--max-observer-share`). Those locations don't join a real hotspot either.
+  Checklists shared with others don't count towards that half; `--no-solo-observer-share` counts them.
 - Busy homes (200 or more checklists, nearly all of them one observer's stationary counts) are left out of real and
   synthetic hotspots. `--home-checklists 0` turns that off.
 - Synthetic hotspot clustering loads scikit-learn once before its worker processes start, instead of once in each, and

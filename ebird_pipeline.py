@@ -813,6 +813,10 @@ def main():
                         default=syn.SyntheticConfig.max_observer_share,
                         help="Drop a synthetic hotspot if one observer logged more than this share "
                              "of its checklists; 1 turns this off (default: %(default)s)")
+    parser.add_argument("--solo-observer-share", action=argparse.BooleanOptionalAction,
+                        default=syn.SyntheticConfig.solo_observer_share,
+                        help="Count only an observer's checklists without company towards "
+                             "--max-observer-share, not shared ones (default: %(default)s)")
     parser.add_argument("--home-checklists", type=int,
                         default=syn.SyntheticConfig.home_checklists,
                         help="Leave out personal locations with at least this many checklists, "
@@ -927,6 +931,7 @@ def main():
                                 hotspot_density_pins=args.hotspot_density_pins,
                                 cleanup_km=args.cleanup_km,
                                 max_observer_share=args.max_observer_share,
+                                solo_observer_share=args.solo_observer_share,
                                 home_checklists=args.home_checklists),
             args.geocode_url, memory_limit)
         options["synthetic_members_path"] = str(SYNTHETIC_DIR / "members.parquet")

@@ -22,7 +22,7 @@ CONFIG = _config(workers=1)
 def test_defaults_are_the_ones_picked_on_vermont():
     config = syn.SyntheticConfig()
     assert (config.min_cluster_size, config.min_observers) == (10, 10)
-    assert config.max_observer_share == 0.5
+    assert (config.max_observer_share, config.solo_observer_share) == (0.5, True)
     assert (config.home_checklists, config.home_observer_share,
             config.home_stationary_share) == (200, 0.9, 0.8)
     assert (config.hotspot_km, config.hotspot_density_pins, config.cleanup_km) == (1.0, 25, 1.0)
@@ -191,7 +191,8 @@ def _personal_table(con):
             "locality_id": np.arange(8) + 1 + 100 * n, "latitude": lat, "longitude": lon,
             "locality": name, "tile": tile, "country": "United States", "state": "Vermont",
             "county": tile[-3:], "observers": [[i, i + 1] for i in range(8)],
-            "observer_checklists": [[1, 1]] * 8, "stationary_share": 0.0,
+            "observer_checklists": [[1, 1]] * 8, "observer_solo_checklists": [[1, 1]] * 8,
+            "stationary_share": 0.0,
             "checklists": np.arange(1, 9)}))
     personal = pd.concat(frames, ignore_index=True)  # noqa: F841  (read by DuckDB)
     con.execute("CREATE TABLE personal AS SELECT * FROM personal")
@@ -276,10 +277,29 @@ def test_personal_locations_count_checklists_per_observer():
     location = con.execute(syn.personal_locations_sql("SELECT * FROM rows")).fetchdf().iloc[0]
     assert list(location["observers"]) == [1, 2]
     assert list(location["observer_checklists"]) == [3, 1]
+    assert list(location["observer_solo_checklists"]) == [2, 0]
     assert (location["checklists"], location["tile"]) == (3, "US-VT-007")
     assert location["stationary_share"] == pytest.approx(2 / 3)
-    summary = syn.summarize_cluster(pd.DataFrame([location, location]), _config())
-    assert (summary["n_observers"], summary["top_observer_checklists"]) == (2, 6)
+    for solo, top in ((True, 4), (False, 6)):
+        summary = syn.summarize_cluster(pd.DataFrame([location, location]),
+                                        _config(solo_observer_share=solo))
+        assert (summary["n_observers"], summary["top_observer_checklists"]) == (2, top)
+
+
+def test_a_guide_on_every_shared_checklist_does_not_drop_a_lodge():
+    # Observer 1 guided guests 2-11, one shared checklist each, and went out alone twice.
+    lodge = pd.DataFrame({
+        "locality_id": [5], "latitude": 10.4, "longitude": -84.0, "locality": "Lodge",
+        "tile": "t", "country": "", "state": "", "county": "", "checklists": 12,
+        "observers": [list(range(1, 12))], "observer_checklists": [[12] + [1] * 10],
+        "observer_solo_checklists": [[2] + [0] * 10]})
+
+    def reason(**settings):
+        config = _config(min_observers=10, max_observer_share=0.5, **settings)
+        return syn.drop_reason(syn.summarize_cluster(lodge, config), config)
+
+    assert reason() is None
+    assert reason(solo_observer_share=False) == "mostly_one_observer"
 
 
 def test_busy_homes_are_left_out():
@@ -319,7 +339,8 @@ def test_clean_up_moves_locations_to_closer_hotspots():
         "locality_id": range(1, 22), "latitude": [44.5 + i * deg for i in range(20)] + [44.5 - deg],
         "longitude": -73.0, "locality": None, "tile": "t", "country": "", "state": "",
         "county": "", "observers": [[i] for i in range(21)],
-        "observer_checklists": [[1]] * 21, "checklists": 1}
+        "observer_checklists": [[1]] * 21, "observer_solo_checklists": [[1]] * 21,
+        "checklists": 1}
     ).set_index("locality_id", drop=False)
     hotspots = pd.DataFrame({"locality_id": [90], "latitude": [44.5], "longitude": [-73.0],
                              "locality": ["Pier"]})
@@ -341,7 +362,7 @@ def test_clean_up_moves_locations_to_closer_hotspots():
     assert run(cleanup_km=2.0, min_observers=18) == (list(range(1, 22)), [])
     # Mostly one observer: dropped later by decide, and its pins don't join.
     pins["observers"], pins["checklists"] = [[i, 99] for i in range(21)], 2
-    pins["observer_checklists"] = [[1, 2]] * 21
+    pins["observer_checklists"] = pins["observer_solo_checklists"] = [[1, 2]] * 21
     assert run(cleanup_km=2.0) == ([*range(1, 8), 21], [list(range(8, 21))])
     assert run(cleanup_km=1.05, max_radius_km=0.1) == ([*range(1, 8), 21], [list(range(8, 21))])
 
