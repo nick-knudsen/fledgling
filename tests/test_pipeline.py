@@ -149,6 +149,12 @@ def _make_observations(seed=7):
         for members in ([("Blue Jay", "2")], [("Blue Jay", "2"), ("Cedar Waxwing", "1")],
                         [("Blue Jay", "3")]):
             add_checklist(loc, date(2022, 6, 2), members, group=gid)
+        # A group whose copies carry different years on the same day of year, as
+        # eBird group 10815074 does (June 24, 2018 and 2023): one outing, counted
+        # once on that day in every window that holds either copy.
+        gid += 1
+        for day in (date(2018, 6, 24), date(2023, 6, 24)):
+            add_checklist(loc, day, [("Blue Jay", "1"), ("Cedar Waxwing", "1")], group=gid)
         # Rows the filters must drop.
         add_checklist(loc, date(2022, 6, 1), [("Blue Jay", "1")], complete="0")
         add_checklist(loc, date(2022, 6, 1), [("Blue Jay", "1")], loc_type="P")
