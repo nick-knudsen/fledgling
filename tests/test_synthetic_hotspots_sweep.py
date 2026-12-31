@@ -52,7 +52,7 @@ def test_sweep_then_checks(tmp_path):
     assert (checks["joined_locations"] == 0).all()
     assert (checks["clusters"] == len(clusters)).all()
     # Every cluster has exactly one outcome.
-    assert (checks[["too_few_observers", "mostly_one_observer", "too_spread_out", "merged",
+    assert (checks[["too_few_observers", "mostly_one_observer", "too_spread_out",
                     "dropped_by_vagrant_filter", "synthetic"]].sum(axis=1)
             == checks["clusters"]).all()
     assert (checks["synthetic"] <= separate["synthetic"]).all()
@@ -64,11 +64,9 @@ def test_sweep_then_checks(tmp_path):
                 if x.startswith("const DATA = "))
     shown = json.loads(line.removeprefix("const DATA = ").removesuffix(";"))["synthetic"]
     # The map shows every cluster, with the outcomes the checks counted.
-    same = checks[(checks["min_observers"] == 5) & (checks["merge_km"] == 1)
-                  & (checks["min_jaccard"] == 0.5)].iloc[0]
+    same = checks[checks["min_observers"] == 5].iloc[0]
     assert len(shown) == same["clusters"]
     assert sum(s["outcome"] == "keep" for s in shown) == same["synthetic"]
-    assert sum(s["outcome"] == "merge" for s in shown) == same["merged"]
 
 
 def test_place_name_hides_addresses_and_people():

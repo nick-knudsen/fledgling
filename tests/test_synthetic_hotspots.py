@@ -80,19 +80,16 @@ def test_duplicate_coordinates_count_once():
 
 def _cluster(**overrides):
     row = {"n_observers": 6, "n_checklists": 20, "top_observer_checklists": 10,
-           "radius_km": 0.1, "nearest_km": 0.3, "jaccard": 0.8}
+           "radius_km": 0.1, "nearest_km": 0.3}
     row.update(overrides)
     return pd.Series(row)
 
 
 @pytest.mark.parametrize("rule,row,action", [
     ("keep", _cluster(), "keep"),
-    ("merge", _cluster(), "merge"),
-    ("merge", _cluster(jaccard=0.2), "keep"),
-    ("merge", _cluster(jaccard=math.nan), "keep"),
     ("discard", _cluster(), "discard"),
     ("discard", _cluster(nearest_km=3.0), "keep"),
-    ("merge", _cluster(nearest_km=math.nan), "keep"),
+    ("discard", _cluster(nearest_km=math.nan), "keep"),
     ("keep", _cluster(n_observers=4), "too_few_observers"),
     ("keep", _cluster(top_observer_checklists=11), "mostly_one_observer"),
     ("keep", _cluster(radius_km=2.0), "too_spread_out"),
@@ -119,14 +116,14 @@ def test_nearest_hotspot_stays_in_the_tile():
 
 def test_naming_summary_splits_typed_and_nominatim():
     clusters = pd.DataFrame({
-        "locality_id": [-1, -2, -3, -4], "county": ["A"] * 4, "action": ["keep"] * 3 + ["merge"],
+        "locality_id": [-1, -2, -3, -4], "county": ["A"] * 4, "action": ["keep"] * 3 + ["discard"],
         "n_observers": [6, 10, 5, 8], "n_checklists": [40, 30, 20, 10],
         "top_name": ["Gore Rd", "Pond", None, "Elsewhere"],
         "top_name_observers": [4, 3, 0, 8],
     })
     out = syn.naming_summary(clusters, _config())
     split = dict(zip(out["split"]["named by"], out["split"]["clusters"], strict=True))
-    # Gore Rd: 4 of 6 agree. Pond: 3 of 10 is under 40%. -3 has no typed name. -4 is merged.
+    # Gore Rd: 4 of 6 agree. Pond: 3 of 10 is under 40%. -3 has no typed name. -4 is discarded.
     assert split == {"typed names agree": 1, "needs Nominatim: no typed name": 1,
                      "needs Nominatim: typed names disagree": 1}
     grid = out["rule_grid"].set_index("min observers")

@@ -6,7 +6,7 @@
 <title>Synthetic hotspots</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
-:root{--ink:#191919;--ink2:#5c5c5c;--line:#dcdcdc;--kept:#257de0;--merged:#f47230;--real:#00b894;--dropped:#666}
+:root{--ink:#191919;--ink2:#5c5c5c;--line:#dcdcdc;--kept:#257de0;--real:#00b894;--dropped:#666}
 html,body{height:100%;margin:0}
 body{display:flex;color:var(--ink);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
 #map{flex:1;background:#fff}
@@ -51,34 +51,28 @@ const SHAPE_ZOOM = 11, PIN_ZOOM = 13;
 const css = getComputedStyle(document.documentElement);
 const KINDS = {
   kept: {label: "Kept", mark: '<circle cx="9" cy="9" r="6.5"/>'},
-  merged: {label: "Merged into a real one", mark: '<path d="M9 1.5L16.5 9L9 16.5L1.5 9Z"/>'},
   dropped: {label: "Dropped", mark: '<path d="M4 4L14 14M14 4L4 14" fill="none" stroke-width="3" stroke-linecap="round"/>'},
   real: {label: "Real eBird hotspot", mark: '<rect x="3.5" y="3.5" width="11" height="11" rx="1.5"/>'},
 };
 for (const k in KINDS) KINDS[k].color = css.getPropertyValue("--" + k).trim();
-const EXTRAS = {links: "Merge arrows", shapes: "Shapes around pins", pins: "Personal pins"};
-const on = {kept: true, merged: true, dropped: true, real: true, links: true, shapes: true, pins: true};
+const EXTRAS = {shapes: "Shapes around pins", pins: "Personal pins"};
+const on = {kept: true, dropped: true, real: true, shapes: true, pins: true};
 const el = id => document.getElementById(id);
 const n = x => x.toLocaleString("en-US");
 const count = (x, word) => n(x) + " " + word + (x === 1 || word === "species" ? "" : "s");
 const C = DATA.config;
 
-const real = DATA.real.map(h => ({...h, kind: "real", merged: []}));
+const real = DATA.real.map(h => ({...h, kind: "real"}));
 const synthetic = DATA.synthetic.map(s => ({...s,
-  kind: s.outcome === "keep" ? "kept" : s.outcome === "merge" ? "merged" : "dropped",
+  kind: s.outcome === "keep" ? "kept" : "dropped",
   target: s.near === null ? null : real[s.near]}));
-for (const s of synthetic) if (s.kind === "merged") s.target.merged.push(s);
 const all = [...real, ...synthetic];
 const title = s => s.name || (s.target ? "Unnamed, near " + s.target.name : "Unnamed");
 
 function why(s) {
   const near = s.target ? s.target.name + ", " + s.km + " km away" : "";
-  const alike = s.jaccard === null ? "" : " (species similarity " + s.jaccard + ")";
   return {
-    keep: s.target && s.km <= C.overlap_km && C.overlap_rule === "merge"
-      ? "Kept: its species differ too much from " + near + alike
-      : "Kept. Nearest real hotspot: " + (near || "none nearby"),
-    merge: "Merged into " + near + alike,
+    keep: "Kept. Nearest real hotspot: " + (near || "none nearby"),
     discard: "Dropped: already covered by " + near,
     too_few_observers: "Dropped: " + count(s.observers, "observer") + ", needs " + C.min_observers,
     mostly_one_observer: "Dropped: one observer logged more than half of its checklists",
@@ -94,7 +88,6 @@ function popup(s) {
   if (s.kind === "real") {
     add("div", "Real eBird hotspot, " + count(s.species, "species"));
     if (s.joined) add("div", count(s.joined, "personal pin") + " joined it, " + count(s.joined_checklists, "checklist"));
-    if (s.merged.length) add("div", count(s.merged.length, "synthetic hotspot") + " merged into it: " + s.merged.map(m => m.name || "unnamed").join("; "));
     if (!s.in_db) add("div", "Not in the database: no species seen there in more than two different years", "why");
   } else {
     add("div", why(s));
@@ -124,7 +117,7 @@ el("setting").textContent = `At least ${C.min_cluster_size} pins and ${C.min_obs
   (C.cleanup_km ? `After clustering, pins closer to a real hotspot than to their cluster, or in no kept cluster, joined one within ${C.cleanup_km} km. ` : "") +
   (C.max_observer_share < 1 ? `One-birder rule: clusters where one person logged over ${100 * C.max_observer_share}% of the checklists` + (C.solo_observer_share ? ", not counting shared ones," : "") + " are dropped, and their pins go unused. " : "") +
   (C.home_checklists ? `Home-pin rule: pins with ${C.home_checklists}+ checklists, over ${100 * C.home_observer_share}% by one person who mostly stayed put, are left out. ` : "") +
-  ({merge: `Merged into a real hotspot within ${C.overlap_km} km when species similarity is ${C.min_jaccard} or more.`, keep: "Nothing is merged.", discard: `Dropped if a real hotspot is within ${C.overlap_km} km.`})[C.overlap_rule];
+  (C.overlap_rule === "discard" ? `Dropped if a real hotspot is within ${C.overlap_km} km.` : "");
 
 let map, draw = () => {}, select = () => {};
 if (!window.L) el("note").style.display = "block"; else start();
@@ -143,7 +136,6 @@ function start() {
     s.pinsPx = s.pins.map(([a, b]) => world([s.at[0] + a / 1e4, s.at[1] + b / 1e4]));
     for (const p of s.hullPx) s.box.extend(p);
   }
-  for (const s of synthetic) if (s.kind === "merged") s.box.extend(s.target.p);
 
   const PAD = 0.3;  // drawn beyond each edge, so a drag doesn't show blank map
   const pane = map.createPane("hotspots");
@@ -157,7 +149,6 @@ function start() {
     const k = s.kind, c = ctx;
     c.beginPath();
     if (k === "kept") c.arc(x, y, r, 0, 7);
-    else if (k === "merged") { const d = r * 1.25; c.moveTo(x, y - d); c.lineTo(x + d, y); c.lineTo(x, y + d); c.lineTo(x - d, y); c.closePath(); }
     else if (k === "real") c.rect(x - r * .85, y - r * .85, r * 1.7, r * 1.7);
     else { const d = r * .75; c.moveTo(x - d, y - d); c.lineTo(x + d, y + d); c.moveTo(x + d, y - d); c.lineTo(x - d, y + d); }
     if (k === "dropped") {
@@ -168,15 +159,6 @@ function start() {
       c.strokeStyle = s === picked ? "#191919" : "#fff"; c.lineWidth = s === picked ? 2.5 : 1.5; c.stroke();
     }
   }
-  function arrow(a, b, bold) {
-    const d = a.distanceTo(b);
-    if (d < 14) return;
-    const ux = (b.x - a.x) / d, uy = (b.y - a.y) / d, tx = b.x - ux * 7, ty = b.y - uy * 7, bx = tx - ux * 9, by = ty - uy * 9;
-    ctx.lineWidth = bold ? 3 : 2;
-    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(bx, by); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(tx, ty); ctx.lineTo(bx - uy * 5, by + ux * 5); ctx.lineTo(bx + uy * 5, by - ux * 5); ctx.closePath(); ctx.fill();
-  }
-
   draw = () => {
     const z = map.getZoom(), view = map.getSize(), pad = view.multiplyBy(PAD).round(), full = view.add(pad.multiplyBy(2));
     const dpr = Math.min(window.devicePixelRatio || 1, 2), scale = map.getZoomScale(z, 0);
@@ -195,7 +177,7 @@ function start() {
     ctx.lineJoin = ctx.lineCap = "round";
     size = z < 9 ? 3 : z < 11 ? 4 : z < 13 ? 5.5 : 7;
 
-    const own = s => s === picked || (picked && picked.kind === "real" && s.kind === "merged" && s.target === picked);
+    const own = s => s === picked;
     const near = all.filter(s => on[s.kind] && seen.intersects(s.box));
     if (on.shapes) for (const s of near) {
       const bold = own(s);
@@ -218,10 +200,6 @@ function start() {
         ctx.fill();
       }
       ctx.globalAlpha = 1;
-    }
-    if (on.links && on.real) {
-      ctx.strokeStyle = ctx.fillStyle = "#191919";
-      for (const s of near) if (s.kind === "merged") arrow(at(s.p), at(s.target.p), own(s));
     }
     hits = [];
     let top = null;
