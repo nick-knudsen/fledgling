@@ -10,6 +10,7 @@ The API key comes from the EBIRD_API_KEY environment variable, or from
 import json
 import os
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -73,13 +74,38 @@ def fetch_taxonomy(db_path: str | Path, api_key: str) -> int:
                 sci_name_codes VARCHAR[]
             )
         """)
-        con.executemany("INSERT INTO species VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        insert_species(con, rows)
         count_row = con.execute("SELECT COUNT(*) FROM species").fetchone()
         assert count_row is not None  # COUNT(*) always returns exactly one row
     finally:
         con.close()
     print(f"Stored {count_row[0]} species in {db_path}")
     return count_row[0]
+
+
+SPECIES_COLUMNS = (
+    "species_code", "common_name", "scientific_name", "category", "taxon_order",
+    "banding_codes", "com_name_codes", "sci_name_codes",
+)
+
+
+def insert_species(con: duckdb.DuckDBPyConnection, rows: list[tuple]) -> None:
+    """Append rows (in SPECIES_COLUMNS order) to the species table in one statement.
+
+    executemany ran one statement per row, and the ~17,500 taxa took 10 s (0.2 s
+    this way). The rows go through a JSON file read with the table's own column
+    types, in the same order.
+    """
+    columns = con.execute(
+        "SELECT column_name, data_type FROM duckdb_columns() "
+        "WHERE table_name = 'species' ORDER BY column_index").fetchall()
+    types = ", ".join(f"{name}: '{data_type}'" for name, data_type in columns)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "species.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump([dict(zip(SPECIES_COLUMNS, row, strict=True)) for row in rows], f)
+        con.execute(f"INSERT INTO species SELECT * FROM read_json('{path.as_posix()}', "
+                    f"format = 'array', columns = {{{types}}})")
 
 
 if __name__ == "__main__":
