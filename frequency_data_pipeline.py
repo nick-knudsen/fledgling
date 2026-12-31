@@ -514,28 +514,36 @@ def build_region_frequency_tables(con, observations: str, windows: str,
     back the years-present count used to tell regulars from vagrants.
     """
     log.info("  Counting region checklists and detections by week...")
-    # Aggregate once per county, year, week and species. A checklist has one
-    # date and one county, so these counts add up exactly to any window and
-    # region level, and the steps below work on a few rows per species and
-    # week instead of one row per checklist and species for every window and
-    # level (far slower for busy counties).
+    # Aggregate once per county, year, week and species, so the steps below work
+    # on a few rows per species and week instead of one row per checklist and
+    # species for every window and level (far slower for busy counties). A
+    # checklist is counted in the year of its latest copy in that county and
+    # week, so a group checklist whose copies carry different years (eBird group
+    # 10815074: June 24, 2018 and 2023) counts once, and each window's count is
+    # a sum over the years it covers. Rows stay for every year with a copy, with
+    # 0 where none is counted, so the year masks still see each year.
     week = ebird_week_sql("observation_date")
     codes = "country_code, state_code, county_code"
+
+    def county_year(columns: str, count: str) -> str:
+        return f"""
+        SELECT {codes}, year, week, {columns}
+            COUNT(*) FILTER (year = last_year)::UINTEGER AS {count}
+        FROM (
+            SELECT *, MAX(year) OVER (PARTITION BY {codes}, week, {columns} checklist_id)
+                AS last_year
+            FROM (
+                SELECT DISTINCT {codes}, YEAR(observation_date) AS year,
+                    {week}::UTINYINT AS week, {columns} checklist_id
+                FROM ({observations})
+                WHERE checklist_id IS NOT NULL
+            )
+        )
+        GROUP BY ALL"""
+
     con.execute(f"""--sql
-    CREATE OR REPLACE TABLE county_year_detections AS
-    SELECT {codes}, YEAR(observation_date) AS year, {week}::UTINYINT AS week, common_name,
-        COUNT(DISTINCT checklist_id)::UINTEGER AS k
-    FROM ({observations})
-    WHERE checklist_id IS NOT NULL
-    GROUP BY ALL
-    ;
-    CREATE OR REPLACE TABLE county_year_checklists AS
-    SELECT {codes}, YEAR(observation_date) AS year, {week}::UTINYINT AS week,
-        COUNT(DISTINCT checklist_id)::UINTEGER AS n
-    FROM ({observations})
-    WHERE checklist_id IS NOT NULL
-    GROUP BY ALL
-    ;
+    CREATE OR REPLACE TABLE county_year_detections AS {county_year("common_name,", "k")};
+    CREATE OR REPLACE TABLE county_year_checklists AS {county_year("", "n")};
     """)
 
     def by_region(table: str, columns: str, aggregate: str) -> str:
