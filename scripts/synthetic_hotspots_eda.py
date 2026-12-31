@@ -2,7 +2,7 @@
 
 Run it on a state download (Vermont, Massachusetts) before the world build to
 choose the synthetic hotspot overlap rule, check the hotspot name flags, and
-measure how much bigger the recent-years windows make the tables:
+count the rows the recent-years windows have:
 
     uv run --group pipeline python scripts/synthetic_hotspots_eda.py \\
         data/raw/ebd_US-VT_relNov-2026.txt.gz --out data/eda/US-VT \\
@@ -58,9 +58,8 @@ def to_parquet(ebd_path: Path, out: Path) -> Path:
 USED_COLUMNS = {
     "CATEGORY", "COMMON NAME", "EXOTIC CODE", "OBSERVATION COUNT", "COUNTRY", "COUNTRY CODE",
     "STATE", "STATE CODE", "COUNTY", "COUNTY CODE", "LOCALITY", "LOCALITY ID", "LOCALITY TYPE",
-    "LATITUDE", "LONGITUDE", "OBSERVATION DATE", "TIME OBSERVATIONS STARTED", "OBSERVER ID",
-    "SAMPLING EVENT IDENTIFIER", "PROTOCOL NAME", "DURATION MINUTES", "EFFORT DISTANCE KM",
-    "NUMBER OBSERVERS", "ALL SPECIES REPORTED", "GROUP IDENTIFIER",
+    "LATITUDE", "LONGITUDE", "OBSERVATION DATE", "OBSERVER ID", "SAMPLING EVENT IDENTIFIER",
+    "PROTOCOL NAME", "ALL SPECIES REPORTED", "GROUP IDENTIFIER",
 }
 
 
@@ -99,7 +98,9 @@ def table(df: pd.DataFrame) -> str:
 
 
 def measure_windows(source_sql: str, latest_year: int | None) -> pd.DataFrame:
-    """Build this state's tables like the pipeline does and count rows per window."""
+    """Build this state's hotspot counts like the pipeline does (without synthetic
+    hotspots) and count the rows each window has. The windows are columns on the
+    same rows, so the recent ones add no rows."""
     con = duckdb.connect()
     fdp.build_region_tables(con, source_sql, latest_year)
     rows = []
@@ -108,14 +109,13 @@ def measure_windows(source_sql: str, latest_year: int | None) -> pd.DataFrame:
     for w in (fdp.ALL_YEARS, *fdp.RECENT_WINDOWS):
         k_col, _ = window_count_columns(w)
         n = con.execute(f"SELECT COUNT(*) FROM region_counts WHERE {k_col} > 0").fetchone()
-        rows.append({"table": "region_counts", "window_years": w, "rows": n[0] if n else 0})
+        rows.append({"window": f"latest {w} years" if w else "all years",
+                     "rows with detections": n[0] if n else 0})
     con.close()
     df = pd.DataFrame(rows)
-    base = df[df["window_years"] == 0].set_index("table")["rows"]
-    total = df.groupby("table")["rows"].sum()
-    out = pd.DataFrame({"all years only": base, "with 10y and 5y": total,
-                        "growth": (total / base).round(2)}).reset_index()
-    return out
+    counts = df["rows with detections"]
+    df["share of all-years rows"] = (counts / max(1, int(counts.iloc[0]))).round(3)
+    return df
 
 
 def name_flags(source_sql: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -285,7 +285,9 @@ def main() -> None:
               "", table(assigned) if len(assigned) else "", ""]
 
     lines += ["## Size of the recent-years windows", "",
-              "Rows this state's data makes, built the way the pipeline builds them:", "",
+              "Rows of hotspot, day and species this state's data makes, without synthetic "
+              "hotspots. Each window is a pair of columns on the same rows, so the recent "
+              "windows make rows wider and add none:", "",
               table(measure_windows(source, args.latest_year)), ""]
 
     if args.ebd_file.suffix != ".parquet":
