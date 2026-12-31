@@ -123,6 +123,14 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   API returns `synthetic` per hotspot, the result cards tag them "Unofficial", and the recent
   sightings lookup skips them (they aren't on eBird).
 
+Memory: `--memory` (2 GB) is meant to hold the whole stage, workers included, however many
+locations there are. Sightings are first cut down to one row per checklist, which DuckDB can spill
+to disk, and each location's observer lists, which it can't, are built for 500,000 locations at a
+time. Python then reads whole counties in batches of about 100,000 locations, and which location
+went where is kept in the scratch database. DuckDB gets half of the limit, because it also uses
+memory it doesn't count, and a fifth while the workers are clustering. Each worker adds to the
+total, so use fewer `--workers` if the machine is tight.
+
 `data/synthetic/clusters.parquet` keeps every cluster with the numbers behind its outcome.
 
 ## Years present (vagrant cutoff)

@@ -214,10 +214,10 @@ def test_real_hotspots_take_their_locations_before_clustering():
     assert clusters["locality_id"].tolist() == [-1]
     assert joined.groupby("hotspot_id")["by_name"].agg(["size", "all"]).to_numpy().tolist() == [
         [8, False], [8, True]]
-    mapping = syn._member_mapping(clusters.assign(action="too_few_observers", name="x",
-                                                  nearest_hotspot_id=None),
-                                  pd.DataFrame(columns=["cluster_id", "member_locality_id"]),
-                                  joined, HOTSPOTS)
+    con.register("_clusters", clusters.assign(action="too_few_observers", name="x",
+                                              nearest_hotspot_id=-1))
+    con.register("hotspot_locs", HOTSPOTS)
+    mapping = con.execute(syn.MEMBER_MAPPING_SQL).fetchdf()
     assert mapping.groupby("target_locality_id").size().to_dict() == {901: 8, 902: 8}
     assert not mapping["synthetic"].any()
 
@@ -284,6 +284,38 @@ def test_personal_locations_count_checklists_per_observer():
         summary = syn.summarize_cluster(pd.DataFrame([location, location]),
                                         _config(solo_observer_share=solo))
         assert (summary["n_observers"], summary["top_observer_checklists"]) == (2, top)
+
+
+def test_collecting_in_pieces_gives_the_same_locations():
+    # 20 locations: several species rows per checklist, some shared, some
+    # without an observer, and location 3 with two spellings of its name.
+    rows = pd.DataFrame([
+        {"locality_id": place, "observer_id": None if visit == 4 else visit % 3 + 1,
+         "sampling_id": place * 100 + visit, "group_id": place * 10 if visit < 2 else None,
+         "protocol": "Stationary" if visit % 2 else "Traveling",
+         "locality": "Pond " if place == 3 and visit == 2 else "Pond",
+         "latitude": 44.0 + place / 100}
+        for place in range(20) for visit in range(5) for _species in range(3)])
+    rows = rows.astype({"observer_id": "Int64", "group_id": "Int64"}).assign(
+        locality_type="P", longitude=-73.0, country="", country_code="US", state="",
+        state_code="US-VT", county="", county_code="US-VT-007")
+    con = duckdb.connect()
+    con.register("rows", rows)
+    columns = "* EXCLUDE (locality), TRIM(locality) AS locality"
+    whole = con.execute(f"SELECT {columns} FROM ({syn.personal_locations_sql('FROM rows')}) "
+                        "ORDER BY locality_id").fetchdf()
+    for chunk in (100, 6):
+        syn.collect_personal(con, "SELECT * FROM rows", chunk)
+        pieces = con.execute(f"SELECT {columns} FROM personal ORDER BY locality_id").fetchdf()
+        pd.testing.assert_frame_equal(pieces, whole)
+    assert con.execute("SHOW TABLES").fetchall() == [("personal",), ("rows",)]
+
+
+def test_share_of_a_memory_limit():
+    assert syn._share_of("2GB", 0.5) == "1GB"
+    assert syn._share_of("1.5 GiB", 0.2) == "0.3GiB"
+    with pytest.raises(ValueError, match="80%"):
+        syn._share_of("80%", 0.5)
 
 
 def test_a_guide_on_every_shared_checklist_does_not_drop_a_lodge():
