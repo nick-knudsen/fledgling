@@ -66,6 +66,10 @@ class SyntheticConfig:
     # checklists: mostly someone's home, which a few others visited. 1 turns
     # this off.
     max_observer_share: float = 0.5
+    # Only an observer's checklists without company count towards that share, so
+    # a guide who shares every checklist with guests doesn't get a lodge dropped.
+    # False counts shared (group) checklists too.
+    solo_observer_share: bool = True
     # A personal location is left out altogether, of real hotspots too, if it
     # looks like a busy home: at least home_checklists checklists, more than
     # home_observer_share of them by one observer, who was stationary for at
@@ -142,7 +146,8 @@ _TILE = ("COALESCE(NULLIF(ANY_VALUE(county_code), ''), NULLIF(ANY_VALUE(state_co
 def personal_locations_sql(source_sql: str) -> str:
     """One row per personal location. observer_checklists[i] is how many
     checklists observers[i] has there; a group checklist counts for each of its
-    observers, but once in `checklists`. stationary_share is the share of its
+    observers, but once in `checklists`; observer_solo_checklists leaves group
+    checklists out. stationary_share is the share of its
     busiest observer's checklists that were stationary counts."""
     return f"""
     SELECT
@@ -158,6 +163,8 @@ def personal_locations_sql(source_sql: str) -> str:
             FILTER (WHERE observer_id IS NOT NULL), []) AS observers,
         COALESCE(LIST(alone + LEN(outings) ORDER BY observer_id)
             FILTER (WHERE observer_id IS NOT NULL), []) AS observer_checklists,
+        COALESCE(LIST(alone ORDER BY observer_id)
+            FILTER (WHERE observer_id IS NOT NULL), []) AS observer_solo_checklists,
         (SUM(alone) + LEN(LIST_DISTINCT(FLATTEN(LIST(outings)))))::BIGINT AS checklists,
         COALESCE(ARG_MAX(stationary / copies, (alone + LEN(outings), -observer_id))
             FILTER (WHERE observer_id IS NOT NULL), 0) AS stationary_share
@@ -423,7 +430,8 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
     observers, who = np.unique(
         np.concatenate([np.asarray(o, dtype=np.int64) for o in members["observers"]]),
         return_inverse=True)
-    each = np.concatenate([np.asarray(n, dtype=np.int64) for n in members["observer_checklists"]])
+    counted = "observer_solo_checklists" if config.solo_observer_share else "observer_checklists"
+    each = np.concatenate([np.asarray(n, dtype=np.int64) for n in members[counted]])
     first = members.iloc[0]
     return {
         "locality_id": -int(members["locality_id"].min()),
@@ -436,6 +444,7 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
         "n_locations": len(members),
         "n_observers": len(observers),
         "n_checklists": int(weights.sum()),
+        # The most by one observer that count towards max_observer_share.
         "top_observer_checklists": int(np.bincount(who, weights=each).max(initial=0)),
         "radius_km": float(np.quantile(dist, 0.9)),
         "typed_name": agreed_name(members["locality"], members["observers"], len(observers),

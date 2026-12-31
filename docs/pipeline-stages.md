@@ -76,7 +76,10 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
 - A cluster is dropped if one observer logged more than half of its checklists
   (`--max-observer-share`): most of those are someone's home that a few others visited, and on
   Vermont they held three quarters of the synthetic checklists. Its locations go unused rather
-  than to a real hotspot nearby, which one busy home would swamp.
+  than to a real hotspot nearby, which one busy home would swamp. Only the observer's checklists
+  without company count, so a guide who shares every checklist with guests doesn't get a lodge
+  dropped; `--no-solo-observer-share` counts shared ones too. The 10 observers always include
+  everyone on a shared checklist.
 - Busy homes are left out first, of real hotspots too: a personal location with at least 200
   checklists (`--home-checklists`), over 90% of them one observer's, who was stationary for at
   least 80%. On Vermont a few such homes held nearly all the checklists of the hotspot next to
