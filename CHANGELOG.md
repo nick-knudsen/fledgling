@@ -26,10 +26,12 @@ Entries from before 1.0.0 are grouped by date only.
 - `hotspot_checklists` is its own pipeline stage, built from eBird's sampling event file instead of each region's
   observations, with a `complete` column. The world build needs the Sampling Event Data download beside the EBD and
   stops early with download steps when it's missing; `--no-effort` skips the stage.
-- Each country's pass counts checklists and detections once per hotspot, year and day, then sums them into the
-  window columns, instead of copying every sighting once per window first. It also reads only hotspot rows and the
-  personal locations synthetic hotspots take in, instead of copying every observation. detection_counts is unchanged;
-  on 15M generated rows the pass went from 41 s to 19 s.
+- Each country's pass counts each checklist once per hotspot and day of year, with the latest year it has there,
+  then sums those into the window columns, instead of copying every sighting once per window first. It rolls the
+  seven-day counts only onto days that have checklists, reads only hotspot rows and the personal locations synthetic
+  hotspots take in instead of copying every observation, and keeps its scratch database in memory (spilling to the
+  temp folder past the memory limit). detection_counts is unchanged; on 15M generated rows the pass went from 41 s
+  to 17 s, and a dense 10M-row piece from 10 s to 3.4 s.
 - The world split writes the largest countries (US, Canada, Australia, Britain, India, Spain) by state, so they no
   longer get rewritten by state before processing. A run that stops partway through one of them resumes with its
   remaining states.
