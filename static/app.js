@@ -403,6 +403,27 @@ function restoreRegionArea(body) {
 }
 
 function restoreDrivingArea(body, name) {
+    if (body.origin_lat != null && body.destination_lat != null) {
+        // Along a route
+        setDrivingKind("route");
+        centerLat = body.origin_lat;
+        centerLon = body.origin_lon;
+        destLat = body.destination_lat;
+        destLon = body.destination_lon;
+        locationName = name || `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
+        locationInput.value = locationName;
+        locationSelected.textContent = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
+        const route = lastResultsData?.route;
+        destName = route?.destination?.name || `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
+        destinationInput.value = destName;
+        document.getElementById("destination-selected").textContent =
+            `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
+        document.getElementById("route-extra-minutes").value = body.extra_minutes;
+        routePins = new Map((body.pinned_stops || []).map(p => [p.locality_id, p.stay_minutes ?? null]));
+        routeExcluded = [...(body.exclude_locality_ids || [])];
+        return;
+    }
+    setDrivingKind("location");
     if (body.center_lat == null || body.center_lon == null) return;
     centerLat = body.center_lat;
     centerLon = body.center_lon;
@@ -502,7 +523,11 @@ function updateOptimizeBtn() {
         targetsOk = allObservations.length > 0;
     }
 
-    if (searchMode === "driving") {
+    if (searchMode === "driving" && drivingKind === "route") {
+        const extra = parseInt(document.getElementById("route-extra-minutes").value);
+        const routeOk = centerLat != null && destLat != null && extra > 0;
+        btn.disabled = !(targetsOk && routeOk);
+    } else if (searchMode === "driving") {
         const maxMin = parseInt(document.getElementById("max-driving-minutes").value);
         const drivingOk = centerLat != null && centerLon != null && maxMin > 0;
         btn.disabled = !(targetsOk && drivingOk);
@@ -597,6 +622,12 @@ fetch("/api/region-names")
     .then(data => { regionNames = data; });
 
 let searchMode = "region"; // "region" or "driving"
+// Under driving time: "location" (within a drive of one place) or "route"
+// (birding stops on the way from one place to another).
+let drivingKind = "location";
+let destLat = null;
+let destLon = null;
+let destName = null;
 let centerLat = null;
 let centerLon = null;
 let locationName = null;
@@ -1227,6 +1258,89 @@ function addScrollWheel(id, min, max) {
 }
 addScrollWheel("max-driving-minutes", 1, 480);
 document.getElementById("max-driving-minutes").addEventListener("input", updateOptimizeBtn);
+addScrollWheel("route-extra-minutes", 1, 480);
+document.getElementById("route-extra-minutes").addEventListener("input", updateOptimizeBtn);
+
+// Driving time: from a location, or along a route
+function setDrivingKind(kind) {
+    drivingKind = kind;
+    document.querySelectorAll(".driving-kind-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.kind === kind);
+    });
+    document.getElementById("radius-inputs").style.display = kind === "location" ? "" : "none";
+    document.getElementById("route-inputs").style.display = kind === "route" ? "" : "none";
+    updateOptimizeBtn();
+}
+document.querySelectorAll(".driving-kind-btn").forEach(btn => {
+    btn.addEventListener("click", () => setDrivingKind(btn.dataset.kind));
+});
+
+// Destination search, like the location search above
+const destinationInput = document.getElementById("destination-input");
+const destinationDropdown = document.getElementById("destination-dropdown");
+let destinationTimeout = null;
+let activeDestinationIndex = -1;
+
+function selectDestination(result) {
+    destLat = parseFloat(result.lat);
+    destLon = parseFloat(result.lon);
+    destName = result.display_name;
+    destinationInput.value = result.display_name;
+    destinationDropdown.classList.remove("open");
+    document.getElementById("destination-selected").textContent =
+        `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
+    updateOptimizeBtn();
+}
+
+destinationInput.addEventListener("input", () => {
+    const q = destinationInput.value.trim();
+    if (q.length < 3) {
+        destinationDropdown.classList.remove("open");
+        return;
+    }
+    clearTimeout(destinationTimeout);
+    destinationTimeout = setTimeout(async () => {
+        try {
+            const resp = await fetch(
+                `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&limit=5`,
+                { headers: { "Accept-Language": "en" } }
+            );
+            const results = await resp.json();
+            destinationDropdown.innerHTML = "";
+            activeDestinationIndex = -1;
+            results.forEach(r => {
+                const item = document.createElement("div");
+                item.className = "location-dropdown-item";
+                item.textContent = r.display_name;
+                item.addEventListener("mousedown", (e) => {
+                    e.preventDefault();
+                    selectDestination(r);
+                });
+                destinationDropdown.appendChild(item);
+            });
+            destinationDropdown.classList.toggle("open", results.length > 0);
+        } catch {
+            destinationDropdown.classList.remove("open");
+        }
+    }, 300);
+});
+destinationInput.addEventListener("keydown", (e) => {
+    const items = destinationDropdown.querySelectorAll(".location-dropdown-item");
+    if (!items.length) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        activeDestinationIndex = e.key === "ArrowDown"
+            ? Math.min(activeDestinationIndex + 1, items.length - 1)
+            : Math.max(activeDestinationIndex - 1, 0);
+        items.forEach((el, i) => el.classList.toggle("active", i === activeDestinationIndex));
+    } else if (e.key === "Enter" && activeDestinationIndex >= 0) {
+        e.preventDefault();
+        items[activeDestinationIndex].dispatchEvent(new MouseEvent("mousedown"));
+    }
+});
+destinationInput.addEventListener("blur", () => {
+    setTimeout(() => destinationDropdown.classList.remove("open"), 150);
+});
 
 locationInput.addEventListener("blur", () => {
     locationDropdown.scrollTop = 0;
@@ -1593,6 +1707,11 @@ document.getElementById("optimize-btn").addEventListener("click", async () => {
 });
 
 async function runOptimization(k = RESULTS_PER_LOAD) {
+    if (searchMode === "driving" && drivingKind === "route") {
+        routePins = new Map();
+        routeExcluded = [];
+        return runRoutePlan();
+    }
     const btnLabel = activeTripId ? "Re-optimize Trip" : "Find Hotspots";
     resultsMode = "explore";
     const btn = document.getElementById("optimize-btn");
@@ -1763,6 +1882,269 @@ async function loadMoreResults() {
     openIds.forEach(id => toggleHotspotBody(id));
 }
 
+// --- Birding along a route --------------------------------------------------
+// The user's changes to the suggested stops: stops to keep (with the stay they
+// set, or null to let the optimizer pick it) and stops to leave out. The rest
+// of the plan is refitted around them on every change.
+let routePins = new Map(); // locality_id -> stay minutes or null
+let routeExcluded = [];
+const ROUTE_STAY_STEP = 10;
+// A plan with a ferry anywhere gets this line. One place to change or remove it.
+const FERRY_NOTE = "This trip crosses a ferry. Check the ferry schedule before you go.";
+
+async function runRoutePlan() {
+    const btnLabel = activeTripId ? "Re-optimize Trip" : "Find Hotspots";
+    resultsMode = "explore";
+    const btn = document.getElementById("optimize-btn");
+    btn.disabled = true;
+    btn.textContent = "Planning...";
+    const noun = activeTripId ? lastResultsData?.noun || "targets" : targetNoun();
+
+    const body = {
+        start_date: getDateValue("start"),
+        end_date: getDateValue("end"),
+        origin_lat: centerLat,
+        origin_lon: centerLon,
+        destination_lat: destLat,
+        destination_lon: destLon,
+        extra_minutes: parseInt(document.getElementById("route-extra-minutes").value),
+        pinned_stops: [...routePins].map(([id, stay]) =>
+            stay == null ? { locality_id: id } : { locality_id: id, stay_minutes: stay }),
+        exclude_locality_ids: routeExcluded,
+        confidence: getConfidence(),
+        include_recent: false,
+    };
+    if (targetMode === "search") {
+        body.target_species = selectedSpeciesList.map(sp => sp.comName).filter(s => !seenSpecies.has(s));
+    } else if (lifelistSource === "fresh") {
+        body.life_list = [...seenSpecies];
+    } else {
+        body.life_list = [...new Set([...lifeList, ...seenSpecies])];
+    }
+    lastRequestBody = body;
+
+    try {
+        const resp = await fetch("/api/route-plan", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+            let msg = `Server error (${resp.status}). Please try again.`;
+            try { msg = (await resp.json()).detail || msg; } catch { /* keep the status */ }
+            throw new Error(msg);
+        }
+        const route = await resp.json();
+        route.origin = { lat: centerLat, lon: centerLon, name: locationName };
+        route.destination = { lat: destLat, lon: destLon, name: destName };
+        const asHotspot = (h) => ({ ...h, drive_minutes: h.minutes_from_start });
+        const data = {
+            route,
+            noun,
+            hotspots: [...route.stops, ...route.alternatives].map(asHotspot),
+            total_expected_lifers: route.total_expected_lifers,
+            num_candidate_hotspots: route.num_candidate_hotspots,
+            num_potential_lifers: route.num_potential_lifers,
+            species_combined_probs: route.species_combined_probs,
+            has_more: false,
+        };
+        newlyLoadedIds.clear();
+        startRecentSightings(data.hotspots.slice(0, route.stops.length));
+        // Keep the map and the open cards when only the stops changed
+        const openIds = [...document.querySelectorAll(".hotspot-card:has(.hotspot-body.open)")]
+            .map(card => card.dataset.localityId);
+        if (lastResultsData?.route && document.getElementById("map")) {
+            lastResultsData = data;
+            updateMap();
+            renderResultsView();
+            openIds.forEach(id => toggleHotspotBody(id));
+        } else {
+            renderResults(data);
+        }
+        markTripDirty();
+    } catch (err) {
+        const msg = err instanceof TypeError
+            ? "Connection lost. Please check your internet and try again."
+            : err.message;
+        setMapFullscreen(false);
+        document.getElementById("results").innerHTML =
+            `<div class="empty-state"><p>${msg}</p></div>`;
+    } finally {
+        btn.disabled = false;
+        btn.textContent = btnLabel;
+        updateOptimizeBtn();
+    }
+}
+
+// Re-plan after a change to the stops, from the original search's settings.
+function replanRoute() {
+    const body = lastRequestBody;
+    centerLat = body.origin_lat;
+    centerLon = body.origin_lon;
+    destLat = body.destination_lat;
+    destLon = body.destination_lon;
+    document.getElementById("route-extra-minutes").value = body.extra_minutes;
+    runRoutePlan();
+}
+
+function escapeText(text) {
+    const el = document.createElement("span");
+    el.textContent = text;
+    return el.innerHTML;
+}
+
+function routeStopMeta(h) {
+    const parts = [`${formatDriveMinutes(h.minutes_from_start)} from the start`];
+    parts.push(h.detour_minutes > 0 ? `+${h.detour_minutes} min driving` : "on the way");
+    if (h.by_ferry) parts.push("+ ferry");
+    if (h.off_road_km != null) {
+        parts.push(`${h.off_road_km} km from ${h.from_landing ? "ferry landing" : "nearest road"}`);
+    }
+    return `<span class="drive-info">${parts.join(" · ")}</span>`;
+}
+
+function hotspotLinks(h) {
+    return `${h.county || regionName(h.state) || ""} &middot;
+        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
+        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a>`;
+}
+
+function renderRouteView() {
+    const data = lastResultsData;
+    const route = data.route;
+    const container = document.getElementById("results-view-container");
+    const noun = data.noun || "targets";
+    const byId = Object.fromEntries(data.hotspots.map(h => [h.locality_id, h]));
+    const stops = route.stops.map(s => byId[s.locality_id]);
+    const alternatives = route.alternatives.map(s => byId[s.locality_id]);
+
+    let html = "";
+    if (route.ferry_on_route) html += `<div class="route-note">${FERRY_NOTE}</div>`;
+    html += `
+        <div class="section-title-row">
+            <div class="section-title">Suggested Stops</div>
+            <div class="expand-collapse-btns">
+                <button class="expand-collapse-btn" id="expand-all-btn">Expand All</button>
+                <button class="expand-collapse-btn" id="collapse-all-btn">Collapse All</button>
+            </div>
+        </div>
+        <div class="route-ends">
+            <span class="route-end-dot">S</span> ${escapeText(route.origin.name || "Start")}
+            <span class="route-arrow">&rarr;</span>
+            <span class="route-end-dot">E</span> ${escapeText(route.destination.name || "End")}
+            <span class="route-direct">${formatDriveMinutes(route.direct_minutes)} without stops</span>
+        </div>
+    `;
+    if (stops.length === 0) {
+        html += `<div class="empty-state"><p>No stops fit in ${route.extra_minutes} extra minutes. Try more time.</p></div>`;
+    }
+    stops.forEach((h, i) => {
+        html += `
+            <div class="hotspot-card route-stop" data-locality-id="${h.locality_id}">
+                <div class="hotspot-header">
+                    <span class="rank">${stopLetter(i)}</span>
+                    <span class="name">${h.locality}${routeStopMeta(h)}</span>
+                    <span class="stay-control" title="Time birding here">
+                        <button type="button" class="stay-btn" data-locality-id="${h.locality_id}" data-delta="-${ROUTE_STAY_STEP}" aria-label="Shorter stay"${h.stay_minutes <= ROUTE_STAY_STEP ? " disabled" : ""}>&minus;</button>
+                        <span class="stay-value${h.stay_fixed ? " stay-set" : ""}">${h.stay_minutes} min</span>
+                        <button type="button" class="stay-btn" data-locality-id="${h.locality_id}" data-delta="${ROUTE_STAY_STEP}" aria-label="Longer stay">+</button>
+                    </span>
+                    <span class="gain-group">
+                        <span class="gain">+${h.added_expected.toFixed(2)} ${noun}</span>
+                        <span class="gain-marginal">${h.added_minutes} min in all</span>
+                    </span>
+                    <button class="remove-itinerary-btn route-remove-btn" data-locality-id="${h.locality_id}" title="Remove this stop"></button>
+                </div>
+                <div class="hotspot-body">
+                    <div class="hotspot-meta">${hotspotLinks(h)}</div>
+                    <div class="form-hint" style="margin: 0.25rem 0 0.5rem;">Chances below are for a ${h.stay_minutes}-minute stay. Dropping this stop would lose ${h.added_expected.toFixed(2)} expected ${noun} and give back ${h.added_minutes} minutes.</div>
+                    ${speciesTable(h)}
+                </div>
+            </div>
+        `;
+    });
+    if (stops.length > 0) {
+        html += `<button type="button" class="list-more-btn" id="route-to-plan-btn">Use these stops in Plan</button>`;
+    }
+    if (alternatives.length > 0) {
+        html += `<div class="section-title" style="margin-top: 1.5rem;">Other Stops You Could Add</div>`;
+        alternatives.forEach(h => {
+            html += `
+                <div class="hotspot-card route-alt${h.fits ? "" : " route-alt-tight"}" data-locality-id="${h.locality_id}">
+                    <div class="hotspot-header">
+                        <span class="name">${h.locality}${routeStopMeta(h)}</span>
+                        <span class="gain-group">
+                            <span class="gain">+${h.added_expected.toFixed(2)} ${noun}</span>
+                            <span class="gain-marginal">${h.added_minutes} min, with a ${h.stay_minutes}-min stay</span>
+                            ${h.fits ? "" : `<span class="gain-note">More than the time left</span>`}
+                        </span>
+                        <button class="add-itinerary-btn route-add-btn" data-locality-id="${h.locality_id}" title="Add this stop">+</button>
+                    </div>
+                    <div class="hotspot-body">
+                        <div class="hotspot-meta">${hotspotLinks(h)}</div>
+                        ${speciesTable(h)}
+                    </div>
+                </div>
+            `;
+        });
+    }
+    container.innerHTML = html;
+    wireSeeAllButtons(container, data.hotspots);
+
+    container.querySelectorAll(".hotspot-card[data-locality-id]").forEach(card => {
+        const locId = card.dataset.localityId;
+        card.querySelector(".hotspot-header").addEventListener("click", (e) => {
+            if (e.target.closest("button")) return;
+            toggleHotspotBody(locId);
+        });
+        card.addEventListener("mouseenter", () => highlightHotspot(locId, true));
+        card.addEventListener("mouseleave", () => highlightHotspot(locId, false));
+    });
+    container.querySelectorAll(".stay-btn").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const id = parseInt(btn.dataset.localityId);
+            const stop = byId[id];
+            routePins.set(id, Math.max(ROUTE_STAY_STEP, stop.stay_minutes + parseInt(btn.dataset.delta)));
+            replanRoute();
+        });
+    });
+    container.querySelectorAll(".route-remove-btn").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const id = parseInt(btn.dataset.localityId);
+            routePins.delete(id);
+            routeExcluded.push(id);
+            replanRoute();
+        });
+    });
+    container.querySelectorAll(".route-add-btn").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const id = parseInt(btn.dataset.localityId);
+            routePins.set(id, null);
+            routeExcluded = routeExcluded.filter(x => x !== id);
+            replanRoute();
+        });
+    });
+    document.getElementById("route-to-plan-btn")?.addEventListener("click", () => {
+        itinerary = stops.map(h => ({ ...h }));
+        markItineraryDirty();
+        resultsMode = "plan";
+        document.querySelectorAll(".results-mode-btn").forEach(b => {
+            b.classList.toggle("active", b.dataset.mode === "plan");
+        });
+        renderResultsView();
+        updateMap();
+    });
+    document.getElementById("expand-all-btn").addEventListener("click", () => {
+        container.querySelectorAll(".hotspot-body").forEach(b => b.classList.add("open"));
+    });
+    document.getElementById("collapse-all-btn").addEventListener("click", () => {
+        container.querySelectorAll(".hotspot-body").forEach(b => b.classList.remove("open"));
+    });
+}
+
 function renderResults(data) {
     setMapFullscreen(false);
     const el = document.getElementById("results");
@@ -1897,7 +2279,23 @@ function updateMap(fitToResults = false) {
     // Collect all marker data, then add in z-order (lowest priority first)
     const markerEntries = [];
 
-    if (lastResultsData) {
+    const route = lastResultsData?.route;
+    if (route && resultsMode === "explore") {
+        // Suggested stops by letter in driving order; other stops by number
+        const stopIds = route.stops.map(s => s.locality_id);
+        lastResultsData.hotspots.forEach(h => {
+            resultIds.add(h.locality_id);
+            const stopIdx = stopIds.indexOf(h.locality_id);
+            const isStop = stopIdx !== -1;
+            const altIdx = route.alternatives.findIndex(a => a.locality_id === h.locality_id);
+            markerEntries.push({
+                locality_id: h.locality_id, lat: h.latitude, lng: h.longitude,
+                label: isStop ? stopLetter(stopIdx) : String(altIdx + 1),
+                markerClass: isStop ? "map-marker-inner itinerary-marker" : "map-marker-inner route-alt-marker",
+                inItinerary: isStop, order: isStop ? stopIdx : altIdx, isResult: true,
+            });
+        });
+    } else if (lastResultsData) {
         // Compute adjusted ranking by marginal gain accounting for itinerary
         const itinMiss = {};
         itinerary.forEach(h => {
@@ -1923,7 +2321,16 @@ function updateMap(fitToResults = false) {
         });
     }
 
+    if (route) {
+        // The trip's start and end
+        [["origin", "S", route.origin], ["destination", "E", route.destination]].forEach(([key, label, p]) => {
+            markerEntries.push({ locality_id: key, lat: p.lat, lng: p.lon, label,
+                markerClass: "map-marker-inner route-end-marker", inItinerary: true, order: -1, isResult: true });
+        });
+    }
+
     itinerary.forEach((it, idx) => {
+        if (route && resultsMode === "explore") return;
         if (resultIds.has(it.locality_id)) return;
         markerEntries.push({ locality_id: it.locality_id, lat: it.latitude, lng: it.longitude, label: stopLetter(idx), markerClass: "map-marker-inner itinerary-marker", inItinerary: true, order: idx, isResult: false });
     });
@@ -1994,7 +2401,11 @@ async function updateDrivingTime() {
     const el = document.getElementById("driving-time-value");
     if (!el) return;
 
-    const routeKey = itinerary.map(h => h.locality_id).join(",");
+    // A route search's plan starts and ends at the trip's ends
+    const ends = lastResultsData?.route;
+    const routeKey = (ends ? `${ends.origin.lat},${ends.origin.lon};` : "")
+        + itinerary.map(h => h.locality_id).join(",")
+        + (ends ? `;${ends.destination.lat},${ends.destination.lon}` : "");
     if (routeKey === lastRouteKey) {
         el.textContent = lastDrivingTime;
         return;
@@ -2004,13 +2415,18 @@ async function updateDrivingTime() {
     lastRouteKey = routeKey;
     const requestId = ++routeRequestId;
     if (!el) return;
-    if (itinerary.length < 2) {
+    if (itinerary.length < (ends ? 1 : 2)) {
         lastDrivingTime = "—";
         el.textContent = lastDrivingTime;
         return;
     }
     el.textContent = "...";
-    const coords = itinerary.map(h => `${h.longitude},${h.latitude}`).join(";");
+    const points = itinerary.map(h => `${h.longitude},${h.latitude}`);
+    if (ends) {
+        points.unshift(`${ends.origin.lon},${ends.origin.lat}`);
+        points.push(`${ends.destination.lon},${ends.destination.lat}`);
+    }
+    const coords = points.join(";");
     try {
         const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`);
         if (requestId !== routeRequestId) return;
@@ -2060,7 +2476,24 @@ function renderMetrics() {
     const isSearch = targetMode === "search";
     const noun = data.noun || "targets";
 
-    if (resultsMode === "explore") {
+    if (resultsMode === "explore" && data.route) {
+        const r = data.route;
+        const over = r.extra_minutes_used > r.extra_minutes;
+        metricsEl.innerHTML = `<div class="metrics">
+            <div class="metric-card">
+                <div class="value">${r.total_expected_lifers.toFixed(2)}</div>
+                <div class="label">Expected ${noun}</div>
+            </div>
+            <div class="metric-card">
+                <div class="value${over ? " over-budget" : ""}">${r.extra_minutes_used} min</div>
+                <div class="label">Of ${r.extra_minutes} extra min (${r.drive_minutes_added} driving)</div>
+            </div>
+            <div class="metric-card">
+                <div class="value">${r.stops.length}</div>
+                <div class="label">Stops</div>
+            </div>
+        </div>`;
+    } else if (resultsMode === "explore") {
         const avgLifers = data.hotspots.length > 0
             ? (data.hotspots.reduce((sum, h) => sum + h.target_species.reduce((s, sp) => s + sp.probability, 0), 0) / data.hotspots.length).toFixed(2)
             : "0";
@@ -2246,6 +2679,7 @@ function wireSeeAllButtons(container, hotspots) {
 function renderExploreView() {
     const data = lastResultsData;
     if (!data) return;
+    if (data.route) return renderRouteView();
     const container = document.getElementById("results-view-container");
     const noun = data.noun || "targets";
 
@@ -2598,7 +3032,7 @@ function renderPlanView() {
                 <div class="hotspot-header">
                     <span class="drag-handle" title="Drag to reorder">&#9776;</span>
                     <span class="rank">${stopLetter(i)}</span>
-                    <span class="name">${h.locality}</span>
+                    <span class="name">${h.locality}${h.stay_minutes ? `<span class="drive-info">Stay ${h.stay_minutes} min</span>` : ""}</span>
                     <span class="gain-group">
                         <span class="gain">+${marginalGains[i].toFixed(2)} marginal ${noun}</span>
                     </span>

@@ -62,8 +62,13 @@ the direct time plus the budget. Both are *aimed* at the other end: straight-lin
 `GOAL_SPEED_KMH` (150 km/h, above any edge's speed) is a lower bound on the time still to go, so
 nodes that can't be on a route within the limit are skipped and the search covers an ellipse
 around the route instead of a disc. Every node it keeps still gets its exact time. A hotspot
-reached by its ferry landing in either direction uses the landing both ways; ferries are only
-reported for the way there (the reversed graph has no ferry flags). On a synthetic road grid at
+reached by its ferry landing in either direction uses the landing both ways. Ferries are reported
+both ways (`rev_edge_ferry.npy`; graphs built before it report none on the way back) and on the
+direct drive. A passenger ferry carries no car, so in the graph its landing is a dead end: a stop
+reached only that way is priced as a round trip on foot from the road terminal where the car is
+parked (found by walking back over the edges into the landing), both crossings and both boarding
+waits included. Ferry schedules aren't known. `DriveTimeGraph.hotspot_times` gives drive times
+from or to one hotspot, which the planner uses for stops near each other. On a synthetic road grid at
 North America's average density (12M nodes, 1,800 x 2,400 km), a 7.6-hour route takes ~1.5s at
 a 30-minute budget and ~2.3s at 2 hours, each aimed search ~3x faster than an unaimed one.
 `scripts/time_route_plan.py` times it on a real graph and database.

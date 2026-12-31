@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import route_planner
 from drive_time import DriveTimeGraph, HotspotAccess, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
@@ -28,7 +29,7 @@ from hotspot_optimizer import (
     load_probability_matrix,
     optimize_hotspots,
 )
-from route_planner import RouteStop, plan_route
+from route_planner import RouteCandidate, RouteStop, plan_route
 
 logger = logging.getLogger(__name__)
 
@@ -570,6 +571,12 @@ def run_optimization(req: OptimizeRequest):
     }
 
 
+class PinnedStop(BaseModel):
+    locality_id: int
+    # The stay the user set, in minutes; leave out to let the optimizer pick it.
+    stay_minutes: int | None = Field(default=None, ge=1, le=600)
+
+
 class RoutePlanRequest(BaseModel):
     life_list: list[str] = []
     start_date: date
@@ -578,23 +585,69 @@ class RoutePlanRequest(BaseModel):
     origin_lon: float
     destination_lat: float
     destination_lon: float
-    # Total extra drive time for every stop together, on top of the direct drive.
+    # Total extra time for every stop together, on top of the direct drive:
+    # the detours, a few minutes per stop to park, and the time birding.
     extra_minutes: int = Field(ge=1, le=480)
     max_stops: int = Field(default=5, ge=1, le=20)
-    # Stops the user kept (their detours come out of the budget first) and
-    # removed, for swapping stops in and out.
-    pinned_locality_ids: list[int] = []
+    # Stops the user kept (their time comes out of the budget first) and
+    # removed, for swapping stops in and out and setting their stays.
+    pinned_stops: list[PinnedStop] = []
     exclude_locality_ids: list[int] = []
     target_species: list[str] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
     include_recent: bool = True  # as in OptimizeRequest; stops only, not alternatives
 
 
+# Drive times between nearby hotspots, for stops near each other: searches go
+# this far, enough for route_planner.PAIR_RADIUS_M on slow roads.
+PAIR_SEARCH_SECONDS = 25 * 60.0
+
+
 @dataclass(frozen=True)
 class RouteDetours:
     direct_seconds: float
-    # locality_id -> (detour seconds, seconds from the origin, how it's reached)
-    hotspots: dict[int, tuple[float, float, DriveInfo]]
+    # locality_id -> (drive times, how it's reached)
+    hotspots: dict[int, tuple[RouteCandidate, DriveInfo]]
+    direct_by_ferry: bool = False
+    # (from, to) locality_id -> (seconds, by ferry) for nearby hotspots, or None
+    drive_between: "DriveBetweenHotspots | None" = None
+
+
+class DriveBetweenHotspots:
+    """Drive times between hotspots near each other, searched on first use.
+
+    A search out from a hotspot gives the times from it to every other; once
+    a hotspot is a stop, a search back to it gives the times to it as well.
+    """
+
+    def __init__(self, graph: DriveTimeGraph, ids: np.ndarray, access: HotspotAccess):
+        self.graph, self.access = graph, access
+        self.index = {int(i): k for k, i in enumerate(ids)}
+        self._out: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}
+        self._in: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}
+
+    def _times(self, lid: int, reverse: bool) -> tuple[np.ndarray, np.ndarray] | None:
+        cache = self._in if reverse else self._out
+        if lid not in cache:
+            k = self.index.get(lid)
+            reach = (None if k is None else
+                     self.graph.hotspot_times(self.access, k, PAIR_SEARCH_SECONDS, reverse))
+            cache[lid] = None if reach is None else (reach.seconds, reach.by_ferry)
+        return cache[lid]
+
+    def prepare(self, lid: int) -> None:
+        """Search out from and back to a hotspot that will be asked about often."""
+        self._times(lid, False)
+        self._times(lid, True)
+
+    def __call__(self, a: int, b: int) -> tuple[float, bool] | None:
+        if a in self._out or b not in self._in:
+            got, k = self._times(a, False), self.index.get(b)
+        else:
+            got, k = self._times(b, True), self.index.get(a)
+        if got is None or k is None or not np.isfinite(got[0][k]):
+            return None
+        return float(got[0][k]), bool(got[1][k])
 
 
 def route_detour_hotspots(
@@ -624,9 +677,19 @@ def route_detour_hotspots(
             by_ferry=bool(reach.by_ferry[i]),
             from_landing=bool(reach.via_landing[i]),
         )
-        out[int(ids[i])] = (float(reach.detour_seconds[i]),
-                            float(reach.from_origin_seconds[i]), info)
-    return RouteDetours(reach.direct_seconds, out)
+        # A stop's own ferry flag is for a ferry the direct drive doesn't
+        # already cross (that one gets the trip's ferry note).
+        cand = RouteCandidate(float(reach.from_origin_seconds[i]),
+                              float(reach.to_destination_seconds[i]),
+                              info.by_ferry and not reach.direct_by_ferry)
+        out[int(ids[i])] = (cand, info)
+    return RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
+                        DriveBetweenHotspots(graph, ids, access))
+
+
+def _species_fields(species) -> list[dict]:
+    return [{"common_name": sp.common_name, "probability": round(sp.probability, 4)}
+            for sp in species]
 
 
 def _route_stop_fields(s: RouteStop, info: DriveInfo) -> dict:
@@ -637,27 +700,31 @@ def _route_stop_fields(s: RouteStop, info: DriveInfo) -> dict:
         "longitude": s.longitude,
         "county": s.county,
         "state": s.state,
-        "detour_minutes": round(s.detour_seconds / 60),
+        "stay_minutes": s.stay_minutes,
+        "stay_fixed": s.stay_fixed,
+        # What the stop takes from the budget (drive, parking and stay), and
+        # the drive part of it.
+        "added_minutes": round(s.added_seconds / 60),
+        "detour_minutes": round(s.drive_seconds / 60),
         "minutes_from_start": round(s.from_origin_seconds / 60),
         "added_expected": round(s.added_expected, 2),
         "pinned": s.pinned,
-        "target_species": [
-            {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
-            for sp in s.target_species
-        ],
+        "target_species": _species_fields(s.target_species),
         "off_road_km": info.off_road_km,
-        "by_ferry": info.by_ferry,
+        "by_ferry": s.by_ferry,
         "from_landing": info.from_landing,
     }
 
 
 @app.post("/api/route-plan")
 def run_route_plan(req: RoutePlanRequest):
-    """Suggest birding stops for a drive, within a total extra drive time.
+    """Suggest birding stops, and how long to stay at each, for a drive.
 
-    Stops come back in driving order. To swap stops, send the ones to keep as
-    pinned_locality_ids and the ones to drop as exclude_locality_ids; the rest
-    of the plan is fitted around them. No user data is stored on the server.
+    Stops come back in driving order, within a total extra time for driving,
+    parking and birding. To swap stops or change a stay, send the stops to
+    keep as pinned_stops (with the stay, if the user set one) and the ones to
+    drop as exclude_locality_ids; the rest of the plan is fitted around them.
+    No user data is stored on the server.
     """
     origin = (req.origin_lat, req.origin_lon)
     destination = (req.destination_lat, req.destination_lon)
@@ -677,17 +744,19 @@ def run_route_plan(req: RoutePlanRequest):
     if found is None:
         raise HTTPException(status_code=422, detail="Couldn't find a drive between those places.")
 
-    excluded = set(req.exclude_locality_ids) - set(req.pinned_locality_ids)
-    detours = {lid: (d, t) for lid, (d, t, _) in found.hotspots.items() if lid not in excluded}
+    pinned = {p.locality_id: p.stay_minutes for p in req.pinned_stops}
+    excluded = set(req.exclude_locality_ids) - set(pinned)
+    candidates = {lid: c for lid, (c, _) in found.hotspots.items() if lid not in excluded}
     result = None
-    if detours:
+    if candidates:
         con = get_cursor()
         try:
             result = plan_route(
-                con, req.life_list, req.start_date, req.end_date, detours,
-                req.extra_minutes * 60, req.max_stops,
-                pinned_locality_ids=req.pinned_locality_ids,
+                con, req.life_list, req.start_date, req.end_date, candidates,
+                found.direct_seconds, req.extra_minutes * 60, req.max_stops,
+                pinned=pinned, drive_between=found.drive_between,
                 target_species=req.target_species, confidence=req.confidence,
+                direct_by_ferry=found.direct_by_ferry,
             )
         except Exception as e:
             logger.exception("Route planning failed")
@@ -698,7 +767,7 @@ def run_route_plan(req: RoutePlanRequest):
             con.close()
 
     def fields(s: RouteStop) -> dict:
-        return _route_stop_fields(s, found.hotspots[s.locality_id][2])
+        return _route_stop_fields(s, found.hotspots[s.locality_id][1])
 
     stops = [fields(s) for s in result.stops] if result else []
     if req.include_recent and stops:
@@ -706,7 +775,11 @@ def run_route_plan(req: RoutePlanRequest):
     return {
         "direct_minutes": round(found.direct_seconds / 60),
         "extra_minutes": req.extra_minutes,
-        "extra_minutes_used": round(result.detour_seconds / 60) if result else 0,
+        "extra_minutes_used": round(result.used_seconds / 60) if result else 0,
+        "drive_minutes_added": round(result.drive_seconds / 60) if result else 0,
+        "stop_overhead_minutes": round(route_planner.STOP_OVERHEAD_SECONDS / 60),
+        # A ferry anywhere: the direct drive, or the way to or from a stop.
+        "ferry_on_route": result.ferry_on_route if result else found.direct_by_ferry,
         "total_expected_lifers": round(result.total_expected, 2) if result else 0,
         "num_candidate_hotspots": result.num_candidate_hotspots if result else 0,
         "num_potential_lifers": result.num_potential_lifers if result else 0,
@@ -715,10 +788,8 @@ def run_route_plan(req: RoutePlanRequest):
         "alternatives": [
             {**fields(s), "fits": s.fits} for s in result.alternatives
         ] if result else [],
-        "species_combined_probs": [
-            {"common_name": sp.common_name, "probability": round(sp.probability, 4)}
-            for sp in result.species_combined_probs
-        ] if result else [],
+        "species_combined_probs": _species_fields(result.species_combined_probs)
+        if result else [],
     }
 
 

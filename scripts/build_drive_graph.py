@@ -780,6 +780,9 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     np.save(tmp / "rev_indptr.npy", np.cumsum(rev_indptr))
     np.save(tmp / "rev_indices.npy", eu[ro].astype(np.int32))
     np.save(tmp / "rev_weights.npy", ew[ro].astype(np.float32))
+    # Ferry flags in the reversed order, so the way back from a stop reports
+    # its ferries too.
+    np.save(tmp / "rev_edge_ferry.npy", ef[ro])
     del ro, rev_indptr, indptr, eu, ev, ew, ef
     np.save(tmp / "node_lat.npy", node_lat)
     np.save(tmp / "node_lon.npy", node_lon)

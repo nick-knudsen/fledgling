@@ -11,8 +11,14 @@ from fastapi.testclient import TestClient
 
 import api
 import drive_time
-from hotspot_optimizer import greedy_optimize
-from route_planner import fit_stops, plan_route
+import route_planner
+from route_planner import (
+    REFERENCE_MINUTES,
+    STOP_OVERHEAD_SECONDS,
+    RouteCandidate,
+    StopFitter,
+    plan_route,
+)
 
 # --- a synthetic graph, written straight to disk (no OSM build needed) -------
 
@@ -21,11 +27,13 @@ def _haversine(a, b):
     return drive_time._haversine_m(a[0], a[1], b[0], b[1])
 
 
-def write_graph(d, coords, edges, hotspots):
+def write_graph(d, coords, edges, hotspots, ferries=(), landings=None):
     """A graph directory DriveTimeGraph can load.
 
-    coords: [(lat, lon)] per node; edges: [(u, v, seconds)];
-    hotspots: [(locality_id, u, v, tu, tv, two_way)].
+    coords: [(lat, lon)] per node; edges: [(u, v, seconds)]; ferries: (u, v)
+    edges that are ferries; hotspots: [(locality_id, u, v, tu, tv, two_way)];
+    landings: {hotspot index: (terminal, landing node, metres)} for hotspots
+    reached by passenger ferry.
     """
     d.mkdir(parents=True, exist_ok=True)
     n = len(coords)
@@ -35,6 +43,7 @@ def write_graph(d, coords, edges, hotspots):
     eu = np.array([x[0] for x in e], np.int64)
     ev = np.array([x[1] for x in e], np.int64)
     ew = np.array([x[2] for x in e], np.float32)
+    ef = np.array([(x[0], x[1]) in set(ferries) for x in e], np.uint8)
     indptr = np.concatenate([[0], np.cumsum(np.bincount(eu, minlength=n))])
     ro = np.argsort(ev, kind="stable")
     rev_indptr = np.concatenate([[0], np.cumsum(np.bincount(ev, minlength=n))])
@@ -48,9 +57,9 @@ def write_graph(d, coords, edges, hotspots):
     cell_start = np.searchsorted(cell[snap_nodes], np.arange(n_rows * n_cols + 1))
     arrays = {
         "indptr": indptr, "indices": ev.astype(np.int32), "weights": ew,
-        "edge_ferry": np.zeros(len(e), np.uint8), "landmass": np.zeros(n, np.int32),
+        "edge_ferry": ef, "landmass": np.zeros(n, np.int32),
         "rev_indptr": rev_indptr, "rev_indices": eu[ro].astype(np.int32),
-        "rev_weights": ew[ro], "node_lat": lat, "node_lon": lon,
+        "rev_weights": ew[ro], "rev_edge_ferry": ef[ro], "node_lat": lat, "node_lon": lon,
         "snap_nodes": snap_nodes, "snap_cell_start": cell_start.astype(np.int64),
     }
     for name, arr in arrays.items():
@@ -58,6 +67,10 @@ def write_graph(d, coords, edges, hotspots):
     (d / "meta.json").write_text(json.dumps({"snap_grid": {
         "lat0": lat0, "lon0": lon0, "cell_deg": cell_deg, "n_rows": n_rows, "n_cols": n_cols}}))
     k = len(hotspots)
+    land, sink = np.full(k, -1, np.int32), np.full(k, -1, np.int32)
+    land_m, other = np.full(k, np.inf, np.float32), np.zeros(k, bool)
+    for i, (t, x, m) in (landings or {}).items():
+        land[i], sink[i], land_m[i], other[i] = t, x, m, True
     np.savez(
         d / "hotspots.npz",
         locality_id=np.array([h[0] for h in hotspots], np.int64),
@@ -66,9 +79,9 @@ def write_graph(d, coords, edges, hotspots):
         tu=np.array([h[3] for h in hotspots], np.float32),
         tv=np.array([h[4] for h in hotspots], np.float32),
         bwd=np.array([h[5] for h in hotspots], bool),
-        snap_m=np.zeros(k, np.float32), land=np.full(k, -1, np.int32),
-        land_sink=np.full(k, -1, np.int32), land_other_landmass=np.zeros(k, bool),
-        road_landmass=np.zeros(k, np.int32), land_m=np.full(k, np.inf, np.float32),
+        snap_m=np.where(land >= 0, np.inf, 0).astype(np.float32), land=land,
+        land_sink=sink, land_other_landmass=other,
+        road_landmass=np.zeros(k, np.int32), land_m=land_m,
     )
     return drive_time.DriveTimeGraph(d)
 
@@ -146,6 +159,62 @@ def test_route_detours_need_the_reversed_graph(route_graph):
         route_graph.route_detours(*COORDS[0], *COORDS[4], 3600, _access(route_graph))
 
 
+def test_route_detours_report_the_drive_on_to_the_destination(route_graph):
+    reach = route_graph.route_detours(*COORDS[0], *COORDS[4], 3600, _access(route_graph))
+    assert reach is not None
+    spur = 1
+    assert reach.from_origin_seconds[spur] + reach.to_destination_seconds[spur] == \
+        pytest.approx(reach.direct_seconds + 2 * SPUR, rel=1e-4)
+    assert not reach.direct_by_ferry
+
+
+def test_route_detours_report_ferries_on_the_way_back_and_on_the_direct_drive(tmp_path):
+    # The spur's way back is a ferry (5 -> 2), and so is the highway's 3 -> 4.
+    g = write_graph(tmp_path / "g", COORDS, EDGES, HOTSPOTS, ferries=[(5, 2), (3, 4)])
+    reach = g.route_detours(*COORDS[0], *COORDS[4], 3600, _access(g))
+    assert reach is not None
+    assert reach.direct_by_ferry
+    assert reach.by_ferry[1]  # only the way back from the spur crosses one
+
+
+# A passenger ferry from highway node 3 to an island landing (node 7): it
+# carries no car, so the graph ends at the landing.
+CROSSING = 900.0
+ISLAND = (43.9, -72.7)
+
+
+def _island_graph(tmp_path):
+    coords = [*COORDS, ISLAND]
+    hotspots = [*HOTSPOTS, (204, -1, -1, 0.0, 0.0, False)]
+    g = write_graph(tmp_path / "island", coords, [*EDGES, (3, 7, CROSSING)], hotspots,
+                    ferries=[(3, 7)], landings={3: (7, 7, 200.0)})
+    access = g.hotspot_positions(np.array([h[0] for h in hotspots]), np.zeros(4), np.zeros(4))
+    return g, access
+
+
+def test_passenger_ferry_stop_is_a_round_trip_back_to_the_car(tmp_path):
+    g, access = _island_graph(tmp_path)
+    reach = g.route_detours(*COORDS[0], *COORDS[4], 3600, access)
+    assert reach is not None
+    island = 3
+    # Both crossings (each with its boarding wait), back to the car at node 3.
+    assert reach.detour_seconds[island] == pytest.approx(2 * CROSSING, rel=1e-4)
+    assert reach.by_ferry[island]
+    assert reach.via_landing[island]
+
+
+def test_hotspot_times_between_two_hotspots(route_graph):
+    access = _access(route_graph)
+    there = route_graph.hotspot_times(access, 1, 3600)  # from the end of the spur
+    back = route_graph.hotspot_times(access, 1, 3600, reverse=True)  # to it
+    assert there is not None and back is not None
+    half = _secs(1, 2, 100) / 2
+    assert there.seconds[0] == pytest.approx(SPUR + half, rel=1e-4)
+    assert back.seconds[0] == pytest.approx(half + SPUR, rel=1e-4)
+    assert math.isinf(back.seconds[2])  # no way back from the one-way dead end
+    assert there.seconds[1] == 0
+
+
 # --- the aimed search kernel ---------------------------------------------------
 
 
@@ -206,79 +275,164 @@ def test_aimed_search_with_target_stops_with_the_exact_time():
     assert n < len(coords) / 2
 
 
-# --- greedy with costs and fitting stops -----------------------------------------
 
 
-def test_greedy_with_costs_ranks_by_gain_per_cost_within_the_budget():
-    p = np.array([[0.9, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.4]])
-    costs = np.array([100.0, 10.0, 10.0])
-    picks, gains, _ = greedy_optimize(p, 3, costs=costs, budget=30)
-    assert picks == [1, 2]  # 0.05 and 0.04 per second beat 0.009; then 0 doesn't fit
-    assert gains == pytest.approx([0.5, 0.4])
+# --- fitting stops and stays ---------------------------------------------------------
 
 
-def test_greedy_without_costs_is_unchanged():
-    p = np.array([[0.9, 0.5, 0.0], [0.3, 0.0, 0.8], [0.0, 0.6, 0.2]])
-    assert greedy_optimize(p, 3)[0] == [0, 1, 2]
+def _fitter(p, out_min, back_min, direct_min, lats=None, between=None, budget_min=60,
+            max_stops=5):
+    """A StopFitter over hotspots along 73 W; drive times in minutes."""
+    p = np.asarray(p, float)
+    lats = np.asarray(lats if lats is not None else 44.0 + np.arange(len(p)), float)
+    rates = -np.log1p(-np.clip(p, 0, 0.999))
+    hop = (lambda a, b: between.get((a, b))) if between else None
+    return StopFitter(rates, np.asarray(out_min, float) * 60, np.asarray(back_min, float) * 60,
+                      direct_min * 60.0, lats, np.full(len(p), -73.0), hop, budget_min * 60.0,
+                      max_stops)
 
 
-def test_fit_stops_tries_a_pair_of_big_stops():
-    # A cheap stop beats the big ones per minute, but taking it leaves room for
-    # only one of them: greedy gets 22 expected species, the big pair 40.
-    p = np.zeros((3, 42))
-    p[0, :2] = 1.0  # cost 4, gain 2
-    p[1, 2:22] = 1.0  # cost 49, gain 20
-    p[2, 22:42] = 1.0  # cost 49, gain 20
-    costs = np.array([4.0, 49.0, 49.0]) * 60
-    picks, miss = fit_stops(p, costs, 100 * 60, max_stops=5)
-    assert sorted(picks) == [1, 2]
-    assert (1 - miss).sum() == pytest.approx(40)
+def _expected(f, plan):
+    return float((1 - f.miss(plan)).sum())
 
 
-def test_fit_stops_tries_one_big_stop_alone():
+def test_detection_odds_grow_with_time_spent():
+    # 60% in an hour is about 37% in half an hour: each minute is another chance.
+    f = _fitter([[0.6]], [10], [50], 60)
+    assert REFERENCE_MINUTES == 60
+    plan = route_planner._Plan([0], {0: 30})
+    assert 1 - f.miss(plan)[0] == pytest.approx(1 - 0.4 ** 0.5)
+
+
+def test_stays_are_handed_out_in_chunks_within_the_budget():
+    # One hotspot right on the route: everything but the parking time goes to staying.
+    f = _fitter([[0.6, 0.6, 0.6]], [10], [50], 60, budget_min=60)
+    plan = f.fit([])
+    assert plan.stops == [0]
+    assert plan.stay[0] == 50  # 60 - 5 to park, in 10-minute chunks
+    assert f.used(plan) <= 3600
+
+
+def test_stay_time_goes_where_it_gains_most():
+    # Two hotspots on the route: the richer one gets the longer stay.
+    p = np.zeros((2, 12))
+    p[0, :10] = 0.5
+    p[1, 10:] = 0.5
+    f = _fitter(p, [10, 20], [50, 40], 60, budget_min=90)
+    plan = f.fit([])
+    assert plan.stay[0] > plan.stay.get(1, 0)
+
+
+def test_a_stop_near_another_costs_only_the_hop_between_them():
+    # Two hotspots 1 km apart, 20 minutes off the route each, 3 minutes apart.
+    p = np.zeros((2, 10))
+    p[0, :5] = 0.9
+    p[1, 5:] = 0.9
+    args = (p, [40, 41], [40, 39], 60, [44.0, 44.01])
+    alone = _fitter(*args, budget_min=65)
+    plan = alone.fit([])
+    assert len(plan.stops) == 1  # as separate trips, 20 + 20 minutes of driving won't fit
+    together = _fitter(*args, between={(0, 1): 180.0, (1, 0): 180.0}, budget_min=65)
+    plan = together.fit([])
+    assert plan.stops == [0, 1]
+    assert together.drive(plan.stops) == pytest.approx((40 + 3 + 39 - 60) * 60)
+    assert together.used(plan) <= 65 * 60
+
+
+def test_nearby_pair_is_tried_as_one_step(monkeypatch):
+    # A stop on the route beats either of two nearby hotspots off the route,
+    # but the two together beat it.
+    monkeypatch.setattr(route_planner, "MAX_BIG_SEEDS", 0)
+    p = np.zeros((3, 14))
+    p[0, :6] = 0.3
+    p[1, 4:9] = 0.6
+    p[2, 9:14] = 0.6
+    args = (p, [30, 50, 50], [30, 50, 50], 60, [45.0, 44.0, 44.005])
+    kwargs = {"between": {(1, 2): 60.0, (2, 1): 60.0}, "budget_min": 100, "max_stops": 2}
+    monkeypatch.setattr(route_planner, "MAX_PAIR_HOTSPOTS", 0)
+    single = _fitter(*args, **kwargs)
+    without_pairs = single.fit([])
+    monkeypatch.setattr(route_planner, "MAX_PAIR_HOTSPOTS", 30)
+    paired = _fitter(*args, **kwargs)
+    with_pairs = paired.fit([])
+    assert without_pairs.stops == [0]
+    assert with_pairs.stops == [1, 2]
+    assert _expected(paired, with_pairs) > _expected(single, without_pairs)
+
+
+def test_one_big_stop_alone_is_tried():
+    # A cheap stop on the route vs one far stop worth the whole budget.
     p = np.zeros((2, 51))
-    p[0, :1] = 1.0  # cost 1 min, gain 1
-    p[1, 1:51] = 1.0  # cost the whole budget, gain 50
-    picks, _ = fit_stops(p, np.array([60.0, 6000.0]), 6000, max_stops=5)
-    assert picks == [1]
+    p[0, :1] = 0.9
+    p[1, 1:51] = 0.9
+    f = _fitter(p, [10, 60], [50, 60], 60, budget_min=120)
+    plan = f.fit([])
+    assert 1 in plan.stops
 
 
-def test_fit_stops_keeps_pinned_stops_and_charges_their_time_first():
-    p = np.eye(4)
-    costs = np.array([50.0, 10.0, 10.0, 10.0])
-    picks, _ = fit_stops(p, costs, 70, max_stops=5, pinned=[0])
-    assert picks[0] == 0
-    assert len(picks) == 3  # 20 left: two 10s
+def test_pinned_stops_keep_the_stay_the_user_set():
+    p = np.eye(3) * 0.8
+    f = _fitter(p, [10, 20, 30], [50, 40, 30], 60, budget_min=120)
+    plan = f.fit([(2, 20), (1, None)])
+    assert plan.stay[2] == 20  # set by the user: not extended
+    assert 2 in plan.fixed and 1 not in plan.fixed
+    assert set(plan.stops) >= {1, 2}
+    assert plan.stops == sorted(plan.stops, key=lambda r: f.progress[r])  # driving order
 
 
-def test_fit_stops_respects_max_stops():
-    picks, _ = fit_stops(np.eye(6), np.full(6, 60.0), 3600, max_stops=2)
-    assert len(picks) == 2
+def test_stop_cap_is_a_backup():
+    f = _fitter(np.eye(6) * 0.8, np.arange(6) * 10.0, 60 - np.arange(6) * 10.0, 60,
+                budget_min=300, max_stops=2)
+    assert len(f.fit([]).stops) == 2
 
 
 # --- plan_route on the fixture database ------------------------------------------
 # Fixture hotspots 1-3 (see conftest.py), day_of_year=100 (April 10).
 
+DIRECT = 3600.0
 
-def test_plan_route_orders_stops_and_reports_alternatives(sample_con):
-    detours = {1: (600.0, 3000.0), 2: (600.0, 1000.0), 3: (3000.0, 2000.0)}
-    plan = plan_route(sample_con, [], date(2023, 4, 10), date(2023, 4, 10), detours,
-                      budget_seconds=1200, max_stops=5)
+
+def _cand(out_s, detour_s, ferry=False):
+    return RouteCandidate(out_s, DIRECT - out_s + detour_s, ferry)
+
+
+def test_plan_route_orders_stops_and_reports_each_ones_worth(sample_con):
+    cands = {1: _cand(3000.0, 600.0), 2: _cand(1000.0, 600.0), 3: _cand(2000.0, 3000.0)}
+    # Both kept, stays left to the optimizer.
+    plan = plan_route(sample_con, [], date(2023, 4, 10), date(2023, 4, 10), cands,
+                      DIRECT, budget_seconds=3600, max_stops=5, pinned={1: None, 2: None})
     assert [s.locality_id for s in plan.stops] == [2, 1]  # driving order
-    assert plan.detour_seconds == 1200
+    assert plan.drive_seconds == pytest.approx(1200)
+    assert plan.used_seconds <= 3600
+    for s in plan.stops:
+        assert s.stay_minutes % 10 == 0
+        # What dropping it would lose, and what it would give back.
+        assert 0 < s.added_expected <= plan.total_expected
+        assert s.added_seconds == pytest.approx(600 + STOP_OVERHEAD_SECONDS
+                                                + 60 * s.stay_minutes)
     assert [a.locality_id for a in plan.alternatives] == [3]
     assert plan.alternatives[0].fits is False
-    # Each stop's worth is what dropping it would lose.
-    for s in plan.stops:
-        assert 0 < s.added_expected <= plan.total_expected
+    assert not plan.ferry_on_route
 
 
-def test_plan_route_with_a_pinned_stop(sample_con):
-    detours = {1: (600.0, 3000.0), 2: (600.0, 1000.0), 3: (900.0, 2000.0)}
-    plan = plan_route(sample_con, [], date(2023, 4, 10), date(2023, 4, 10), detours,
-                      budget_seconds=1200, max_stops=5, pinned_locality_ids=[3])
-    assert 3 in [s.locality_id for s in plan.stops]
-    assert next(s for s in plan.stops if s.locality_id == 3).pinned
+def test_plan_route_with_pinned_stops(sample_con):
+    cands = {1: _cand(3000.0, 600.0), 2: _cand(1000.0, 600.0), 3: _cand(2000.0, 900.0)}
+    plan = plan_route(sample_con, [], date(2023, 4, 10), date(2023, 4, 10), cands,
+                      DIRECT, budget_seconds=3600, max_stops=5, pinned={3: 30})
+    three = next(s for s in plan.stops if s.locality_id == 3)
+    assert three.pinned and three.stay_fixed and three.stay_minutes == 30
+
+
+def test_plan_route_warns_of_a_ferry_anywhere(sample_con):
+    cands = {1: _cand(3000.0, 600.0, ferry=True), 2: _cand(1000.0, 600.0)}
+    plan = plan_route(sample_con, [], date(2023, 4, 10), date(2023, 4, 10), cands,
+                      DIRECT, budget_seconds=3600, max_stops=5, pinned={1: None, 2: None})
+    assert plan.ferry_on_route
+    assert [s.by_ferry for s in plan.stops] == [False, True]
+    cands[1] = _cand(3000.0, 600.0)
+    plan = plan_route(sample_con, [], date(2023, 4, 10), date(2023, 4, 10), cands,
+                      DIRECT, budget_seconds=3600, max_stops=5, direct_by_ferry=True)
+    assert plan.ferry_on_route  # the direct drive itself
 
 
 # --- /api/route-plan ---------------------------------------------------------------
@@ -300,7 +454,14 @@ def _info(minutes):
 
 ROUTE = {"start_date": "2023-04-10", "end_date": "2023-04-10", "origin_lat": 44.5,
          "origin_lon": -73.2, "destination_lat": 42.4, "destination_lon": -71.1,
-         "extra_minutes": 20, "include_recent": False}
+         "extra_minutes": 60, "include_recent": False}
+
+
+def _found(**hotspots):
+    return api.RouteDetours(DIRECT, {
+        int(k[1:]): (_cand(out, detour), _info(round(out / 60)))
+        for k, (out, detour) in hotspots.items()
+    })
 
 
 def test_route_plan_endpoint(client, monkeypatch):
@@ -308,30 +469,38 @@ def test_route_plan_endpoint(client, monkeypatch):
 
     def fake(origin, destination, minutes):
         seen["args"] = (origin, destination, minutes)
-        return api.RouteDetours(10800.0, {
-            1: (600.0, 3000.0, _info(50)), 2: (600.0, 1000.0, _info(17)),
-            3: (3000.0, 2000.0, _info(33)),
-        })
+        return _found(h1=(3000.0, 600.0), h2=(1000.0, 600.0), h3=(2000.0, 3000.0))
 
     monkeypatch.setattr(api, "route_detour_hotspots", fake)
-    resp = client.post("/api/route-plan", json=ROUTE)
+    resp = client.post("/api/route-plan", json={
+        **ROUTE, "pinned_stops": [{"locality_id": 1}, {"locality_id": 2}]})
     assert resp.status_code == 200
     body = resp.json()
-    assert seen["args"] == ((44.5, -73.2), (42.4, -71.1), 20)
-    assert body["direct_minutes"] == 180
-    assert body["extra_minutes_used"] == 20
-    assert [s["locality_id"] for s in body["stops"]] == [2, 1]
-    assert [s["detour_minutes"] for s in body["stops"]] == [10, 10]
-    assert [s["minutes_from_start"] for s in body["stops"]] == [17, 50]
+    assert seen["args"] == ((44.5, -73.2), (42.4, -71.1), 60)
+    assert body["direct_minutes"] == 60
+    assert body["drive_minutes_added"] == 20
+    assert body["extra_minutes_used"] <= 60
+    assert body["stop_overhead_minutes"] == 5
+    assert body["ferry_on_route"] is False
+    stops = body["stops"]
+    assert [s["locality_id"] for s in stops] == [2, 1]
+    assert [s["detour_minutes"] for s in stops] == [10, 10]
+    assert [s["minutes_from_start"] for s in stops] == [17, 50]
+    assert all(s["stay_minutes"] % 10 == 0 and s["stay_minutes"] > 0 for s in stops)
+    assert all(s["added_minutes"] == 15 + s["stay_minutes"] for s in stops)
     assert [a["locality_id"] for a in body["alternatives"]] == [3]
     assert body["alternatives"][0]["fits"] is False
 
 
-def test_route_plan_excluded_stops_are_left_out(client, monkeypatch):
-    monkeypatch.setattr(api, "route_detour_hotspots", lambda o, d, m: api.RouteDetours(
-        10800.0, {1: (600.0, 3000.0, _info(50)), 2: (600.0, 1000.0, _info(17))}))
-    resp = client.post("/api/route-plan", json={**ROUTE, "exclude_locality_ids": [2]})
-    assert [s["locality_id"] for s in resp.json()["stops"]] == [1]
+def test_route_plan_pinned_stay_and_excluded_stops(client, monkeypatch):
+    monkeypatch.setattr(api, "route_detour_hotspots", lambda o, d, m: _found(
+        h1=(3000.0, 600.0), h2=(1000.0, 600.0)))
+    resp = client.post("/api/route-plan", json={
+        **ROUTE, "exclude_locality_ids": [2],
+        "pinned_stops": [{"locality_id": 1, "stay_minutes": 20}]})
+    stops = resp.json()["stops"]
+    assert [(s["locality_id"], s["stay_minutes"], s["stay_fixed"]) for s in stops] == \
+        [(1, 20, True)]
 
 
 def test_route_plan_ends_in_different_regions_is_422(client, monkeypatch):
@@ -360,4 +529,15 @@ def test_route_detour_hotspots_end_to_end(monkeypatch, tmp_path, route_graph):
     found = api.route_detour_hotspots(COORDS[0], COORDS[4], 60)
     assert found is not None
     assert set(found.hotspots) == {201, 202}
-    assert found.hotspots[202][0] == pytest.approx(2 * SPUR, rel=1e-4)
+    cand = found.hotspots[202][0]
+    assert cand.from_origin_seconds + cand.to_destination_seconds - found.direct_seconds == \
+        pytest.approx(2 * SPUR, rel=1e-4)
+    # Drives between hotspots, from a search out of one and back to the other.
+    between = found.drive_between
+    assert between is not None
+    half = _secs(1, 2, 100) / 2
+    there = between(202, 201)
+    assert there is not None and there[0] == pytest.approx(SPUR + half, rel=1e-4)
+    between.prepare(201)
+    back = between(202, 201)
+    assert back is not None and back[0] == pytest.approx(SPUR + half, rel=1e-4)

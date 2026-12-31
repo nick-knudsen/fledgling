@@ -133,8 +133,8 @@ def reweight(graph_dir: str | Path, model: dict, out_dir: str | Path,
     if tmp.exists():
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
-    for name in UNCHANGED + ["edge_ferry", "landmass"]:
-        if (src / f"{name}.npy").exists():  # edge_ferry, landmass: newer graphs only
+    for name in UNCHANGED + ["edge_ferry", "rev_edge_ferry", "landmass"]:
+        if (src / f"{name}.npy").exists():  # edge_ferry, rev_edge_ferry, landmass: newer graphs
             shutil.copy2(src / f"{name}.npy", tmp / f"{name}.npy")
     np.save(tmp / "weights.npy", w)
     np.save(tmp / "rev_weights.npy", w[np.argsort(indices, kind="stable")])

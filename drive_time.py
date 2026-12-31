@@ -18,7 +18,7 @@ import json
 import logging
 import math
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +61,9 @@ class HotspotAccess:
     land_m: np.ndarray  # straight-line metres from the hotspot to the terminal
     land_other: np.ndarray  # the terminal is on another landmass than the road
     road_landmass: np.ndarray  # landmass of the road position, -1 if unknown
+    # Where a passenger-ferry hotspot's car stays: filled in on first use by
+    # ``DriveTimeGraph._boarding``.
+    boarding: "_Boarding | None" = field(default=None, repr=False)
 
     @property
     def ok(self) -> np.ndarray:
@@ -85,8 +88,25 @@ class RouteReach:
     detour_seconds: np.ndarray  # extra time for a stop there; inf if over the budget
     from_origin_seconds: np.ndarray  # origin -> hotspot, for ordering stops; inf if over
     off_road_m: np.ndarray  # straight-line metres from the access point to the hotspot
-    by_ferry: np.ndarray  # the way there crosses a ferry (way back: not tracked)
+    by_ferry: np.ndarray  # the way there or back crosses a ferry
     via_landing: np.ndarray  # the access point is a ferry terminal, not a road
+    # hotspot -> destination, for pricing a stop against the stops around it
+    to_destination_seconds: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    direct_by_ferry: bool = False  # the direct drive itself crosses a ferry
+
+
+@dataclass
+class _Boarding:
+    """Road terminals where a passenger ferry to each landing hotspot is boarded.
+
+    One row per (hotspot, terminal): the car is parked at ``node`` and the
+    boat (plus any walk to the pier and the boarding wait) takes ``boat_s``
+    each way.
+    """
+
+    hotspot: np.ndarray
+    node: np.ndarray
+    boat_s: np.ndarray
 
 
 @dataclass
@@ -100,6 +120,7 @@ class _AtNodes:
     dl: np.ndarray
     fl: np.ndarray
     ds: np.ndarray
+    extra: np.ndarray | None = None  # dist at extra nodes asked for
 
 
 # ---------------------------------------------------------------------------
@@ -307,14 +328,15 @@ class DriveTimeGraph:
         # Landmass of each node: connected by road, not by ferry (newer graphs).
         self.landmass = load("landmass") if (d / "landmass.npy").exists() else None
         # Reversed graph (every edge flipped), for times *to* a point: along-route
-        # search. Older graphs don't have it. Ferry flags aren't stored for it, so
-        # a reversed search never reports a ferry (zeros cost nothing until read).
+        # search. Older graphs don't have it, and graphs built before Dec 2026
+        # have no ferry flags for it (zeros: a reversed search reports no ferry).
         self.has_reverse = (d / "rev_indptr.npy").exists()
         if self.has_reverse:
             self.rev_indptr = load("rev_indptr")
             self.rev_indices = load("rev_indices")
             self.rev_weights = load("rev_weights")
-            self._rev_no_ferry = np.zeros(len(self.rev_indices), np.uint8)
+            self.rev_edge_ferry = (load("rev_edge_ferry") if (d / "rev_edge_ferry.npy").exists()
+                                   else np.zeros(len(self.rev_indices), np.uint8))
         self.node_lat = load("node_lat")
         self.node_lon = load("node_lon")
         self.snap_nodes = load("snap_nodes")
@@ -428,6 +450,10 @@ class DriveTimeGraph:
         explore an ellipse-like area around the route. Hotspots whose detour
         is over ``budget_seconds`` get inf. Returns None if either end isn't
         near a routable road or the destination can't be reached.
+
+        A hotspot reached only by passenger ferry is a round trip on foot: the
+        drive to the terminal, both crossings and both boarding waits, and
+        back to the car parked at that terminal. Ferry schedules aren't known.
         """
         if not self.has_reverse:
             raise ValueError("this graph has no reversed graph; rebuild it for route search")
@@ -445,39 +471,137 @@ class DriveTimeGraph:
                           np.float32(MAX_ROUTE_SECONDS), dist, ferry, self.node_lat,
                           self.node_lon, lat_t, lon_t, sec_per_m, target)
             direct = float(dist[target]) - 1.0
+            direct_by_ferry = bool(ferry[target])
             del dist, ferry
         if direct < 0:
             return None  # not reachable (or further than MAX_ROUTE_SECONDS)
         limit = direct + budget_seconds
-        out_nodes = self._search(source, limit, access, goal=(lat_t, lon_t))
-        back_nodes = self._search(target, limit, access, goal=(lat_s, lon_s), reverse=True)
+        boarding = self._boarding(access)
+        out_nodes = self._search(source, limit, access, goal=(lat_t, lon_t),
+                                 extra_nodes=boarding.node)
+        back_nodes = self._search(target, limit, access, goal=(lat_s, lon_s), reverse=True,
+                                  extra_nodes=boarding.node)
         # A stop is reached and left the same way: by its ferry landing if
         # either direction would use it.
         landing = (self._access_times(out_nodes, access, source, limit, reverse=False)[1]
                    | self._access_times(back_nodes, access, target, limit, reverse=True)[1])
         out, _ = self._access_times(out_nodes, access, source, limit, False, landing)
         back, _ = self._access_times(back_nodes, access, target, limit, True, landing)
-        detour = np.maximum(out.seconds + back.seconds - direct, 0.0)
+        out_s, back_s = out.seconds.copy(), back.seconds.copy()
+        by_ferry = out.by_ferry | back.by_ferry
+        # Passenger ferries are a dead end in the graph (they carry no car), so
+        # the way back from such a hotspot is the boat back to the parked car.
+        if len(boarding.hotspot):
+            assert out_nodes.extra is not None and back_nodes.extra is not None
+            fd = out_nodes.extra.astype(np.float64)
+            bd = back_nodes.extra.astype(np.float64)
+            ok = (fd > 0) & (bd > 0)
+            trip_out = np.where(ok, fd - 1 + boarding.boat_s, np.inf)
+            trip_back = np.where(ok, bd - 1 + boarding.boat_s, np.inf)
+            total = trip_out + trip_back
+            best = np.full(len(out_s), np.inf)
+            np.minimum.at(best, boarding.hotspot, total)
+            pick = np.flatnonzero(np.isfinite(total) & (total <= best[boarding.hotspot]))
+            for k in pick:  # one row per hotspot wins (the first of any ties)
+                h = boarding.hotspot[k]
+                if landing[h] and total[k] < out_s[h] + back_s[h] and total[k] == best[h]:
+                    out_s[h], back_s[h] = trip_out[k], trip_back[k]
+                    by_ferry[h] = True
+                    best[h] = -np.inf  # done
+        detour = np.maximum(out_s + back_s - direct, 0.0)
         detour[~(detour <= budget_seconds)] = np.inf  # also clears nan (inf - inf)
         reached = np.isfinite(detour)
         return RouteReach(
             direct_seconds=direct, detour_seconds=detour,
-            from_origin_seconds=np.where(reached, out.seconds, np.inf),
+            from_origin_seconds=np.where(reached, out_s, np.inf),
             off_road_m=out.off_road_m,
-            by_ferry=(out.by_ferry | back.by_ferry) & reached,
+            by_ferry=by_ferry & reached,
             via_landing=out.via_landing & reached,
+            to_destination_seconds=np.where(reached, back_s, np.inf),
+            direct_by_ferry=direct_by_ferry,
         )
+
+    def _boarding(self, access: HotspotAccess) -> _Boarding:
+        """Road terminals for each passenger-ferry hotspot (cached on ``access``).
+
+        Walks back from the hotspot's landing over the edges that lead to it -
+        crossings, other landings on a multi-stop ferry, a walk to a pier off
+        the road network - to the first nodes with a road out of them: where
+        the car is left. ``boat_s`` is the time from there to the landing,
+        boarding wait included.
+        """
+        if access.boarding is not None:
+            return access.boarding
+        hs, nodes, boats = [], [], []
+        if self.has_reverse:
+            for h in np.flatnonzero(access.land_sink >= 0):
+                found: dict[int, float] = {}
+                frontier = [(int(access.land_sink[h]), 0.0)]
+                for _ in range(4):  # landings and piers between the road and the boat
+                    nxt = []
+                    for x, acc in frontier:
+                        for e in range(int(self.rev_indptr[x]), int(self.rev_indptr[x + 1])):
+                            y = int(self.rev_indices[e])
+                            t = acc + float(self.rev_weights[e])
+                            if self._has_road_out(y):
+                                if t < found.get(y, np.inf):
+                                    found[y] = t
+                            else:
+                                nxt.append((y, t))
+                    frontier = nxt
+                    if not frontier:
+                        break
+                for y, t in found.items():
+                    hs.append(h)
+                    nodes.append(y)
+                    boats.append(t)
+        access.boarding = _Boarding(np.array(hs, np.int64), np.array(nodes, np.int32),
+                                    np.array(boats, np.float64))
+        return access.boarding
+
+    def _has_road_out(self, node: int) -> bool:
+        lo, hi = int(self.indptr[node]), int(self.indptr[node + 1])
+        return bool((np.asarray(self.edge_ferry[lo:hi]) == 0).any())
+
+    def hotspot_times(self, access: HotspotAccess, hotspot: int, max_seconds: float,
+                      reverse: bool = False) -> Reach | None:
+        """Drive times from one hotspot to every other (to it, with ``reverse``).
+
+        For pricing two stops near each other: the drive between them, not two
+        separate trips off the route. None if the hotspot has no road position.
+        The search starts at the nearer end of the hotspot's road piece that
+        can be driven in that direction: pieces always permit u -> v, so
+        leaving goes on to ``v`` and arriving comes from ``u`` unless the road
+        is two-way.
+        """
+        if access.u[hotspot] < 0:
+            return None
+        u, v = int(access.u[hotspot]), int(access.v[hotspot])
+        tu, tv = float(access.tu[hotspot]), float(access.tv[hotspot])
+        two_way = bool(access.bwd[hotspot])
+        if reverse:
+            start, offset = (v, tv) if two_way and tv < tu else (u, tu)
+        else:
+            start, offset = (u, tu) if two_way and tu < tv else (v, tv)
+        at = self._search(start, max_seconds, access, reverse=reverse)
+        reach, _ = self._access_times(at, access, start, max_seconds, reverse,
+                                      landing=np.zeros(len(access.u), bool))
+        reach.seconds = reach.seconds + offset
+        reach.seconds[hotspot] = 0.0
+        return reach
 
     def _snap_one(self, lat: float, lon: float) -> int:
         node, _ = self.snap(np.array([lat]), np.array([lon]), MAX_ORIGIN_SNAP_M)
         return int(node[0])
 
     def _search(self, source: int, limit: float, access: HotspotAccess,
-                goal: tuple[float, float] | None = None, reverse: bool = False) -> _AtNodes:
+                goal: tuple[float, float] | None = None, reverse: bool = False,
+                extra_nodes: np.ndarray | None = None) -> _AtNodes:
         """One bounded search, read off at each hotspot's access nodes.
 
         ``reverse`` searches the reversed graph: times *to* ``source``.
-        ``goal`` aims the search (see ``goal_dijkstra``).
+        ``goal`` aims the search (see ``goal_dijkstra``). ``extra_nodes`` are
+        read off too, into ``extra`` (time + 1, 0 = not reached).
         """
         has_road = access.u >= 0
         has_land = access.land >= 0
@@ -487,7 +611,7 @@ class DriveTimeGraph:
             return np.where(valid, arr[np.where(valid, nodes, 0)], 0)
 
         if reverse:
-            graph = (self.rev_indptr, self.rev_indices, self.rev_weights, self._rev_no_ferry)
+            graph = (self.rev_indptr, self.rev_indices, self.rev_weights, self.rev_edge_ferry)
         else:
             graph = (self.indptr, self.indices, self.weights, self.edge_ferry)
         goal_lat, goal_lon = goal if goal is not None else (0.0, 0.0)
@@ -505,6 +629,7 @@ class DriveTimeGraph:
                 dv=at(access.v, has_road, dist), fv=at(access.v, has_road, ferry),
                 dl=at(access.land, has_land, dist), fl=at(access.land, has_land, ferry),
                 ds=at(access.land_sink, has_sink, dist),
+                extra=None if extra_nodes is None else np.asarray(dist[extra_nodes]),
             )
             del dist, ferry
         return out

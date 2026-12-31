@@ -15,8 +15,9 @@ from datetime import date
 import duckdb
 import numpy as np
 
+from api import DriveBetweenHotspots
 from drive_time import DriveTimeGraph
-from route_planner import plan_route
+from route_planner import RouteCandidate, plan_route
 
 
 def _point(s: str) -> tuple[float, float]:
@@ -30,7 +31,8 @@ def main() -> None:
     ap.add_argument("db")
     ap.add_argument("--from", dest="origin", type=_point, required=True)
     ap.add_argument("--to", dest="dest", type=_point, required=True)
-    ap.add_argument("--minutes", type=int, default=60, help="extra drive time budget")
+    ap.add_argument("--minutes", type=int, default=60,
+                    help="extra time budget: detours, parking and stays")
     ap.add_argument("--max-stops", type=int, default=5)
     ap.add_argument("--date", type=date.fromisoformat, default=date(2026, 5, 15))
     args = ap.parse_args()
@@ -51,25 +53,28 @@ def main() -> None:
         t1 = time.perf_counter()
         if reach is None:
             raise SystemExit("no drive between those points")
-        ok = np.isfinite(reach.detour_seconds)
-        detours = {int(i): (float(d), float(o)) for i, d, o in
-                   zip(ids[ok], reach.detour_seconds[ok], reach.from_origin_seconds[ok],
-                       strict=True)}
+        ok = np.flatnonzero(np.isfinite(reach.detour_seconds))
+        candidates = {int(ids[i]): RouteCandidate(float(reach.from_origin_seconds[i]),
+                                                  float(reach.to_destination_seconds[i]),
+                                                  bool(reach.by_ferry[i])) for i in ok}
         t2 = time.perf_counter()
-        plan = plan_route(con, [], args.date, args.date, detours, args.minutes * 60,
-                          args.max_stops)
+        plan = plan_route(con, [], args.date, args.date, candidates, reach.direct_seconds,
+                          args.minutes * 60, args.max_stops,
+                          drive_between=DriveBetweenHotspots(graph, ids, access),
+                          direct_by_ferry=reach.direct_by_ferry)
         t3 = time.perf_counter()
         print(f"run {run}: direct drive {reach.direct_seconds / 3600:.2f}h, "
-              f"{len(detours):,} hotspots within {args.minutes} min of the route, "
+              f"{len(candidates):,} hotspots within {args.minutes} min of the route, "
               f"{plan.num_candidate_hotspots:,} with targets")
         print(f"  route search  {t1 - t0:6.2f}s")
-        print(f"  plan (db load + fitting) {t3 - t2:6.2f}s")
+        print(f"  plan (db load, fitting, drives between stops) {t3 - t2:6.2f}s")
         print(f"  total         {t3 - t0:6.2f}s")
     for s in plan.stops:
-        print(f"  {s.locality[:50]:50} +{s.detour_seconds / 60:4.0f} min  "
-              f"{s.added_expected:5.2f} targets")
-    print(f"expected targets {plan.total_expected:.2f}, "
-          f"extra time used {plan.detour_seconds / 60:.0f} of {args.minutes} min")
+        print(f"  {s.locality[:50]:50} stay {s.stay_minutes:3d} min, "
+              f"+{s.added_seconds / 60:4.0f} min in all  {s.added_expected:5.2f} targets")
+    print(f"expected targets {plan.total_expected:.2f}, extra time used "
+          f"{plan.used_seconds / 60:.0f} of {args.minutes} min "
+          f"({plan.drive_seconds / 60:.0f} driving)")
 
 
 if __name__ == "__main__":
