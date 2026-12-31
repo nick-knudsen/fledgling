@@ -284,7 +284,8 @@ function loadTrip(tripId) {
     lastResultsData = structuredClone(trip.resultsData);
     excludedLocalityIds = lastRequestBody?.exclude_locality_ids || [];
     resultsMode = "plan";
-    setPageQuery(buildSearchQuery({
+    // Saved route trips don't get a link, only route searches do
+    setPageQuery(lastRequestBody?.origin_lat != null ? "" : buildSearchQuery({
         ...trip.searchParams,
         body: lastRequestBody,
         speciesCodes: selectedSpeciesList.map(sp => sp.speciesCode),
@@ -337,7 +338,7 @@ function applySidebarFromTrip(trip) {
 
     // Search area
     if (trip.searchParams.searchMode === "driving") {
-        restoreDrivingArea(body, trip.searchParams.locationName);
+        restoreDrivingArea(body, trip.searchParams.locationName, trip.resultsData?.route?.destination?.name);
     } else {
         restoreRegionArea(body);
     }
@@ -402,7 +403,7 @@ function restoreRegionArea(body) {
     refreshCountyDropdown();
 }
 
-function restoreDrivingArea(body, name) {
+function restoreDrivingArea(body, name, destinationName) {
     if (body.origin_lat != null && body.destination_lat != null) {
         // Along a route
         setDrivingKind("route");
@@ -410,10 +411,9 @@ function restoreDrivingArea(body, name) {
         centerLon = body.origin_lon;
         destLat = body.destination_lat;
         destLon = body.destination_lon;
-        locationName = name || `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
-        locationInput.value = locationName;
-        const route = lastResultsData?.route;
-        destName = route?.destination?.name || `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
+        locationName = name || null;
+        locationInput.value = locationName || `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
+        destName = destinationName || `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
         destinationInput.value = destName;
         document.getElementById("route-extra-minutes").value = body.extra_minutes;
         routePins = new Map((body.pinned_stops || []).map(p => [p.locality_id, null]));
@@ -460,6 +460,7 @@ function unlockSidebar() {
 function saveCurrentTrip(name) {
     const trip = buildTripSnapshot(name);
     activeTripId = trip.id;
+    if (lastRequestBody?.origin_lat != null) setPageQuery(""); // as in loadTrip
     saveTripToStorage(trip);
     clearTripDirty();
     applySidebarFromTrip(trip);
@@ -1911,6 +1912,10 @@ async function runRoutePlan() {
         body.life_list = [...new Set([...lifeList, ...seenSpecies])];
     }
     lastRequestBody = body;
+    const searchQuery = activeTripId ? "" : buildSearchQuery({
+        targetMode, lifelistSource, listType, searchMode, locationName, destName, body,
+        speciesCodes: selectedSpeciesList.map(sp => sp.speciesCode),
+    });
 
     try {
         const resp = await fetch("/api/route-plan", {
@@ -1937,7 +1942,7 @@ async function runRoutePlan() {
             species_combined_probs: route.species_combined_probs,
             has_more: false,
         };
-        setPageQuery(""); // no link for a route yet, so drop the last search's
+        setPageQuery(searchQuery);
         newlyLoadedIds.clear();
         startRecentSightings(data.hotspots.slice(0, route.stops.length));
         // Keep the map and the open cards when only the stops changed
@@ -2011,7 +2016,7 @@ function renderRouteView() {
     if (route.ferry_on_route) html += `<div class="route-note">${FERRY_NOTE}</div>`;
     html += `
         <div class="section-title-row">
-            <div class="section-title">Recommended Hotspots</div>
+            <div class="section-title">Recommended Hotspots${copyLinkButton()}</div>
             <div class="expand-collapse-btns">
                 <button class="expand-collapse-btn" id="expand-all-btn">Expand All</button>
                 <button class="expand-collapse-btn" id="collapse-all-btn">Collapse All</button>
@@ -4132,16 +4137,18 @@ let unfoldSidebar = () => {};
 //   state     state or province name, repeated
 //   county    "State:County", repeated
 //   lat, lon, minutes, from   driving-time search; from is the place's label
+//   lat, lon, from, to_lat, to_lon, to, extra   search along a route; extra
+//              is the minutes to spend on stops
 //   start, end   MM-DD
 //   confidence   detection confidence level
 //
-// Hotspots removed from results, species marked as seen and "load more" stay
+// Hotspots removed from results, stops added to a route, species marked as seen and "load more" stay
 // out of the link: they're one person's edits, not the search.
 
 const COUNTY_SEPARATOR = ":";
 
-function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, locationName, body, speciesCodes }) {
-    if (!body || body.origin_lat != null) return ""; // links don't carry routes yet
+function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, locationName, destName, body, speciesCodes }) {
+    if (!body) return "";
     const params = new URLSearchParams();
     if (targetMode === "search") {
         for (const code of speciesCodes || []) params.append("species", code);
@@ -4149,7 +4156,15 @@ function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, lo
         params.set("targets", "lifelist");
         if (listType === "year") params.set("list", "year");
     }
-    if (searchMode === "driving") {
+    if (searchMode === "driving" && body.origin_lat != null) {
+        params.set("lat", body.origin_lat.toFixed(4));
+        params.set("lon", body.origin_lon.toFixed(4));
+        if (locationName) params.set("from", locationName);
+        params.set("to_lat", body.destination_lat.toFixed(4));
+        params.set("to_lon", body.destination_lon.toFixed(4));
+        if (destName) params.set("to", destName);
+        params.set("extra", body.extra_minutes);
+    } else if (searchMode === "driving") {
         params.set("lat", body.center_lat.toFixed(4));
         params.set("lon", body.center_lon.toFixed(4));
         params.set("minutes", body.max_driving_minutes);
@@ -4272,9 +4287,9 @@ function parseLinkCounties(params) {
     }).filter(Boolean);
 }
 
-function hasLinkLocation(params) {
-    const lat = parseFloat(params.get("lat"));
-    const lon = parseFloat(params.get("lon"));
+function hasLinkLocation(params, prefix = "") {
+    const lat = parseFloat(params.get(`${prefix}lat`));
+    const lon = parseFloat(params.get(`${prefix}lon`));
     return Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
 }
 
@@ -4292,7 +4307,17 @@ function applyLinkParams(params) {
         if (params.get("list") === "year") clickToggle('.list-type-btn[data-type="year"]');
     }
 
-    if (hasLinkLocation(params)) {
+    if (hasLinkLocation(params) && hasLinkLocation(params, "to_")) {
+        const extra = parseInt(params.get("extra"));
+        clickToggle('.search-mode-btn[data-mode="driving"]');
+        restoreDrivingArea({
+            origin_lat: parseFloat(params.get("lat")),
+            origin_lon: parseFloat(params.get("lon")),
+            destination_lat: parseFloat(params.get("to_lat")),
+            destination_lon: parseFloat(params.get("to_lon")),
+            extra_minutes: extra >= 1 && extra <= 480 ? extra : 60,
+        }, params.get("from"), params.get("to"));
+    } else if (hasLinkLocation(params)) {
         const minutes = parseInt(params.get("minutes"));
         clickToggle('.search-mode-btn[data-mode="driving"]');
         restoreDrivingArea({

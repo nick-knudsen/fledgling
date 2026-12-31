@@ -17,6 +17,8 @@ Entries from before 1.0.0 are grouped by date only.
   recommended birding time. Remove stops or add others from the list below, and the rest of the plan adjusts.
   "Use these stops in Plan" copies them into your itinerary.
 - Trips that cross a ferry say so, with a reminder to check the ferry schedule.
+- Route searches can be shared too: the page address holds the route, and the link icon next to "Recommended Hotspots"
+  copies it. The link leaves out stops you added or removed.
 - The site tour's search-area stop now mentions searching along a route.
 
 ### Changed
