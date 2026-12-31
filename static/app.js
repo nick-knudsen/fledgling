@@ -2049,7 +2049,6 @@ function renderRouteView() {
                 <div class="hotspot-body">
                     <div class="hotspot-meta">${hotspotLinks(h)}</div>
                     <div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>
-                    <div class="form-hint" style="margin: 0.25rem 0 0.5rem;">Chances below are for that time. Dropping this stop would lose ${h.added_expected.toFixed(2)} expected ${noun} and give back ${h.added_minutes} minutes.</div>
                     ${speciesTable(h)}
                 </div>
             </div>
