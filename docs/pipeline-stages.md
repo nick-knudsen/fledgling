@@ -72,7 +72,7 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   county line is split, and each side stands or falls on its own.
 - Coordinates are rounded to ~10 m first, so many pins on one spot count once. Clusters closer
   than 250 m are merged, locations over 1.5 km from a cluster's median are trimmed, and a cluster
-  must have at least 5 distinct observers and a 90th-percentile radius of at most 1.5 km.
+  must have at least 10 pins, 10 distinct observers and a 90th-percentile radius of at most 1.5 km.
 - Name: the typed name at least 3 observers (and 40% of the cluster's) agree on, after
   normalizing ("Gore Road" = "Gore Rd."). Names that look like a home ("my yard", "Mom's house")
   or a street address are never used. Otherwise `--geocode-url`, a Nominatim-compatible
@@ -84,6 +84,21 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   The state EDA report and the test-run notebook count how many synthetic hotspots are named
   from typed names and how many would need Nominatim, under the current rule and under looser
   or stricter ones, with examples, without calling any geocoder.
+- Real hotspots first: before clustering, each personal location within `--hotspot-km` (1 km) of the
+  nearest real hotspot in its county joins it, on its own, with no minimum of pins or observers.
+  Only the rest are clustered.
+  - `--hotspot-density-pins N` (25) shrinks that distance where locations are dense: to the radius that
+    would hold N at the density within 2.5 km, and at least 0.2 km. Every hotspot's locations stay
+    nearer to it than to any other, so their areas never overlap.
+  - `--hotspot-name-km` (off; it made hotspots overlap more on Vermont) also lets a location join a
+    hotspot that far away when their names share a telling word: one that is in at most 1% of the
+    county's names and used around one place. Town names and words like "park" fail that by
+    themselves, so there is no list of places.
+- Cleanup after clustering (`--cleanup-km`, 1 km): a clustered location moves to its
+  nearest real hotspot if that is closer than its cluster's centre. Locations in no cluster, or in
+  one that is dropped, then join their nearest real hotspot too. Neither reaches further than
+  `--cleanup-km`. Clusters are judged again on what they have left. Hotspots and locations are
+  matched within a county, by the county eBird records for each.
 - Overlap (`--overlap-rule`): each cluster is compared with the nearest real hotspot in its county
   (distance, and Jaccard similarity of their species lists). `keep` (default for now) keeps every
   cluster separate; `merge` folds a cluster within 1 km whose Jaccard is at least 0.5 into that

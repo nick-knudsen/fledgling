@@ -765,6 +765,21 @@ def main():
     parser.add_argument("--geocode-url",
                         help="Nominatim-compatible /reverse URL for naming synthetic hotspots "
                              "no typed name fits (default: name them by coordinates)")
+    parser.add_argument("--hotspot-km", type=float, default=syn.SyntheticConfig.hotspot_km,
+                        help="Before clustering, add each personal location this close to a real "
+                             "hotspot to it; 0 turns this off (default: %(default)s)")
+    parser.add_argument("--hotspot-name-km", type=float,
+                        default=syn.SyntheticConfig.hotspot_name_km,
+                        help="Also add locations this close whose name shares a rare, local word "
+                             "with the hotspot's (default: %(default)s, off)")
+    parser.add_argument("--hotspot-density-pins", type=int,
+                        default=syn.SyntheticConfig.hotspot_density_pins,
+                        help="Shrink --hotspot-km where locations are dense, to about what would "
+                             "hold this many; 0 turns this off (default: %(default)s)")
+    parser.add_argument("--cleanup-km", type=float, default=syn.SyntheticConfig.cleanup_km,
+                        help="After clustering, move locations closer to a real hotspot than to "
+                             "their cluster, or in no kept cluster, to a real hotspot within this "
+                             "distance; 0 turns this off (default: %(default)s)")
     parser.add_argument("--workers", type=int, default=syn.SyntheticConfig.workers,
                         help="Processes for clustering synthetic hotspots")
     parser.add_argument("--exclude-exotic", default=",".join(DEFAULT_EXCLUDE_EXOTIC),
@@ -863,7 +878,11 @@ def main():
     options = {"latest_year": release_year(release), "exclude_exotic": exclude_exotic}
     if not args.no_synthetic:
         build_synthetic_stage(
-            syn.SyntheticConfig(overlap_rule=args.overlap_rule, workers=args.workers),
+            syn.SyntheticConfig(overlap_rule=args.overlap_rule, workers=args.workers,
+                                hotspot_km=args.hotspot_km,
+                                hotspot_name_km=args.hotspot_name_km,
+                                hotspot_density_pins=args.hotspot_density_pins,
+                                cleanup_km=args.cleanup_km),
             args.geocode_url, memory_limit)
         options["synthetic_members_path"] = str(SYNTHETIC_DIR / "members.parquet")
     already_done = get_processed_regions(COMBINED_STAGING)
