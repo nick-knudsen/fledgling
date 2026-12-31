@@ -66,6 +66,14 @@ class SyntheticConfig:
     # checklists: mostly someone's home, which a few others visited. 1 turns
     # this off.
     max_observer_share: float = 0.5
+    # A personal location is left out altogether, of real hotspots too, if it
+    # looks like a busy home: at least home_checklists checklists, more than
+    # home_observer_share of them by one observer, who was stationary for at
+    # least home_stationary_share of theirs (regular walks and patches are
+    # mostly travelling). home_checklists = 0 turns this off.
+    home_checklists: int = 200
+    home_observer_share: float = 0.9
+    home_stationary_share: float = 0.8
     # HDBSCAN settings, in distinct (rounded) coordinates.
     min_cluster_size: int = 10
     min_samples: int | None = None
@@ -134,7 +142,8 @@ _TILE = ("COALESCE(NULLIF(ANY_VALUE(county_code), ''), NULLIF(ANY_VALUE(state_co
 def personal_locations_sql(source_sql: str) -> str:
     """One row per personal location. observer_checklists[i] is how many
     checklists observers[i] has there; a group checklist counts for each of its
-    observers, but once in `checklists`."""
+    observers, but once in `checklists`. stationary_share is the share of its
+    busiest observer's checklists that were stationary counts."""
     return f"""
     SELECT
         locality_id,
@@ -149,7 +158,9 @@ def personal_locations_sql(source_sql: str) -> str:
             FILTER (WHERE observer_id IS NOT NULL), []) AS observers,
         COALESCE(LIST(alone + LEN(outings) ORDER BY observer_id)
             FILTER (WHERE observer_id IS NOT NULL), []) AS observer_checklists,
-        (SUM(alone) + LEN(LIST_DISTINCT(FLATTEN(LIST(outings)))))::BIGINT AS checklists
+        (SUM(alone) + LEN(LIST_DISTINCT(FLATTEN(LIST(outings)))))::BIGINT AS checklists,
+        COALESCE(ARG_MAX(stationary / copies, (alone + LEN(outings), -observer_id))
+            FILTER (WHERE observer_id IS NOT NULL), 0) AS stationary_share
     FROM (
         SELECT
             locality_id, observer_id,
@@ -161,7 +172,9 @@ def personal_locations_sql(source_sql: str) -> str:
             ANY_VALUE(state) AS state,
             ANY_VALUE(county) AS county,
             COUNT(DISTINCT sampling_id) FILTER (WHERE group_id IS NULL) AS alone,
-            COALESCE(LIST(DISTINCT group_id) FILTER (WHERE group_id IS NOT NULL), []) AS outings
+            COALESCE(LIST(DISTINCT group_id) FILTER (WHERE group_id IS NOT NULL), []) AS outings,
+            COUNT(DISTINCT sampling_id) AS copies,
+            COUNT(DISTINCT sampling_id) FILTER (WHERE protocol = 'Stationary') AS stationary
         FROM ({source_sql})
         WHERE locality_type = 'P' AND locality_id IS NOT NULL
             AND latitude IS NOT NULL AND longitude IS NOT NULL
@@ -169,6 +182,15 @@ def personal_locations_sql(source_sql: str) -> str:
     )
     GROUP BY locality_id
     """
+
+
+def busy_home_sql(config: SyntheticConfig) -> str:
+    """A condition on personal_locations_sql's rows: this looks like a busy home."""
+    if not config.home_checklists:
+        return "false"
+    return (f"(checklists >= {config.home_checklists} AND stationary_share >= "
+            f"{config.home_stationary_share} AND COALESCE(LIST_MAX(observer_checklists), 0) > "
+            f"{config.home_observer_share} * checklists)")
 
 
 def hotspot_locations_sql(source_sql: str) -> str:
@@ -768,11 +790,13 @@ def _tile_batches(tile_counts: list[tuple[str, int]], limit: int) -> list[list[s
 def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
                   ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Give the `personal` locations in con to the real hotspots they belong to
-    (see SyntheticConfig.hotspot_km) and cluster the rest. Returns (clusters,
+    (see SyntheticConfig.hotspot_km) and cluster the rest, leaving out busy
+    homes. Returns (clusters,
     members, joined): members has (cluster_id, member_locality_id), joined is
     assign_to_hotspots' rows for every tile."""
     tile_counts = con.execute(
-        "SELECT tile, COUNT(*) FROM personal GROUP BY tile ORDER BY tile").fetchall()
+        f"SELECT tile, COUNT(*) FROM personal WHERE NOT {busy_home_sql(config)} "
+        "GROUP BY tile ORDER BY tile").fetchall()
     batches = _tile_batches(tile_counts, config.batch_locations)
     summaries, member_ids, joined = [], [], []
     tile_hotspots = dict(list(hotspots.groupby("tile")))
@@ -786,7 +810,7 @@ def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
         for b, tiles in enumerate(batches, 1):
             df = con.execute(
                 "SELECT * FROM personal WHERE tile IN (SELECT UNNEST(?::VARCHAR[])) "
-                "ORDER BY tile, locality_id", [tiles]).fetchdf()
+                f"AND NOT {busy_home_sql(config)} ORDER BY tile, locality_id", [tiles]).fetchdf()
             jobs = [(g, tile_hotspots.get(tile, hotspots.iloc[:0]), config)
                     for tile, g in df.groupby("tile", sort=False)]
             results = pool.map(_process_tile, jobs) if pool else map(_process_tile, jobs)
@@ -833,8 +857,10 @@ def build_synthetic_hotspots(
         log.info("Synthetic hotspots: collecting personal locations...")
         con.execute(f"CREATE TABLE personal AS {personal_locations_sql(source_sql)}")
         con.execute(f"CREATE TABLE hotspot_locs AS {hotspot_locations_sql(source_sql)}")
-        n_personal = con.execute("SELECT COUNT(*) FROM personal").fetchone()
-        log.info(f"  {n_personal[0] if n_personal else 0:,} personal locations")
+        n_personal, n_homes = con.execute(
+            f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {busy_home_sql(config)}) FROM personal"
+        ).fetchone() or (0, 0)
+        log.info(f"  {n_personal:,} personal locations, {n_homes:,} left out as busy homes")
 
         hotspots = con.execute("SELECT * FROM hotspot_locs ORDER BY locality_id").fetchdf()
         clusters, members, joined = find_clusters(con, config, hotspots)
