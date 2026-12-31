@@ -45,6 +45,11 @@ Entries from before 1.0.0 are grouped by date only.
   Checklists shared with others don't count towards that half; `--no-solo-observer-share` counts them.
 - Busy homes (200 or more checklists, nearly all of them one observer's stationary counts) are left out of real and
   synthetic hotspots. `--home-checklists 0` turns that off.
+- Each country's pass counts species by number instead of by name, and puts the names back at the end. Vermont's pass
+  went from about 32 s to 14 s; every table is unchanged.
+- Synthetic hotspot clustering measures straight-line instead of great-circle distances, which are the same at these
+  scales. On the largest Costa Rican province that step takes 2.7 s of processor time instead of 18.4 s. Vermont's
+  clusters are unchanged, row for row; near-ties can move a few locations elsewhere.
 - Synthetic hotspot clustering uses less memory: it builds each location's observer lists a part at a time and keeps
   which location went where in its scratch database instead of in Python, and it starts its workers before using
   memory. On Massachusetts the stage's peak, workers included, went from 2.45 GB to 0.97 GB. The clusters are

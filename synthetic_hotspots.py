@@ -289,10 +289,15 @@ def cluster_points(lat: np.ndarray, lon: np.ndarray, config: SyntheticConfig) ->
     model = HDBSCAN(
         min_cluster_size=config.min_cluster_size,
         min_samples=config.min_samples,
-        metric="haversine",
+        metric="euclidean",
         allow_single_cluster=True,
     )
-    labels = model.fit_predict(points)
+    # HDBSCAN compares nearly every pair of points, so it gets them as points on
+    # a unit sphere: the straight line between two is the great-circle distance
+    # to well under a millimetre at these scales, without its trigonometry.
+    lat_r, lon_r = points.T
+    labels = model.fit_predict(np.column_stack([
+        np.cos(lat_r) * np.cos(lon_r), np.cos(lat_r) * np.sin(lon_r), np.sin(lat_r)]))
     return merge_close_clusters(points, labels,
                                 config.cluster_selection_epsilon_km / EARTH_RADIUS_KM)
 
