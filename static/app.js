@@ -1942,17 +1942,7 @@ async function runRoutePlan() {
         // The other stops' sightings load when their cards are opened
         data.hotspots.forEach(h => { h.recently_birded = null; });
         startRecentSightings(data.hotspots.slice(0, route.stops.length));
-        // Keep the map and the open cards when only the stops changed
-        const openIds = [...document.querySelectorAll(".hotspot-card:has(.hotspot-body.open)")]
-            .map(card => card.dataset.localityId);
-        if (lastResultsData?.route && document.getElementById("map")) {
-            lastResultsData = data;
-            updateMap();
-            renderResultsView();
-            openIds.forEach(id => toggleHotspotBody(id));
-        } else {
-            renderResults(data);
-        }
+        renderResults(data);
         markTripDirty();
     } catch (err) {
         const msg = err instanceof TypeError
