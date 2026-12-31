@@ -845,19 +845,7 @@ html[data-theme="dark"] .remove-itinerary-btn:hover { border-color: #ef5350; col
     background: var(--bg-surface); border: 1px solid var(--border); border-left: 3px solid var(--accent);
     border-radius: 6px; padding: 0.6rem 0.9rem; font-size: 0.85rem; margin-bottom: 1rem;
 }
-.route-ends {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem;
-    font-size: 0.85rem; color: var(--text-secondary); margin: -0.5rem 0 1rem;
-}
-.route-end-dot, .map-marker-inner.route-end-marker {
-    background: var(--text); color: var(--bg-surface);
-}
-.route-end-dot {
-    display: inline-flex; align-items: center; justify-content: center;
-    width: 1.3rem; height: 1.3rem; border-radius: 50%; font-size: 0.7rem; font-weight: 700;
-}
-.route-arrow { margin: 0 0.2rem; }
-.route-direct { margin-left: auto; }
+.map-marker-inner.route-end-marker { background: var(--text); color: var(--bg-surface); }
 .map-marker-inner.route-alt-marker { background: var(--text-empty); }
 .route-stay { font-size: 0.85rem; color: var(--text-secondary); margin-top: 0.5rem; margin-bottom: 0.25rem; }
 .hotspot-header .gain-note { font-size: 0.75rem; color: var(--text-secondary); }

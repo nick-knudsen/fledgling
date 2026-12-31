@@ -1874,7 +1874,7 @@ async function loadMoreResults() {
 }
 
 // --- Birding along a route --------------------------------------------------
-// The user's changes to the suggested stops: stops to keep and stops to leave
+// The user's changes to the recommended stops: stops to keep and stops to leave
 // out. The rest of the plan is refitted around them on every change. Stays
 // are always the optimizer's suggestion (Nick, Dec 31: not adjustable).
 let routePins = new Map(); // locality_id -> null (the optimizer picks the stay)
@@ -2010,17 +2010,11 @@ function renderRouteView() {
     if (route.ferry_on_route) html += `<div class="route-note">${FERRY_NOTE}</div>`;
     html += `
         <div class="section-title-row">
-            <div class="section-title">Suggested Stops</div>
+            <div class="section-title">Recommended Hotspots</div>
             <div class="expand-collapse-btns">
                 <button class="expand-collapse-btn" id="expand-all-btn">Expand All</button>
                 <button class="expand-collapse-btn" id="collapse-all-btn">Collapse All</button>
             </div>
-        </div>
-        <div class="route-ends">
-            <span class="route-end-dot">S</span> ${escapeText(route.origin.name || "Start")}
-            <span class="route-arrow">&rarr;</span>
-            <span class="route-end-dot">E</span> ${escapeText(route.destination.name || "End")}
-            <span class="route-direct">${formatDriveMinutes(route.direct_minutes)} without stops</span>
         </div>
     `;
     if (stops.length === 0) {
@@ -2254,7 +2248,7 @@ function updateMap(fitToResults = false) {
 
     const route = lastResultsData?.route;
     if (route && resultsMode === "explore") {
-        // Suggested stops by letter in driving order; other stops by number
+        // Recommended stops by letter in driving order; other stops by number
         const stopIds = route.stops.map(s => s.locality_id);
         lastResultsData.hotspots.forEach(h => {
             resultIds.add(h.locality_id);
