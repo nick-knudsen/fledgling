@@ -2296,8 +2296,9 @@ function updateMap(fitToResults = false) {
             iconSize: [28, 28],
             iconAnchor: [14, 14],
         });
-        const marker = L.marker([e.lat, e.lng], { icon, zIndexOffset: i * 10, title: e.title || "" }).addTo(map);
+        const marker = L.marker([e.lat, e.lng], { icon, zIndexOffset: i * 10, title: e.title || "", keyboard: !e.title }).addTo(map);
         markers[e.locality_id] = marker;
+        if (e.title) return; // a route's start or end: no card to highlight or open
 
         marker.on("mouseover", () => highlightHotspot(e.locality_id, true));
         marker.on("mouseout", () => highlightHotspot(e.locality_id, false));
