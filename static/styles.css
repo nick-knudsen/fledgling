@@ -434,9 +434,6 @@ td { padding: 0.4rem 0; border-bottom: 1px solid var(--border-light); }
 .location-dropdown-item:hover, .location-dropdown-item.active {
     background: var(--hover);
 }
-.location-selected {
-    margin-top: 0.35rem; font-size: 0.85rem; color: var(--success); font-weight: 500;
-}
 
 .species-search { position: relative; }
 .species-dropdown {

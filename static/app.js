@@ -412,12 +412,9 @@ function restoreDrivingArea(body, name) {
         destLon = body.destination_lon;
         locationName = name || `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
         locationInput.value = locationName;
-        locationSelected.textContent = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
         const route = lastResultsData?.route;
         destName = route?.destination?.name || `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
         destinationInput.value = destName;
-        document.getElementById("destination-selected").textContent =
-            `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
         document.getElementById("route-extra-minutes").value = body.extra_minutes;
         routePins = new Map((body.pinned_stops || []).map(p => [p.locality_id, null]));
         routeExcluded = [...(body.exclude_locality_ids || [])];
@@ -431,7 +428,6 @@ function restoreDrivingArea(body, name) {
     // Older trips didn't save a name
     locationName = name && name !== CURRENT_LOCATION_LABEL ? name : null;
     locationInput.value = locationName || coordinates;
-    locationSelected.textContent = coordinates;
     document.getElementById("max-driving-minutes").value = body.max_driving_minutes;
 }
 
@@ -1139,7 +1135,6 @@ document.querySelectorAll(".search-mode-btn").forEach(btn => {
 // Nominatim location search
 const locationInput = document.getElementById("location-input");
 const locationDropdown = document.getElementById("location-dropdown");
-const locationSelected = document.getElementById("location-selected");
 
 locationInput.addEventListener("input", () => {
     const q = locationInput.value.trim();
@@ -1192,7 +1187,6 @@ function selectLocation(result) {
     locationName = result.display_name;
     locationInput.value = result.display_name;
     locationDropdown.classList.remove("open");
-    locationSelected.textContent = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
     updateOptimizeBtn();
 }
 
@@ -1232,7 +1226,6 @@ document.getElementById("use-my-location").addEventListener("click", () => {
             locationName = null;
             locationInput.value = `${centerLat.toFixed(4)}, ${centerLon.toFixed(4)}`;
             locationDropdown.classList.remove("open");
-            locationSelected.textContent = locationInput.value;
             btn.disabled = false;
             updateOptimizeBtn();
         },
@@ -1287,8 +1280,6 @@ function selectDestination(result) {
     destName = result.display_name;
     destinationInput.value = result.display_name;
     destinationDropdown.classList.remove("open");
-    document.getElementById("destination-selected").textContent =
-        `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
     updateOptimizeBtn();
 }
 
