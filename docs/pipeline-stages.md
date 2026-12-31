@@ -158,7 +158,7 @@ uv run --group pipeline python scripts/synthetic_hotspots_eda.py \
 
 Its `report.md` has the synthetic hotspot numbers (distance to the nearest hotspot, Jaccard by
 distance, what each overlap rule would do, names, the most-birded clusters, and any `--check
-LAT,LON` or `--check-name` you ask for), hotspots eBird left without a county, the rows the recent-years windows add for that state, and the file's columns (to spot an
+LAT,LON` or `--check-name` you ask for), hotspots eBird left without a county, the rows each recent-years window has for that state, and the file's columns (to spot an
 access or locality-feature column in a new release). `clusters.geojson` puts the clusters on a map.
 
 ## Test runs on one state
@@ -180,5 +180,5 @@ empty. A rerun after clearing the staging database splits the observations file 
 
 `subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
 `notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
-reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspots
+reads every run under `data/test-runs/` (or the folder, of runs or of one run, given with `-- --root DIR`): timing and warnings from the log, table sizes, hotspots
 with an inferred county, synthetic hotspots, regions, window sizes and the EDA report. It writes `data/test-runs/summary.md` to share.

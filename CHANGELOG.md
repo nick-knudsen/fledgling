@@ -48,7 +48,8 @@ Entries from before 1.0.0 are grouped by date only.
   `docs/pipeline-stages.md`.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and
   `notebooks/pipeline_test_runs.py` (Marimo, new `eda` dependency group) compares the Vermont and Massachusetts test runs. It also counts how many synthetic
-  hotspots get a name from their personal locations' typed names and how many would need Nominatim.
+  hotspots get a name from their personal locations' typed names and how many would need Nominatim. `--root` points it
+  at another folder or a single run, and a failed run in the log no longer counts towards the next run's time.
 
 ## 1.4.2 - 2026-12-30
 
