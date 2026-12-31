@@ -9,7 +9,21 @@ import pytest
 
 import synthetic_hotspots as syn
 
-CONFIG = syn.SyntheticConfig(workers=1)
+
+def _config(**settings) -> syn.SyntheticConfig:
+    """Thresholds small enough for these tests' handful of pins, hotspots-first off."""
+    return syn.SyntheticConfig(**{"min_cluster_size": 3, "min_observers": 5, "hotspot_km": 0.0,
+                                  "hotspot_density_pins": 0, "cleanup_km": 0.0, **settings})
+
+
+CONFIG = _config(workers=1)
+
+
+def test_defaults_are_the_ones_picked_on_vermont():
+    config = syn.SyntheticConfig()
+    assert (config.min_cluster_size, config.min_observers) == (10, 10)
+    assert (config.hotspot_km, config.hotspot_density_pins, config.cleanup_km) == (1.0, 25, 1.0)
+    assert (config.hotspot_name_km, config.overlap_rule) == (0.0, "keep")
 
 
 @pytest.mark.parametrize("name,key", [
@@ -79,12 +93,12 @@ def _cluster(**overrides):
     ("keep", _cluster(radius_km=2.0), "too_spread_out"),
 ])
 def test_overlap_rules(rule, row, action):
-    assert syn.decide(row, syn.SyntheticConfig(overlap_rule=rule, workers=1)) == action
+    assert syn.decide(row, _config(overlap_rule=rule, workers=1)) == action
 
 
 def test_unknown_rule_is_refused():
     with pytest.raises(ValueError, match="overlap_rule"):
-        syn.SyntheticConfig(overlap_rule="maybe")
+        _config(overlap_rule="maybe")
 
 
 def test_nearest_hotspot_stays_in_the_tile():
@@ -105,7 +119,7 @@ def test_naming_summary_splits_typed_and_nominatim():
         "top_name": ["Gore Rd", "Pond", None, "Elsewhere"],
         "top_name_observers": [4, 3, 0, 8],
     })
-    out = syn.naming_summary(clusters, syn.SyntheticConfig())
+    out = syn.naming_summary(clusters, _config())
     split = dict(zip(out["split"]["named by"], out["split"]["clusters"], strict=True))
     # Gore Rd: 4 of 6 agree. Pond: 3 of 10 is under 40%. -3 has no typed name. -4 is merged.
     assert split == {"typed names agree": 1, "needs Nominatim: no typed name": 1,
@@ -115,6 +129,14 @@ def test_naming_summary_splits_typed_and_nominatim():
     assert list(out["nominatim_examples"]["locality_id"]) == [-2, -3]
 
 
+def test_naming_summary_with_nothing_kept():
+    clusters = pd.DataFrame({
+        "locality_id": [-1], "county": ["A"], "action": ["too_few_observers"], "n_observers": [2],
+        "n_checklists": [4], "top_name": ["Gore Rd"], "top_name_observers": [2]})
+    out = syn.naming_summary(clusters, _config())
+    assert out["split"]["clusters"].tolist() == [0, 0, 0] and out["agreed_examples"].empty
+
+
 def test_close_groups_merge_without_hdbscan_epsilon():
     # Six tight groups about 130 m apart, all within the 250 m epsilon: one
     # cluster. HDBSCAN's own cluster_selection_epsilon crashed on this with
@@ -122,7 +144,7 @@ def test_close_groups_merge_without_hdbscan_epsilon():
     rng = np.random.default_rng(0)
     lat = np.concatenate([rng.normal(44.0 + i * 0.0012, 0.0001, 8) for i in range(6)])
     lon = rng.normal(-73.0, 0.0001, len(lat))
-    labels = syn.cluster_points(lat, lon, syn.SyntheticConfig())
+    labels = syn.cluster_points(lat, lon, _config())
     assert set(labels) == {0}
 
 
@@ -130,7 +152,7 @@ def test_far_groups_stay_separate():
     rng = np.random.default_rng(1)
     lat = np.concatenate([rng.normal(44.0, 0.0001, 10), rng.normal(44.02, 0.0001, 10)])  # 2.2 km
     lon = rng.normal(-73.0, 0.0001, 20)
-    labels = syn.cluster_points(lat, lon, syn.SyntheticConfig())
+    labels = syn.cluster_points(lat, lon, _config())
     assert len(set(labels[:10])) == 1 and len(set(labels[10:])) == 1
     assert labels[0] != labels[10] and -1 not in labels
 
@@ -150,7 +172,7 @@ def test_tight_group_keeps_its_outer_points():
     # HDBSCAN with epsilon (and this merge) keeps all five together.
     lat = np.array([44.5018, 44.5021, 44.5016, 44.5020, 44.5019])
     lon = np.array([-73.2000, -73.2004, -73.1996, -73.2002, -73.1998])
-    assert set(syn.cluster_points(lat, lon, syn.SyntheticConfig())) == {0}
+    assert set(syn.cluster_points(lat, lon, _config())) == {0}
 
 
 def _personal_table(con):
@@ -169,16 +191,109 @@ def _personal_table(con):
     con.execute("CREATE TABLE personal AS SELECT * FROM personal")
 
 
+HOTSPOTS = pd.DataFrame({
+    "locality_id": [901, 902], "latitude": [44.80, 43.60], "longitude": [-73.00, -72.91],
+    "locality": ["Far Meadow", "Mill Pond - Rutland (12 acres)"],
+    "tile": ["US-VT-011", "US-VT-021"]})
+
+
+def test_real_hotspots_take_their_locations_before_clustering():
+    con = duckdb.connect()
+    _personal_table(con)
+    config = _config(workers=2, hotspot_km=0.2, hotspot_name_km=1.5,
+                                 rare_word_share=1)
+    clusters, _, joined = syn.find_clusters(con, config, HOTSPOTS)
+    # Far Meadow's come by distance, Mill Pond's (0.8 km off) by name.
+    assert clusters["locality_id"].tolist() == [-1]
+    assert joined.groupby("hotspot_id")["by_name"].agg(["size", "all"]).to_numpy().tolist() == [
+        [8, False], [8, True]]
+    mapping = syn._member_mapping(clusters.assign(action="too_few_observers", name="x",
+                                                  nearest_hotspot_id=None),
+                                  pd.DataFrame(columns=["cluster_id", "member_locality_id"]),
+                                  joined, HOTSPOTS)
+    assert mapping.groupby("target_locality_id").size().to_dict() == {901: 8, 902: 8}
+    assert not mapping["synthetic"].any()
+
+
+def test_name_words_drop_addresses_and_regions():
+    assert syn._name_words("12 Colchester Pond Road, Colchester, US-VT") == {
+        "colchester", "pond", "rd", "colchesterpond", "pondrd"}
+    assert "swanton" not in syn._name_words("US-VT-Swanton-Missisquoi NWR - 44.9664x-73.1752")
+    assert "sandbar" in syn._name_words("Sand Bar State Park (Milton)")
+    assert syn._name_words(None) == set()
+
+
+def test_telling_words_are_rare_and_tight():
+    # "delta" is used around one spot, "burlington" all over, "park" too often.
+    names = [{"delta", "park"}] * 4 + [{"burlington"}] * 4 + [{"park"}] * 92
+    lat = np.concatenate([np.full(4, 44.5), 44.0 + np.arange(4) / 5, np.full(92, 44.5)])
+    config = _config(hotspot_name_km=1.5, rare_word_share=0.05)
+    weights = syn.telling_words(names, lat, np.full(100, -73.0), {"delta", "burlington", "park"},
+                                config)
+    assert weights == {"delta": pytest.approx(math.log(25))}
+
+
+def test_reach_shrinks_where_locations_are_dense():
+    # 400 locations by one hotspot, 4 by the other.
+    pins = pd.DataFrame({"locality_id": range(404), "locality": None, "longitude": -73.0,
+                         "latitude": [44.505] * 400 + [44.805] * 4})  # 0.56 km north
+    hotspots = pd.DataFrame({"locality_id": [1, 2], "latitude": [44.5, 44.8],
+                             "longitude": -73.0, "locality": ["Town", "Country"]})
+    joined = syn.assign_to_hotspots(
+        pins, hotspots, _config(hotspot_km=1.0, hotspot_density_pins=10))
+    assert joined["hotspot_id"].tolist() == [2] * 4
+    assert len(syn.assign_to_hotspots(pins, hotspots, _config(hotspot_km=1.0))) == 404
+
+
+def test_a_name_match_beats_a_nearer_hotspot():
+    hotspots = pd.DataFrame({
+        "locality_id": [1, 2], "latitude": [44.5, 44.505], "longitude": [-73.0, -73.0],
+        "locality": ["Causeway", "Sand Bar State Park"], "tile": "t"})
+    pins = pd.DataFrame({"locality_id": [10, 11, 12], "latitude": [44.5001, 44.5001, 44.52],
+                         "longitude": -73.0, "locality": ["Sandbar State Park", "Spot", "Spot"]})
+    joined = syn.assign_to_hotspots(
+        pins, hotspots, _config(hotspot_km=0.5, hotspot_name_km=1.5))
+    assert joined[["member_locality_id", "hotspot_id"]].to_numpy().tolist() == [[10, 2], [11, 1]]
+
+
+def test_clean_up_moves_locations_to_closer_hotspots():
+    # 20 pins in a line north, one every 0.1 km, with a hotspot at the south end,
+    # and one pin beyond the end in no cluster.
+    deg = 0.1 / 111.195
+    pins = pd.DataFrame({
+        "locality_id": range(1, 22), "latitude": [44.5 + i * deg for i in range(20)] + [44.5 - deg],
+        "longitude": -73.0, "locality": None, "tile": "t", "country": "", "state": "",
+        "county": "", "observers": [[i] for i in range(21)], "checklists": 1}
+    ).set_index("locality_id", drop=False)
+    hotspots = pd.DataFrame({"locality_id": [90], "latitude": [44.5], "longitude": [-73.0],
+                             "locality": ["Pier"]})
+    ids = np.arange(1, 21)
+
+    def run(**settings):
+        config = _config(**{"min_cluster_size": 5, "min_observers": 5, **settings})
+        joined, left = syn.clean_up(pins, [(syn.summarize_cluster(pins.loc[ids], config), ids)],
+                                    hotspots, config)
+        return sorted(joined["member_locality_id"]), [members.tolist() for _, members in left]
+
+    # The centre is 0.95 km up: pins 1-5 are closer to the hotspot.
+    assert run(cleanup_km=2.0) == ([1, 2, 3, 4, 5, 21], [list(range(6, 21))])
+    assert run(cleanup_km=0.25) == ([1, 2, 3, 21], [list(range(4, 21))])
+    # Too few observers left: the hotspot takes all it can reach, the rest stay dropped.
+    assert run(cleanup_km=1.05, min_observers=18) == ([*range(1, 12), 21], [list(range(12, 21))])
+    assert run(cleanup_km=2.0, min_observers=18) == (list(range(1, 22)), [])
+
+
 def test_workers_give_the_same_clusters_as_one_process():
     con = duckdb.connect()
     _personal_table(con)
-    clusters, members = syn.find_clusters(con, CONFIG)
+    clusters, members, joined = syn.find_clusters(con, CONFIG, HOTSPOTS)
     assert clusters["locality_id"].tolist() == [-101, -1, -201]
     assert clusters["tile"].tolist() == ["US-VT-011", "US-VT-011", "US-VT-021"]
     assert clusters["n_observers"].tolist() == [9, 9, 9]
     assert clusters["typed_name"].fillna("").tolist() == ["", "Gore Rd", "Mill Pond"]
     assert len(members) == 24
+    assert joined.empty  # hotspots take nothing unless asked to
     # Several batches, in worker processes: same rows in the same order.
-    pooled = syn.find_clusters(con, syn.SyntheticConfig(workers=2, batch_locations=10))
+    pooled = syn.find_clusters(con, _config(workers=2, batch_locations=10), HOTSPOTS)
     pd.testing.assert_frame_equal(pooled[0], clusters, check_exact=True)
     pd.testing.assert_frame_equal(pooled[1], members, check_exact=True)
