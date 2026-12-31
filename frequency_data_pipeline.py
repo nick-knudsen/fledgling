@@ -348,12 +348,17 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     build_region_frequency_tables(con, observations, windows_sql(latest_year), latest_year)
 
     # Step 2: drop one-off vagrants - species seen at a hotspot in 2 or fewer
-    # distinct years.
+    # distinct years. Species are numbers from here to the end of step 4, which
+    # groups far faster than on their names.
     log.info("  Filtering vagrants...")
     con.execute("""--sql
+    CREATE OR REPLACE TABLE region_species AS
+    SELECT common_name, (ROW_NUMBER() OVER ())::USMALLINT AS species
+    FROM (SELECT DISTINCT common_name FROM sightings);
     CREATE OR REPLACE TABLE sightings_filtered AS
-    SELECT s.locality_id, s.common_name, s.observation_date, s.checklist_id
+    SELECT s.locality_id, sp.species, s.observation_date, s.checklist_id
     FROM sightings s
+    JOIN region_species sp USING (common_name)
     SEMI JOIN (
         SELECT locality_id, common_name
         FROM sightings
@@ -434,7 +439,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         GROUP BY ALL
     ),
     detection_days AS (
-        SELECT locality_id, DAYOFYEAR(observation_date) AS doy, common_name, checklist_id,
+        SELECT locality_id, DAYOFYEAR(observation_date) AS doy, species, checklist_id,
             MAX(YEAR(observation_date)) AS last_year
         FROM sightings_filtered
         GROUP BY ALL
@@ -445,7 +450,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         GROUP BY ALL
     ),
     daily_detections AS (
-        SELECT locality_id, doy, common_name, {by_window("d")}
+        SELECT locality_id, doy, species, {by_window("d")}
         FROM detection_days
         GROUP BY ALL
     ),
@@ -463,7 +468,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     rolling_k AS (
         SELECT d.locality_id,
             ((d.doy - 1 + o.off + {DAYS_IN_YEAR}) % {DAYS_IN_YEAR}) + 1 AS doy,
-            d.common_name,
+            d.species,
             {rolled("d")}
         FROM daily_detections d CROSS JOIN offsets o
         -- Only days with a checklist get a row in the result, so rolling the
@@ -476,13 +481,15 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     SELECT
         k.locality_id,
         k.doy::USMALLINT AS day_of_year,
-        k.common_name,
+        sp.common_name,
         {pairs}
     FROM rolling_k k
     JOIN rolling_n n USING (locality_id, doy)
     JOIN daily_checklists day USING (locality_id, doy)
+    JOIN region_species sp USING (species)
     ;
     DROP TABLE sightings_filtered;
+    DROP TABLE region_species;
     """)
 
 
