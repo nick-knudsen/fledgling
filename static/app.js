@@ -416,7 +416,6 @@ function restoreDrivingArea(body, name, destinationName) {
         destName = destinationName || `${destLat.toFixed(4)}, ${destLon.toFixed(4)}`;
         destinationInput.value = destName;
         document.getElementById("route-extra-minutes").value = body.extra_minutes;
-        routePins = new Map((body.pinned_stops || []).map(p => [p.locality_id, null]));
         routeExcluded = [...(body.exclude_locality_ids || [])];
         return;
     }
@@ -1699,7 +1698,6 @@ document.getElementById("optimize-btn").addEventListener("click", async () => {
 
 async function runOptimization(k = RESULTS_PER_LOAD) {
     if (searchMode === "driving" && drivingKind === "route") {
-        routePins = new Map();
         routeExcluded = [];
         return runRoutePlan();
     }
@@ -1874,10 +1872,9 @@ async function loadMoreResults() {
 }
 
 // --- Birding along a route --------------------------------------------------
-// The user's changes to the recommended stops: stops to keep and stops to leave
-// out. The rest of the plan is refitted around them on every change. Stays
-// are always the optimizer's suggestion (Nick, Dec 31: not adjustable).
-let routePins = new Map(); // locality_id -> null (the optimizer picks the stay)
+// Hotspots the user excluded from the route. The recommendations are refitted
+// without them. Stays are always the optimizer's suggestion (Nick, Dec 31: not
+// adjustable).
 let routeExcluded = [];
 // A plan with a ferry anywhere gets this line. One place to change or remove it.
 const FERRY_NOTE = "This trip crosses a ferry. Check the ferry schedule before you go.";
@@ -1898,7 +1895,6 @@ async function runRoutePlan() {
         destination_lat: destLat,
         destination_lon: destLon,
         extra_minutes: parseInt(document.getElementById("route-extra-minutes").value),
-        pinned_stops: [...routePins.keys()].map(id => ({ locality_id: id })),
         exclude_locality_ids: routeExcluded,
         confidence: getConfidence(),
         include_recent: false,
@@ -1943,6 +1939,8 @@ async function runRoutePlan() {
         };
         setPageQuery(searchQuery);
         newlyLoadedIds.clear();
+        // The other stops' sightings load when their cards are opened
+        data.hotspots.forEach(h => { h.recently_birded = null; });
         startRecentSightings(data.hotspots.slice(0, route.stops.length));
         // Keep the map and the open cards when only the stops changed
         const openIds = [...document.querySelectorAll(".hotspot-card:has(.hotspot-body.open)")]
@@ -1970,7 +1968,7 @@ async function runRoutePlan() {
     }
 }
 
-// Re-plan after a change to the stops, from the original search's settings.
+// Re-plan after excluding a hotspot, from the original search's settings.
 function replanRoute() {
     const body = lastRequestBody;
     centerLat = body.origin_lat;
@@ -2025,49 +2023,35 @@ function renderRouteView() {
     if (stops.length === 0) {
         html += `<div class="empty-state"><p>No stops fit in ${route.extra_minutes} extra minutes. Try more time.</p></div>`;
     }
-    stops.forEach((h, i) => {
-        html += `
-            <div class="hotspot-card route-stop" data-locality-id="${h.locality_id}">
+    // Numbered in one run, the recommended stops first, as on the map
+    const card = (h, i, isStop) => {
+        const inItinerary = itinerary.some(it => it.locality_id === h.locality_id);
+        return `
+            <div class="hotspot-card ${isStop ? "route-stop" : "route-alt"}" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
-                    <span class="rank">${stopLetter(i)}</span>
+                    <span class="rank">${i + 1}</span>
                     <span class="name">${h.locality}${routeStopMeta(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.added_expected.toFixed(2)} ${noun}</span>
+                        ${isStop || h.fits ? "" : `<span class="gain-note">More than the time left</span>`}
                     </span>
-                    <button class="remove-itinerary-btn route-remove-btn" data-locality-id="${h.locality_id}" title="Remove this stop"></button>
+                    <button class="${inItinerary ? "added-itinerary-btn" : "add-itinerary-btn"}" data-locality-id="${h.locality_id}" title="${inItinerary ? "Remove from itinerary" : "Add to itinerary"}">
+                        ${inItinerary ? "&#10003;" : "+"}
+                    </button>
                 </div>
                 <div class="hotspot-body">
-                    <div class="hotspot-meta">${hotspotLinks(h)}</div>
+                    <div class="hotspot-meta">${hotspotLinks(h)} &middot;
+                        <a href="#" class="exclude-btn" data-locality-id="${h.locality_id}">Exclude &amp; Recalculate</a></div>
                     <div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>
                     ${speciesTable(h)}
                 </div>
             </div>
         `;
-    });
-    if (stops.length > 0) {
-        html += `<button type="button" class="list-more-btn" id="route-to-plan-btn">Use these stops in Plan</button>`;
-    }
+    };
+    html += stops.map((h, i) => card(h, i, true)).join("");
     if (alternatives.length > 0) {
         html += `<div class="section-title" style="margin-top: 1.5rem;">Other Stops You Could Add</div>`;
-        alternatives.forEach(h => {
-            html += `
-                <div class="hotspot-card route-alt" data-locality-id="${h.locality_id}">
-                    <div class="hotspot-header">
-                        <span class="name">${h.locality}${routeStopMeta(h)}</span>
-                        <span class="gain-group">
-                            <span class="gain">+${h.added_expected.toFixed(2)} ${noun}</span>
-                            ${h.fits ? "" : `<span class="gain-note">More than the time left</span>`}
-                        </span>
-                        <button class="add-itinerary-btn route-add-btn" data-locality-id="${h.locality_id}" title="Add this stop">+</button>
-                    </div>
-                    <div class="hotspot-body">
-                        <div class="hotspot-meta">${hotspotLinks(h)}</div>
-                        <div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>
-                        ${speciesTable(h)}
-                    </div>
-                </div>
-            `;
-        });
+        html += alternatives.map((h, i) => card(h, stops.length + i, false)).join("");
     }
     container.innerHTML = html;
     wireSeeAllButtons(container, data.hotspots);
@@ -2081,36 +2065,36 @@ function renderRouteView() {
         card.addEventListener("mouseenter", () => highlightHotspot(locId, true));
         card.addEventListener("mouseleave", () => highlightHotspot(locId, false));
     });
-    container.querySelectorAll(".route-remove-btn").forEach(btn => {
+    container.querySelectorAll(".add-itinerary-btn, .added-itinerary-btn").forEach(btn => {
         btn.addEventListener("click", (e) => {
             e.stopPropagation();
             const id = parseInt(btn.dataset.localityId);
-            routePins.delete(id);
-            routeExcluded.push(id);
-            replanRoute();
+            const stopIndex = itinerary.findIndex(it => it.locality_id === id);
+            if (stopIndex === -1) {
+                itinerary.push(byId[id]);
+                loadRecentSightings([byId[id]]);
+            } else {
+                itinerary.splice(stopIndex, 1);
+            }
+            markItineraryDirty();
+            const openIds = [...container.querySelectorAll(".hotspot-card:has(.hotspot-body.open)")]
+                .map(c => c.dataset.localityId);
+            renderResultsView();
+            openIds.forEach(openId => toggleHotspotBody(openId));
+            updateMap();
         });
     });
-    container.querySelectorAll(".route-add-btn").forEach(btn => {
+    container.querySelectorAll(".exclude-btn").forEach(btn => {
         btn.addEventListener("click", (e) => {
+            e.preventDefault();
             e.stopPropagation();
-            const id = parseInt(btn.dataset.localityId);
-            routePins.set(id, null);
-            routeExcluded = routeExcluded.filter(x => x !== id);
+            routeExcluded.push(parseInt(btn.dataset.localityId));
             replanRoute();
         });
-    });
-    document.getElementById("route-to-plan-btn")?.addEventListener("click", () => {
-        itinerary = stops.map(h => ({ ...h }));
-        markItineraryDirty();
-        resultsMode = "plan";
-        document.querySelectorAll(".results-mode-btn").forEach(b => {
-            b.classList.toggle("active", b.dataset.mode === "plan");
-        });
-        renderResultsView();
-        updateMap();
     });
     document.getElementById("expand-all-btn").addEventListener("click", () => {
         container.querySelectorAll(".hotspot-body").forEach(b => b.classList.add("open"));
+        data.hotspots.forEach(h => loadOpenedSightings(h.locality_id));
     });
     document.getElementById("collapse-all-btn").addEventListener("click", () => {
         container.querySelectorAll(".hotspot-body").forEach(b => b.classList.remove("open"));
@@ -2252,22 +2236,7 @@ function updateMap(fitToResults = false) {
     const markerEntries = [];
 
     const route = lastResultsData?.route;
-    if (route && resultsMode === "explore") {
-        // Recommended stops by letter in driving order; other stops by number
-        const stopIds = route.stops.map(s => s.locality_id);
-        lastResultsData.hotspots.forEach(h => {
-            resultIds.add(h.locality_id);
-            const stopIdx = stopIds.indexOf(h.locality_id);
-            const isStop = stopIdx !== -1;
-            const altIdx = route.alternatives.findIndex(a => a.locality_id === h.locality_id);
-            markerEntries.push({
-                locality_id: h.locality_id, lat: h.latitude, lng: h.longitude,
-                label: isStop ? stopLetter(stopIdx) : String(altIdx + 1),
-                markerClass: isStop ? "map-marker-inner itinerary-marker" : "map-marker-inner route-alt-marker",
-                inItinerary: isStop, order: isStop ? stopIdx : altIdx, isResult: true,
-            });
-        });
-    } else if (lastResultsData) {
+    if (lastResultsData) {
         // Compute adjusted ranking by marginal gain accounting for itinerary
         const itinMiss = {};
         itinerary.forEach(h => {
@@ -2279,7 +2248,8 @@ function updateMap(fitToResults = false) {
             .map(h => ({ locality_id: h.locality_id, gain: h.target_species.filter(sp => !seenSpecies.has(sp.common_name)).reduce((sum, sp) => sum + sp.probability * (itinMiss[sp.common_name] ?? 1), 0) }))
             .sort((a, b) => b.gain - a.gain);
         const rankMap = {};
-        rankedIds.forEach((r, i) => { rankMap[r.locality_id] = i; });
+        // A route's cards keep their order: recommended stops, then the others
+        (route ? lastResultsData.hotspots : rankedIds).forEach((r, i) => { rankMap[r.locality_id] = i; });
 
         lastResultsData.hotspots.forEach(h => {
             resultIds.add(h.locality_id);
@@ -2302,7 +2272,6 @@ function updateMap(fitToResults = false) {
     }
 
     itinerary.forEach((it, idx) => {
-        if (route && resultsMode === "explore") return;
         if (resultIds.has(it.locality_id)) return;
         markerEntries.push({ locality_id: it.locality_id, lat: it.latitude, lng: it.longitude, label: stopLetter(idx), markerClass: "map-marker-inner itinerary-marker", inItinerary: true, order: idx, isResult: false });
     });
@@ -2550,6 +2519,15 @@ function loadRecentSightings(hotspots) {
 function startRecentSightings(hotspots) {
     hotspots.forEach(h => { h.recently_birded = null; });
     loadRecentSightings([...hotspots, ...itinerary]);
+}
+
+// A route's other stops load their sightings once opened, to ask less of eBird.
+function loadOpenedSightings(localityId) {
+    if (!lastResultsData?.route || resultsMode !== "explore") return;
+    const h = lastResultsData.hotspots.find(h => h.locality_id === Number(localityId));
+    if (!h || h.recently_birded !== null || loadingRecent.has(h.locality_id)) return;
+    loadRecentSightings([h]);
+    showRecentSightings(h.locality_id);
 }
 
 async function fetchRecentSightings(localityId) {
@@ -3266,6 +3244,7 @@ function toggleHotspotBody(localityId, scroll) {
     if (body) {
         if (scroll) body.classList.add("open");
         else body.classList.toggle("open");
+        if (body.classList.contains("open")) loadOpenedSightings(localityId);
     }
 
     if (scroll) {
@@ -4141,7 +4120,7 @@ let unfoldSidebar = () => {};
 //   start, end   MM-DD
 //   confidence   detection confidence level
 //
-// Hotspots removed from results, stops added to a route, species marked as seen and "load more" stay
+// Hotspots removed from results, species marked as seen and "load more" stay
 // out of the link: they're one person's edits, not the search.
 
 const COUNTY_SEPARATOR = ":";

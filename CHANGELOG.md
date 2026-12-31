@@ -14,11 +14,10 @@ Entries from before 1.0.0 are grouped by date only.
   going, and how many extra minutes you have for stops. Fledgling suggests stops on the way and how long to stay at
   each, counting the extra driving, a few minutes to park at each stop, and the time birding.
 - Each recommended hotspot shows how much time it adds to the drive and the targets it adds; open it to see the
-  recommended birding time. Remove stops or add others from the list below, and the rest of the plan adjusts.
-  "Use these stops in Plan" copies them into your itinerary.
+  recommended birding time. Click + to add it, or any of the other stops listed below, to your plan.
 - Trips that cross a ferry say so, with a reminder to check the ferry schedule.
 - Route searches can be shared too: the page address holds the route, and the link icon next to "Recommended Hotspots"
-  copies it. The link leaves out stops you added or removed.
+  copies it.
 - The site tour's search-area stop now mentions searching along a route.
 
 ### Changed
