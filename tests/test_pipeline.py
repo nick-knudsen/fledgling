@@ -323,8 +323,11 @@ def _run(paths, world, max_rows, synthetic_rule=None, exclude_exotic=("X",)):
     options = {"latest_year": LATEST_YEAR, "exclude_exotic": exclude_exotic}
     mapping = {}
     if synthetic_rule:
-        ep.build_synthetic_stage(syn.SyntheticConfig(overlap_rule=synthetic_rule, workers=1),
-                                 None, "1GB")
+        # Thresholds small enough for the generated rows, and clusters left whole
+        # so the overlap rules decide.
+        config = syn.SyntheticConfig(overlap_rule=synthetic_rule, workers=1, min_cluster_size=3,
+                                     min_observers=5, hotspot_km=0.0, cleanup_km=0.0)
+        ep.build_synthetic_stage(config, None, "1GB")
         members = paths["SYNTHETIC_DIR"] / "members.parquet"
         options["synthetic_members_path"] = str(members)
         mapping = dict(duckdb.connect().execute(

@@ -179,6 +179,8 @@ def main() -> None:
     parser.add_argument("--check-name", action="append", default=[], metavar="TEXT",
                         help="List clusters whose name or typed names contain this")
     parser.add_argument("--min-observers", type=int, default=syn.SyntheticConfig.min_observers)
+    parser.add_argument("--min-cluster-size", type=int,
+                        default=syn.SyntheticConfig.min_cluster_size)
     parser.add_argument("--max-radius-km", type=float,
                         default=syn.SyntheticConfig.max_radius_km)
     parser.add_argument("--workers", type=int, default=syn.SyntheticConfig.workers)
@@ -198,6 +200,7 @@ def main() -> None:
     # reported and the rules can be compared below.
     config = syn.SyntheticConfig(overlap_rule="keep", jaccard_km=2.0,
                                  min_observers=args.min_observers,
+                                 min_cluster_size=args.min_cluster_size,
                                  max_radius_km=args.max_radius_km, workers=args.workers)
     clusters, _ = syn.build_synthetic_hotspots(source, out / "stage", config,
                                                temp_dir=str(out / "tmp"))
