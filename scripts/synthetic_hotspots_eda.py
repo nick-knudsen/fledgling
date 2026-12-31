@@ -197,8 +197,8 @@ def main() -> None:
                                  min_observers=args.min_observers,
                                  min_cluster_size=args.min_cluster_size,
                                  max_radius_km=args.max_radius_km, workers=args.workers)
-    clusters, _ = syn.build_synthetic_hotspots(source, out / "stage", config,
-                                               temp_dir=str(out / "tmp"))
+    clusters = syn.build_synthetic_hotspots(source, out / "stage", config,
+                                            temp_dir=str(out / "tmp"))
     clusters.to_csv(out / "clusters.csv", index=False)
     write_geojson(clusters, out / "clusters.geojson")
     eligible = clusters[clusters["action"] == "keep"]

@@ -123,8 +123,9 @@ class SyntheticConfig:
     name_min_share: float = 0.4
     # Process pool size for clustering; 1 runs in this process.
     workers: int = max(1, (os.cpu_count() or 2) - 1)
-    # Locations clustered per batch (bounds memory for the world build).
-    batch_locations: int = 500_000
+    # Locations read into Python per batch (bounds memory for the world build).
+    # A batch holds whole tiles, and the biggest have about 50,000.
+    batch_locations: int = 100_000
 
     def __post_init__(self):
         if self.overlap_rule not in OVERLAP_RULES:
@@ -141,6 +142,10 @@ class SyntheticConfig:
 # any hotspot it merges into always land in the same piece.
 _TILE = ("COALESCE(NULLIF(ANY_VALUE(county_code), ''), NULLIF(ANY_VALUE(state_code), ''), "
          "ANY_VALUE(country_code))")
+
+
+_PLACE_COLUMNS = ("latitude", "longitude", "locality", "country", "country_code", "state",
+                  "state_code", "county", "county_code")
 
 
 def personal_locations_sql(source_sql: str) -> str:
@@ -189,6 +194,44 @@ def personal_locations_sql(source_sql: str) -> str:
     )
     GROUP BY locality_id
     """
+
+
+# Personal locations summarized at once (see collect_personal).
+COLLECT_LOCATIONS = 500_000
+
+
+def collect_personal(con, source_sql: str, chunk_locations: int = COLLECT_LOCATIONS) -> None:
+    """Create the `personal` table: personal_locations_sql over source_sql, in
+    memory that doesn't grow with it.
+
+    The lists that query builds can't spill to disk, so over every sighting at
+    once it goes far past the memory limit. Here the sightings are first cut
+    down to one narrow row per checklist, which can spill, and the lists are
+    then built for some of the locations at a time."""
+    con.execute(f"""CREATE OR REPLACE TABLE personal_visits AS
+        SELECT DISTINCT locality_id, observer_id, sampling_id, group_id,
+            protocol IS NOT DISTINCT FROM 'Stationary' AS stationary
+        FROM ({source_sql})
+        WHERE locality_type = 'P' AND locality_id IS NOT NULL
+            AND latitude IS NOT NULL AND longitude IS NOT NULL""")
+    # DISTINCT, not ANY_VALUE per location: grouped text can spill, aggregated
+    # text can't. A location with two spellings gets two rows, which is
+    # harmless: personal_locations_sql counts distinct checklists.
+    con.execute(f"""CREATE OR REPLACE TABLE personal_places AS
+        SELECT DISTINCT locality_id, {", ".join(_PLACE_COLUMNS)}
+        FROM ({source_sql})
+        WHERE locality_type = 'P' AND locality_id IS NOT NULL
+            AND latitude IS NOT NULL AND longitude IS NOT NULL""")
+    (places,) = con.execute("SELECT COUNT(*) FROM personal_places").fetchone()
+    chunks = max(1, math.ceil(places / chunk_locations))
+    for i in range(chunks):
+        part = f"""SELECT v.*, p.* EXCLUDE (locality_id), 'P' AS locality_type,
+                CASE WHEN stationary THEN 'Stationary' END AS protocol
+            FROM personal_visits v JOIN personal_places p USING (locality_id)
+            WHERE v.locality_id % {chunks} = {i} AND p.locality_id % {chunks} = {i}"""
+        con.execute(("CREATE OR REPLACE TABLE personal AS " if i == 0 else "INSERT INTO personal ")
+                    + personal_locations_sql(part))
+    con.execute("DROP TABLE personal_visits; DROP TABLE personal_places")
 
 
 def busy_home_sql(config: SyntheticConfig) -> str:
@@ -796,18 +839,22 @@ def _tile_batches(tile_counts: list[tuple[str, int]], limit: int) -> list[list[s
     return [b for b in batches if b]
 
 
-def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
-                  ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def cluster_tiles(con, config: SyntheticConfig, hotspots: pd.DataFrame) -> pd.DataFrame:
     """Give the `personal` locations in con to the real hotspots they belong to
     (see SyntheticConfig.hotspot_km) and cluster the rest, leaving out busy
-    homes. Returns (clusters,
-    members, joined): members has (cluster_id, member_locality_id), joined is
-    assign_to_hotspots' rows for every tile."""
+    homes. Returns the clusters. The world has millions of locations, so which
+    ended up where goes to tables in con: cluster_members (cluster_id,
+    member_locality_id) and joined_locations, assign_to_hotspots' rows for
+    every tile."""
+    con.execute("""
+        CREATE OR REPLACE TABLE cluster_members (cluster_id BIGINT, member_locality_id BIGINT);
+        CREATE OR REPLACE TABLE joined_locations (
+            member_locality_id BIGINT, hotspot_id BIGINT, km DOUBLE, by_name BOOLEAN);""")
     tile_counts = con.execute(
         f"SELECT tile, COUNT(*) FROM personal WHERE NOT {busy_home_sql(config)} "
         "GROUP BY tile ORDER BY tile").fetchall()
     batches = _tile_batches(tile_counts, config.batch_locations)
-    summaries, member_ids, joined = [], [], []
+    summaries = []
     tile_hotspots = dict(list(hotspots.groupby("tile")))
     # Imported here so forked workers (Linux) inherit scikit-learn instead of
     # each loading it, which can take over 10 s on a slow disk.
@@ -822,38 +869,68 @@ def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
                 f"AND NOT {busy_home_sql(config)} ORDER BY tile, locality_id", [tiles]).fetchdf()
             jobs = [(g, tile_hotspots.get(tile, hotspots.iloc[:0]), config)
                     for tile, g in df.groupby("tile", sort=False)]
+            member_ids, joined = [], []
             results = pool.map(_process_tile, jobs) if pool else map(_process_tile, jobs)
             for tile_joined, tile_clusters in results:
-                joined.append(tile_joined)
+                if len(tile_joined):
+                    joined.append(tile_joined)
                 for summary, ids in tile_clusters:
                     summaries.append(summary)
                     member_ids.append(ids)
+            if member_ids:
+                clustered = summaries[-len(member_ids):]
+                _append(con, "cluster_members", pd.DataFrame({
+                    "cluster_id": np.repeat(
+                        np.array([s["locality_id"] for s in clustered], dtype=np.int64),
+                        [len(ids) for ids in member_ids]),
+                    "member_locality_id": np.concatenate(member_ids)}))
+            if joined:
+                _append(con, "joined_locations", pd.concat(joined, ignore_index=True))
             log.info(f"  Clustered batch {b}/{len(batches)} ({len(tiles)} tiles, "
                      f"{len(df):,} locations): {len(summaries):,} clusters so far")
     finally:
         if pool:
             pool.shutdown()
-    clusters = pd.DataFrame(summaries, columns=[
+    return pd.DataFrame(summaries, columns=[
         "locality_id", "latitude", "longitude", "tile", "country", "state", "county",
         "n_locations", "n_observers", "n_checklists", "top_observer_checklists", "radius_km",
         "typed_name", "top_name", "top_name_observers"])
-    # Arrays, not tuples: the world has millions of members.
-    members = pd.DataFrame({
-        "cluster_id": np.repeat(clusters["locality_id"].to_numpy(dtype=np.int64),
-                                [len(ids) for ids in member_ids]),
-        "member_locality_id": np.concatenate([np.empty(0, np.int64), *member_ids])})
-    found = [j for j in joined if len(j)]
-    return clusters, members, (pd.concat(found, ignore_index=True) if found else
-                               assign_to_hotspots(hotspots.iloc[:0], hotspots, config))
+
+
+def _append(con, table: str, rows: pd.DataFrame) -> None:
+    con.register("_rows", rows)
+    con.execute(f"INSERT INTO {table} BY NAME SELECT * FROM _rows")
+    con.unregister("_rows")
+
+
+def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
+                  ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """cluster_tiles, for a region small enough to hold: (clusters, members,
+    joined), the last two being its tables."""
+    clusters = cluster_tiles(con, config, hotspots)
+    return (clusters, *(con.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchdf()
+                        for t in ("cluster_members", "joined_locations")))
+
+
+def _share_of(memory_limit: str, share: float) -> str:
+    """A share of a DuckDB memory limit such as "2GB"."""
+    match = re.fullmatch(r"\s*([\d.]+)\s*([a-zA-Z]+)\s*", memory_limit)
+    if not match:
+        raise ValueError(f"Can't read the memory limit {memory_limit!r}")
+    return f"{float(match[1]) * share:g}{match[2]}"
 
 
 def build_synthetic_hotspots(
     source_sql: str, out_dir: str | Path, config: SyntheticConfig | None = None,
     geocoder: Callable[[float, float], str | None] | None = None,
     memory_limit: str = "2GB", temp_dir: str = "data/tmp",
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> pd.DataFrame:
     """Run the stage over an observation source and write members.parquet and
-    clusters.parquet to out_dir. Returns (clusters, members)."""
+    clusters.parquet to out_dir. Returns the clusters.
+
+    memory_limit is for the whole stage. DuckDB gets half of it, since it also
+    uses memory it doesn't count, and less while Python and its workers are
+    clustering."""
     config = config or SyntheticConfig()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -862,9 +939,11 @@ def build_synthetic_hotspots(
     scratch.unlink(missing_ok=True)
     con = duckdb.connect(str(scratch))
     try:
-        con.execute(f"SET temp_directory = '{temp_dir}'; SET memory_limit = '{memory_limit}';")
+        con.execute(f"SET temp_directory = '{temp_dir}'; "
+                    f"SET memory_limit = '{_share_of(memory_limit, 0.5)}'; "
+                    "SET preserve_insertion_order = false;")
         log.info("Synthetic hotspots: collecting personal locations...")
-        con.execute(f"CREATE TABLE personal AS {personal_locations_sql(source_sql)}")
+        collect_personal(con, source_sql)
         con.execute(f"CREATE TABLE hotspot_locs AS {hotspot_locations_sql(source_sql)}")
         n_personal, n_homes = con.execute(
             f"SELECT COUNT(*), COUNT(*) FILTER (WHERE {busy_home_sql(config)}) FROM personal"
@@ -872,11 +951,15 @@ def build_synthetic_hotspots(
         log.info(f"  {n_personal:,} personal locations, {n_homes:,} left out as busy homes")
 
         hotspots = con.execute("SELECT * FROM hotspot_locs ORDER BY locality_id").fetchdf()
-        clusters, members, joined = find_clusters(con, config, hotspots)
+        con.execute(f"SET memory_limit = '{_share_of(memory_limit, 0.2)}'")
+        clusters = cluster_tiles(con, config, hotspots)
+        con.execute(f"DROP TABLE personal; SET memory_limit = '{_share_of(memory_limit, 0.5)}'")
         clusters = nearest_hotspots(clusters, hotspots)
         close = clusters[clusters["nearest_km"] <= config.jaccard_km]
         pairs = close[["locality_id", "nearest_hotspot_id"]].astype("int64")
+        members = con.execute("SELECT * FROM cluster_members").fetchdf()
         jaccard = species_jaccard(con, source_sql, pairs, members)
+        del members
         clusters["jaccard"] = clusters["locality_id"].map(jaccard).astype(np.float64)
         clusters["action"] = [decide(row, config) for _, row in clusters.iterrows()]
 
@@ -891,19 +974,13 @@ def build_synthetic_hotspots(
             clusters.at[i, "name"] = name or coordinate_name(lat, lon)
             clusters.at[i, "name_source"] = "geocoded" if name else "coordinates"
 
-        mapping = _member_mapping(clusters, members, joined, hotspots)
         con.register("_clusters", clusters.drop(columns=["typed_name"]))
-        con.register("_mapping", mapping)
         con.execute(f"COPY _clusters TO '{out_dir / 'clusters.parquet'}' (FORMAT parquet)")
-        con.execute(f"""COPY (
-            SELECT member_locality_id::BIGINT AS member_locality_id,
-                target_locality_id::BIGINT AS target_locality_id,
-                target_locality::VARCHAR AS target_locality,
-                target_latitude::FLOAT AS target_latitude,
-                target_longitude::FLOAT AS target_longitude,
-                synthetic::BOOLEAN AS synthetic
-            FROM _mapping
-        ) TO '{out_dir / 'members.parquet'}' (FORMAT parquet)""")
+        con.execute(f"COPY ({MEMBER_MAPPING_SQL}) TO '{out_dir / 'members.parquet'}' "
+                    "(FORMAT parquet)")
+        n_joined, n_joined_to, n_by_name = con.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT hotspot_id), COUNT(*) FILTER (WHERE by_name) "
+            "FROM joined_locations").fetchone() or (0, 0, 0)
         (out_dir / "config.txt").write_text(
             "\n".join(f"{k} = {v}" for k, v in asdict(config).items()) + "\n")
     finally:
@@ -917,42 +994,33 @@ def build_synthetic_hotspots(
              f"{counts.get('mostly_one_observer', 0):,} mostly one observer, "
              f"{counts.get('too_spread_out', 0):,} too spread out")
     if config.hotspot_km or config.hotspot_name_km:
-        log.info(f"  {len(joined):,} personal locations joined {joined['hotspot_id'].nunique():,} "
-                 f"real hotspots before clustering, {int(joined['by_name'].sum()):,} by name")
-    return clusters, mapping
+        log.info(f"  {n_joined:,} personal locations joined {n_joined_to:,} "
+                 f"real hotspots before clustering, {n_by_name:,} by name")
+    return clusters
 
 
-def _member_mapping(clusters: pd.DataFrame, members: pd.DataFrame, joined: pd.DataFrame,
-                    hotspots: pd.DataFrame) -> pd.DataFrame:
-    kept = clusters[clusters["action"] == "keep"].assign(synthetic=True)[
-        ["locality_id", "locality_id", "name", "latitude", "longitude", "synthetic"]]
-    kept.columns = ["cluster_id", "target_locality_id", "target_locality", "target_latitude",
-                    "target_longitude", "synthetic"]
-    merged = clusters[clusters["action"] == "merge"][["locality_id", "nearest_hotspot_id"]]
-    merged = merged.merge(
-        hotspots.rename(columns={"locality_id": "nearest_hotspot_id"}), on="nearest_hotspot_id")
-    merged = pd.DataFrame({
-        "cluster_id": merged["locality_id"],
-        "target_locality_id": merged["nearest_hotspot_id"].astype("int64"),
-        "target_locality": merged["locality"],
-        "target_latitude": merged["latitude"],
-        "target_longitude": merged["longitude"],
-        "synthetic": False,
-    })
-    targets = pd.concat([kept, merged], ignore_index=True)
-    mapping = members.merge(targets, on="cluster_id")[[
-        "member_locality_id", "target_locality_id", "target_locality", "target_latitude",
-        "target_longitude", "synthetic"]]
-    if len(joined):
-        direct = joined.merge(hotspots, left_on="hotspot_id", right_on="locality_id")
-        mapping = pd.concat([mapping, pd.DataFrame({
-            "member_locality_id": direct["member_locality_id"],
-            "target_locality_id": direct["hotspot_id"],
-            "target_locality": direct["locality"],
-            "target_latitude": direct["latitude"],
-            "target_longitude": direct["longitude"],
-            "synthetic": False,
-        })], ignore_index=True)
-    return mapping.astype({"member_locality_id": "int64", "target_locality_id": "int64",
-                           "target_latitude": "float32", "target_longitude": "float32",
-                           "synthetic": bool})
+# Where each personal location went: from the clusters (_clusters), cluster_tiles'
+# two tables and the real hotspots (hotspot_locs).
+MEMBER_MAPPING_SQL = """
+    SELECT member_locality_id::BIGINT AS member_locality_id,
+        target_locality_id::BIGINT AS target_locality_id,
+        target_locality::VARCHAR AS target_locality,
+        target_latitude::FLOAT AS target_latitude,
+        target_longitude::FLOAT AS target_longitude,
+        synthetic
+    FROM (
+        SELECT m.member_locality_id, c.locality_id AS target_locality_id,
+            c.name AS target_locality, c.latitude AS target_latitude,
+            c.longitude AS target_longitude, true AS synthetic
+        FROM cluster_members m JOIN _clusters c ON c.locality_id = m.cluster_id
+        WHERE c.action = 'keep'
+        UNION ALL
+        SELECT m.member_locality_id, h.locality_id, h.locality, h.latitude, h.longitude, false
+        FROM cluster_members m JOIN _clusters c ON c.locality_id = m.cluster_id
+            JOIN hotspot_locs h ON h.locality_id = c.nearest_hotspot_id
+        WHERE c.action = 'merge'
+        UNION ALL
+        SELECT j.member_locality_id, h.locality_id, h.locality, h.latitude, h.longitude, false
+        FROM joined_locations j JOIN hotspot_locs h ON h.locality_id = j.hotspot_id
+    )
+"""
