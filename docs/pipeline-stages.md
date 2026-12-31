@@ -77,6 +77,10 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   (`--max-observer-share`): most of those are someone's home that a few others visited, and on
   Vermont they held three quarters of the synthetic checklists. Its locations go unused rather
   than to a real hotspot nearby, which one busy home would swamp.
+- Busy homes are left out first, of real hotspots too: a personal location with at least 200
+  checklists (`--home-checklists`), over 90% of them one observer's, who was stationary for at
+  least 80%. On Vermont a few such homes held nearly all the checklists of the hotspot next to
+  them. Regular patches and walks have as few observers but are mostly travelling, so they stay.
 - Name: the typed name at least 3 observers (and 40% of the cluster's) agree on, after
   normalizing ("Gore Road" = "Gore Rd."). Names that look like a home ("my yard", "Mom's house")
   or a street address are never used. Otherwise `--geocode-url`, a Nominatim-compatible
