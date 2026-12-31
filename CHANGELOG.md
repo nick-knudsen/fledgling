@@ -9,11 +9,39 @@ Entries from before 1.0.0 are grouped by date only.
 
 ## Unreleased
 
+### Added
+- Birding along a route: under Driving Time, choose "Along a route", enter where you're starting and where you're
+  going, and how many extra minutes you have for stops. Fledgling suggests stops on the way and how long to stay at
+  each, counting the extra driving, a few minutes to park at each stop, and the time birding.
+- Each recommended hotspot shows how much time it adds to the drive and the targets it adds; open it to see the
+  recommended birding time. Remove stops or add others from the list below, and the rest of the plan adjusts.
+  "Use these stops in Plan" copies them into your itinerary.
+- Trips that cross a ferry say so, with a reminder to check the ferry schedule.
+- The site tour's search-area stop now mentions searching along a route.
+
 ### Changed
 - "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
   the coordinates. Links made earlier that say "Current location" open with the coordinates too.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
   folding it while the search runs.
+- The sidebar no longer shows the green coordinates under a chosen starting point or destination.
+- Hotspot cards no longer show a line about recent eBird sightings (none in the last 30 days, still loading, or
+  couldn't load). The "Observed in Last 30 Days?" column already shows it.
+
+### Internal
+- Added `POST /api/route-plan` for birding along a route: an origin, a destination and a total extra time in, one
+  suggested set of stops out (in driving order, each with its stay, the time it takes from the budget and the
+  expected targets lost without it), plus alternatives to swap in. `pinned_stops` (with an optional stay) and
+  `exclude_locality_ids` refit the rest of the plan. `ferry_on_route` flags a ferry on the direct drive or any stop.
+- `route_planner` prices each stop by its insertion cost against the plan, with drive times between hotspots within
+  12 km (`DriveBetweenHotspots`, searched on demand), adds a 5-minute stop overhead, and hands out stay time in
+  10-minute chunks, with detection odds growing with time (a hotspot's probability counts as an hour's birding).
+  Nearby pairs are tried as one step, and the most valuable far stops as seeds.
+- Driving-time search can aim a search at a goal (`goal_dijkstra`), and `DriveTimeGraph.route_detours` uses it with
+  the reversed graph to get every hotspot's drive from the origin and on to the destination. A stop reached only by
+  passenger ferry counts as a round trip back to the car (both crossings and boarding waits).
+- Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
+  reports its ferries. Older graphs still load and report none on the way back until rebuilt.
 
 ## 1.4.2 - 2026-12-30
 

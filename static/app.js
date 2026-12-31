@@ -1937,6 +1937,7 @@ async function runRoutePlan() {
             species_combined_probs: route.species_combined_probs,
             has_more: false,
         };
+        setPageQuery(""); // no link for a route yet, so drop the last search's
         newlyLoadedIds.clear();
         startRecentSightings(data.hotspots.slice(0, route.stops.length));
         // Keep the map and the open cards when only the stops changed
@@ -4140,7 +4141,7 @@ let unfoldSidebar = () => {};
 const COUNTY_SEPARATOR = ":";
 
 function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, locationName, body, speciesCodes }) {
-    if (!body) return "";
+    if (!body || body.origin_lat != null) return ""; // links don't carry routes yet
     const params = new URLSearchParams();
     if (targetMode === "search") {
         for (const code of speciesCodes || []) params.append("species", code);
