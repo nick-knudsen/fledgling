@@ -22,6 +22,7 @@ CONFIG = _config(workers=1)
 def test_defaults_are_the_ones_picked_on_vermont():
     config = syn.SyntheticConfig()
     assert (config.min_cluster_size, config.min_observers) == (10, 10)
+    assert config.max_observer_share == 0.5
     assert (config.hotspot_km, config.hotspot_density_pins, config.cleanup_km) == (1.0, 25, 1.0)
     assert (config.hotspot_name_km, config.overlap_rule) == (0.0, "keep")
 
@@ -76,7 +77,8 @@ def test_duplicate_coordinates_count_once():
 
 
 def _cluster(**overrides):
-    row = {"n_observers": 6, "radius_km": 0.1, "nearest_km": 0.3, "jaccard": 0.8}
+    row = {"n_observers": 6, "n_checklists": 20, "top_observer_checklists": 10,
+           "radius_km": 0.1, "nearest_km": 0.3, "jaccard": 0.8}
     row.update(overrides)
     return pd.Series(row)
 
@@ -90,6 +92,7 @@ def _cluster(**overrides):
     ("discard", _cluster(nearest_km=3.0), "keep"),
     ("merge", _cluster(nearest_km=math.nan), "keep"),
     ("keep", _cluster(n_observers=4), "too_few_observers"),
+    ("keep", _cluster(top_observer_checklists=11), "mostly_one_observer"),
     ("keep", _cluster(radius_km=2.0), "too_spread_out"),
 ])
 def test_overlap_rules(rule, row, action):
@@ -186,6 +189,7 @@ def _personal_table(con):
             "locality_id": np.arange(8) + 1 + 100 * n, "latitude": lat, "longitude": lon,
             "locality": name, "tile": tile, "country": "United States", "state": "Vermont",
             "county": tile[-3:], "observers": [[i, i + 1] for i in range(8)],
+            "observer_checklists": [[1, 1]] * 8,
             "checklists": np.arange(1, 9)}))
     personal = pd.concat(frames, ignore_index=True)  # noqa: F841  (read by DuckDB)
     con.execute("CREATE TABLE personal AS SELECT * FROM personal")
@@ -256,6 +260,24 @@ def test_a_name_match_beats_a_nearer_hotspot():
     assert joined[["member_locality_id", "hotspot_id"]].to_numpy().tolist() == [[10, 2], [11, 1]]
 
 
+def test_personal_locations_count_checklists_per_observer():
+    # Observer 1: two outings alone and one with observer 2. Rows are species.
+    rows = pd.DataFrame([(1, None, 11), (1, None, 11), (1, None, 12), (1, 7, 13), (2, 7, 14)],
+                        columns=["observer_id", "group_id", "sampling_id"])
+    rows = rows.astype({"group_id": "Int64"}).assign(
+        locality_type="P", locality_id=5, latitude=44.5, longitude=-73.0, locality="Pond",
+        country="", country_code="US", state="", state_code="US-VT", county="",
+        county_code="US-VT-007")
+    con = duckdb.connect()
+    con.register("rows", rows)
+    location = con.execute(syn.personal_locations_sql("SELECT * FROM rows")).fetchdf().iloc[0]
+    assert list(location["observers"]) == [1, 2]
+    assert list(location["observer_checklists"]) == [3, 1]
+    assert (location["checklists"], location["tile"]) == (3, "US-VT-007")
+    summary = syn.summarize_cluster(pd.DataFrame([location, location]), _config())
+    assert (summary["n_observers"], summary["top_observer_checklists"]) == (2, 6)
+
+
 def test_clean_up_moves_locations_to_closer_hotspots():
     # 20 pins in a line north, one every 0.1 km, with a hotspot at the south end,
     # and one pin beyond the end in no cluster.
@@ -263,7 +285,8 @@ def test_clean_up_moves_locations_to_closer_hotspots():
     pins = pd.DataFrame({
         "locality_id": range(1, 22), "latitude": [44.5 + i * deg for i in range(20)] + [44.5 - deg],
         "longitude": -73.0, "locality": None, "tile": "t", "country": "", "state": "",
-        "county": "", "observers": [[i] for i in range(21)], "checklists": 1}
+        "county": "", "observers": [[i] for i in range(21)],
+        "observer_checklists": [[1]] * 21, "checklists": 1}
     ).set_index("locality_id", drop=False)
     hotspots = pd.DataFrame({"locality_id": [90], "latitude": [44.5], "longitude": [-73.0],
                              "locality": ["Pier"]})
@@ -275,9 +298,11 @@ def test_clean_up_moves_locations_to_closer_hotspots():
                                     hotspots, config)
         return sorted(joined["member_locality_id"]), [members.tolist() for _, members in left]
 
-    # The centre is 0.95 km up: pins 1-5 are closer to the hotspot.
-    assert run(cleanup_km=2.0) == ([1, 2, 3, 4, 5, 21], [list(range(6, 21))])
-    assert run(cleanup_km=0.25) == ([1, 2, 3, 21], [list(range(4, 21))])
+    # The centre is 0.95 km up: pins 1-5 are closer to the hotspot. Without them
+    # it is 1.2 km up, and then 6 and 7 are closer to the hotspot too.
+    assert run(cleanup_km=2.0) == ([*range(1, 8), 21], [list(range(8, 21))])
+    # The hotspot is out of reach of 4-7: they are in neither.
+    assert run(cleanup_km=0.25) == ([1, 2, 3, 21], [list(range(8, 21))])
     # Too few observers left: the hotspot takes all it can reach, the rest stay dropped.
     assert run(cleanup_km=1.05, min_observers=18) == ([*range(1, 12), 21], [list(range(12, 21))])
     assert run(cleanup_km=2.0, min_observers=18) == (list(range(1, 22)), [])
