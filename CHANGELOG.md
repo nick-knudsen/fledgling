@@ -26,6 +26,13 @@ Entries from before 1.0.0 are grouped by date only.
 - `hotspot_checklists` is its own pipeline stage, built from eBird's sampling event file instead of each region's
   observations, with a `complete` column. The world build needs the Sampling Event Data download beside the EBD and
   stops early with download steps when it's missing; `--no-effort` skips the stage.
+- Each country's pass counts checklists and detections once per hotspot, year and day, then sums them into the
+  window columns, instead of copying every sighting once per window first. It also reads only hotspot rows and the
+  personal locations synthetic hotspots take in, instead of copying every observation. detection_counts is unchanged;
+  on 15M generated rows the pass went from 41 s to 19 s.
+- The world split writes the largest countries (US, Canada, Australia, Britain, India, Spain) by state, so they no
+  longer get rewritten by state before processing. A run that stops partway through one of them resumes with its
+  remaining states.
 - The synthetic hotspot join in each region uses a hash join instead of a nested loop join, which took most of each county's time in the Vermont test run.
 - The run log calls processed pieces "pieces processed" and says the regions table lists every country and state.
 - The world split now keeps personal-location rows (with a `locality_type` column) and the hotspot tables drop them
@@ -53,7 +60,8 @@ Entries from before 1.0.0 are grouped by date only.
   `docs/pipeline-stages.md`.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for test runs on one state's file, and
   `notebooks/pipeline_test_runs.py` (Marimo, new `eda` dependency group) compares the Vermont and Massachusetts test runs. It also counts how many synthetic
-  hotspots get a name from their personal locations' typed names and how many would need Nominatim.
+  hotspots get a name from their personal locations' typed names and how many would need Nominatim. `--root` points it
+  at another folder or a single run, and a failed run in the log no longer counts towards the next run's time.
 
 ## 1.4.2 - 2026-12-30
 

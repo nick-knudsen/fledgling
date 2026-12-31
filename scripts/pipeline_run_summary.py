@@ -29,12 +29,17 @@ from hotspot_optimizer import window_count_columns  # noqa: E402
 DEFAULT_ROOT = Path("data/test-runs")
 LOG_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+ (\w+) ?(.*)$")
 RUN_END = "New database ready at"
+# What a run logs first: it finds a split, or makes one.
+RUN_START = re.compile(r"INFO (Found completed split|Splitting .+ by country into Parquet)")
 
 
 def find_runs(root: Path = DEFAULT_ROOT) -> dict[str, Path]:
-    """{state code: run dir} for every run dir under `root` with a database."""
+    """{state code: run dir} for every run dir under `root` with a database, or
+    just `root` when it is itself a run dir."""
     if not root.exists():
         return {}
+    if database(root).exists():
+        return {root.resolve().name: root}
     return {d.name: d for d in sorted(root.iterdir())
             if (d / "combined_new.duckdb").exists() or (d / "combined.duckdb").exists()}
 
@@ -46,7 +51,8 @@ def database(run: Path) -> Path:
 
 def parse_log(path: Path) -> dict[str, object]:
     """Timing and problems from the last complete run in a pipeline log (a log
-    that several runs appended to is cut at each "New database ready")."""
+    that several runs appended to is cut at each "New database ready", and at
+    the last run start after it, so a run that failed in between isn't counted)."""
     if not path.exists():
         return {}
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -54,6 +60,8 @@ def parse_log(path: Path) -> dict[str, object]:
     if ends:
         start = ends[-2] + 1 if len(ends) > 1 else 0
         lines = lines[start:ends[-1] + 1]
+        starts = [i for i, line in enumerate(lines) if RUN_START.search(line)]
+        lines = lines[starts[-1]:] if starts else lines
     parsed = [m.groups() for m in map(LOG_LINE.match, lines) if m]
     if not parsed:
         return {}
@@ -70,7 +78,9 @@ def parse_log(path: Path) -> dict[str, object]:
         "finished": times[-1],
         "wall_minutes": round((times[-1] - times[0]).total_seconds() / 60, 1),
         "finalize_minutes": int(re.findall(r"\d+", finalize)[0]) if finalize else None,
-        "processing": find(r"Processing complete in"),
+        # Logged after a blank line, so it has no timestamp of its own.
+        "processing": next((line.strip() for line in reversed(lines)
+                            if "Processing complete in" in line), None),
         "complete": bool(ends),
         "warnings": [m for (_, level, m) in parsed if level == "WARNING"],
         "errors": [m for (_, level, m) in parsed if level == "ERROR"],

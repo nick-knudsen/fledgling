@@ -19,9 +19,10 @@ on `combined_new.duckdb` before the swap, or stop the app first if you point it 
 
 Complete checklists only, at every locality type (hotspots and personal locations), with:
 species, exotic code, region codes and names, locality id, name, type and position, date,
-observer, checklist and group ids, and protocol. Checklist effort (start time, duration, distance,
-party size) isn't kept: the effort table reads eBird's sampling event file. An older split lacks
-some of these, and resuming from one stops with instructions to redo it.
+observer, checklist and group ids, and protocol. The largest countries (`LARGE_COUNTRIES`: US,
+Canada, Australia, Britain, India, Spain) are written by state (`country_code=US/state_code=US-VT/`),
+so processing them needs no second split by state; their big states are still split by county
+when they're over `--max-region-rows`. An older split lacks some of these, and resuming from one stops with instructions to redo it.
 
 ## Which checklists count
 
@@ -193,7 +194,7 @@ uv run --group pipeline python scripts/synthetic_hotspots_eda.py \
 
 Its `report.md` has the synthetic hotspot numbers (distance to the nearest hotspot, Jaccard by
 distance, what each overlap rule would do, names, the most-birded clusters, and any `--check
-LAT,LON` or `--check-name` you ask for), hotspots eBird left without a county, the rows the recent-years windows add for that state, and the file's columns (to spot an
+LAT,LON` or `--check-name` you ask for), hotspots eBird left without a county, the rows each recent-years window has for that state, and the file's columns (to spot an
 access or locality-feature column in a new release). `clusters.geojson` puts the clusters on a map.
 
 ## Test runs on one state
@@ -216,5 +217,5 @@ empty. A rerun after clearing the staging database splits the observations file 
 
 `subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
 `notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
-reads every run under `data/test-runs/`: timing and warnings from the log, table sizes, hotspots
+reads every run under `data/test-runs/` (or the folder, of runs or of one run, given with `-- --root DIR`): timing and warnings from the log, table sizes, hotspots
 with an inferred county, synthetic hotspots, regions, window sizes, effort and the EDA report. It writes `data/test-runs/summary.md` to share.

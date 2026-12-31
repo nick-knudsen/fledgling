@@ -22,6 +22,7 @@ def test_eda_report(tmp_path):
     report = (out / "report.md").read_text()
     assert "Gore Rd, Highgate" in report
     assert "## Size of the recent-years windows" in report
+    assert "| all years | " in report and "| latest 5 years | " in report
     assert "Access or locality-feature columns: none found." in report
     assert (out / "clusters.csv").exists() and (out / "clusters.geojson").exists()
     assert (out / "observations.parquet").exists()  # converted once, reused next time

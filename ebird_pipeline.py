@@ -82,6 +82,12 @@ LARGE_PARTITION_ROWS = 20_000_000
 # LARGE_PARTITION_ROWS falls; only a speedup - a country missing from the list
 # still gets the LARGE_PARTITION_ROWS path, and a small one listed is harmless.
 LARGE_COUNTRIES = ("US", "CA", "AU", "GB", "IN", "ES")
+# The world split writes each large country by state (country_code=US/
+# state_code=US-VT/), so processing it needs no second split by state. Its
+# first-pass rows go to this many partitions by hash(state), so the second pass
+# writes a handful of states at a time; 6 countries x 4 keeps the first pass
+# near the few dozen open partitions the bucket scheme allows.
+LARGE_COUNTRY_STATE_BUCKETS = 4
 # Exotic codes dropped unless --exclude-exotic says otherwise: escapees (X)
 # always; naturalized species (N) are kept. Provisional (P) is kept by default;
 # pass --exclude-exotic X,P to drop it too.
@@ -277,7 +283,31 @@ def large_values(con, source_sql, column):
     """).fetchall()]
 
 
-def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_partitions=()):
+def _write_bucket(con, bucket, column, scratch):
+    """Write a first-pass bucket's rows to `scratch`, hive-partitioned by `column`."""
+    # COLUMNS(...) rather than EXCLUDE: buckets written before the first
+    # pass stopped storing _bucket still have the column.
+    source = (f"SELECT COLUMNS(c -> c <> '_bucket') FROM "
+              f"read_parquet('{bucket}/*.parquet', hive_partitioning = false)")
+    large = large_values(con, source, column)
+    rest = source
+    if large:
+        in_list = ", ".join(_sql_str(v) for v in large)
+        rest = f"{source} WHERE {column} IS NULL OR {column} NOT IN ({in_list})"
+    _copy_partitioned(con, rest, column, scratch)
+    scratch.mkdir(parents=True, exist_ok=True)  # absent if `rest` was empty
+    for value in large:
+        log.info(f"    {column}={value}: large, written on its own")
+        part = scratch / f"{column}={value}"
+        part.mkdir()
+        con.execute(f"""
+            COPY ({source} WHERE {column} = {_sql_str(value)})
+            TO '{part / "data_0.parquet"}' (FORMAT parquet, COMPRESSION zstd)
+        """)
+
+
+def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_partitions=(),
+                         own_by=None):
     """Write `source_sql` to out_dir as Parquet, hive-partitioned by `column`.
 
     Done in two passes so no write has more than a few dozen partitions open:
@@ -286,7 +316,12 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_par
     out_dir only once complete, so a crash never leaves a partial partition.
 
     Values in own_partitions (known-large ones) get a first-pass partition of
-    their own, which the second pass moves into place without rewriting it.
+    their own, which the second pass moves into place without rewriting it. With
+    own_by (a column such as state_code), they instead get
+    LARGE_COUNTRY_STATE_BUCKETS first-pass partitions by hash(own_by), and the
+    second pass writes each value's rows partitioned by own_by inside its
+    partition (country_code=US/state_code=US-VT/), so it never needs splitting
+    by own_by again.
 
     resume=True keeps the buckets of a finished first pass across runs (the
     world split's first pass reads the whole .gz and takes hours); only buckets
@@ -306,7 +341,11 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_par
         bucket_expr = f"'b' || CAST(hash({column}) % {PARTITION_BUCKETS} AS VARCHAR)"
         if own_partitions:
             in_list = ", ".join(_sql_str(v) for v in own_partitions)
-            bucket_expr = (f"CASE WHEN {column} IN ({in_list}) THEN 'v_' || {column} "
+            own_expr = f"'v_' || {column}"
+            if own_by:
+                own_expr += (f" || '_' || CAST(hash({own_by}) % {LARGE_COUNTRY_STATE_BUCKETS} "
+                             "AS VARCHAR)")
+            bucket_expr = (f"CASE WHEN {column} IN ({in_list}) THEN {own_expr} "
                            f"ELSE {bucket_expr} END")
         log.info(f"  Pass 1/2: {PARTITION_BUCKETS} buckets by hash({column})"
                  + (f", plus own partitions for {', '.join(own_partitions)}"
@@ -322,6 +361,24 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_par
     buckets = sorted(bucket_dir.glob("_bucket=*"))
     for i, bucket in enumerate(buckets, 1):
         own_prefix = "_bucket=v_"
+        scratch = bucket_dir / f"_writing_{bucket.name}"
+        if scratch.exists():
+            shutil.rmtree(scratch)
+        if bucket.name.startswith(own_prefix) and own_by and "_" in bucket.name[len(own_prefix):]:
+            value = bucket.name[len(own_prefix):].rsplit("_", 1)[0]
+            log.info(f"  Pass 2/2: bucket {i}/{len(buckets)} ({column}={value}, by {own_by})")
+            _write_bucket(con, bucket, own_by, scratch)
+            # Each state is in one bucket, so a state already at the target came
+            # from an earlier, interrupted attempt at this same bucket.
+            target = out_dir / f"{column}={value}"
+            target.mkdir(parents=True, exist_ok=True)
+            for part in scratch.iterdir():
+                if (target / part.name).exists():
+                    shutil.rmtree(target / part.name)
+                part.rename(target / part.name)
+            shutil.rmtree(scratch)
+            shutil.rmtree(bucket)
+            continue
         if bucket.name.startswith(own_prefix):
             value = bucket.name[len(own_prefix):]
             log.info(f"  Pass 2/2: bucket {i}/{len(buckets)} ({column}={value}, moved as is)")
@@ -331,28 +388,7 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_par
             bucket.rename(target)
             continue
         log.info(f"  Pass 2/2: bucket {i}/{len(buckets)}")
-        scratch = bucket_dir / f"_writing_{bucket.name}"
-        if scratch.exists():
-            shutil.rmtree(scratch)
-        # COLUMNS(...) rather than EXCLUDE: buckets written before the first
-        # pass stopped storing _bucket still have the column.
-        source = (f"SELECT COLUMNS(c -> c <> '_bucket') FROM "
-                  f"read_parquet('{bucket}/*.parquet', hive_partitioning = false)")
-        large = large_values(con, source, column)
-        rest = source
-        if large:
-            in_list = ", ".join(_sql_str(v) for v in large)
-            rest = f"{source} WHERE {column} IS NULL OR {column} NOT IN ({in_list})"
-        _copy_partitioned(con, rest, column, scratch)
-        scratch.mkdir(parents=True, exist_ok=True)  # absent if `rest` was empty
-        for value in large:
-            log.info(f"    {column}={value}: large, written on its own")
-            part = scratch / f"{column}={value}"
-            part.mkdir()
-            con.execute(f"""
-                COPY ({source} WHERE {column} = {_sql_str(value)})
-                TO '{part / "data_0.parquet"}' (FORMAT parquet, COMPRESSION zstd)
-            """)
+        _write_bucket(con, bucket, column, scratch)
         # Buckets hold disjoint values, so anything already at the target came
         # from an earlier, interrupted attempt at this same bucket.
         for part in scratch.iterdir():
@@ -382,7 +418,7 @@ def build_synthetic_stage(config, geocode_url, memory_limit):
             f"{COMBINED_STAGING} already has processed regions but {SYNTHETIC_DIR} is not "
             "complete. Delete the staging DB to rebuild with synthetic hotspots, or pass "
             "--no-synthetic.")
-    source = (f"SELECT * FROM read_parquet('{SPLIT_DIR}/*/*.parquet', "
+    source = (f"SELECT * FROM read_parquet('{SPLIT_DIR}/**/*.parquet', "
               f"hive_partitioning = false) WHERE true {fdp.protocol_filter()}")
     geocoder = syn.nominatim_geocoder(geocode_url) if geocode_url else None
     syn.build_synthetic_hotspots(source, SYNTHETIC_DIR, config, geocoder,
@@ -398,7 +434,7 @@ def check_split_columns(con, regions):
         return
     _, part, _ = regions[0]
     columns = {c[0] for c in con.execute(
-        f"SELECT * FROM read_parquet('{part}/*.parquet', hive_partitioning = false) LIMIT 0"
+        f"SELECT * FROM read_parquet('{part}/**/*.parquet', hive_partitioning = false) LIMIT 0"
     ).description}
     missing = [c for c in fdp.REQUIRED_SOURCE_COLUMNS if c not in columns]
     if missing:
@@ -418,7 +454,7 @@ def list_partitions(con, parent_dir, column, parent_code=None):
             # Keep codes unique across parents in processed_regions
             code = f"{parent_code or 'XX'}-unknown"
         rows = con.execute(
-            f"SELECT COALESCE(SUM(num_rows), 0) FROM parquet_file_metadata('{part}/*.parquet')"
+            f"SELECT COALESCE(SUM(num_rows), 0) FROM parquet_file_metadata('{part}/**/*.parquet')"
         ).fetchone()[0]
         regions.append((code, part, rows))
     return regions
@@ -438,7 +474,7 @@ def split_world_file(world_file, memory_limit):
     try:
         partition_to_parquet(
             con, fdp.ebd_source_sql(world_file), "country_code", SPLIT_DIR,
-            resume=True, own_partitions=LARGE_COUNTRIES,
+            resume=True, own_partitions=LARGE_COUNTRIES, own_by="state_code",
         )
         SPLIT_DONE_MARKER.touch()
         regions = list_partitions(con, SPLIT_DIR, "country_code")
@@ -563,6 +599,26 @@ def process_regions(regions, memory_limit, max_rows, depth=0, options=None):
             continue
 
         start = time.time()
+        presplit = (depth < len(SUBDIVISION_COLUMNS) and Path(path).is_dir()
+                    and any(Path(path).glob(f"{SUBDIVISION_COLUMNS[depth]}=*")))
+        if rows > max_rows and presplit:
+            # The world split already wrote this country by state: process its
+            # states (and split those further if needed) without rewriting it.
+            column = SUBDIVISION_COLUMNS[depth]
+            log.info(f"{prefix}: exceeds {max_rows:,} rows, already split by {column}")
+            con = duckdb.connect()
+            try:
+                sub_regions = list_partitions(con, path, column, parent_code=code)
+            finally:
+                con.close()
+            sub_stats, sub_failed = process_regions(sub_regions, memory_limit, max_rows,
+                                                    depth + 1, options)
+            if not sub_failed:
+                shutil.rmtree(path, ignore_errors=True)
+            totals["hotspots"] += sub_stats["hotspots"]
+            totals["wilson_rows"] += sub_stats["wilson_rows"]
+            failed.extend(sub_failed)
+            continue
         if rows > max_rows and depth < len(SUBDIVISION_COLUMNS):
             column = SUBDIVISION_COLUMNS[depth]
             log.info(f"{prefix}: exceeds {max_rows:,} rows, splitting by {column}...")

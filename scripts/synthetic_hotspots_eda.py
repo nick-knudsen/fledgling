@@ -2,7 +2,7 @@
 
 Run it on a state download (Vermont, Massachusetts) before the world build to
 choose the synthetic hotspot overlap rule, check counties for hotspots without one, and
-measure how much bigger the recent-years windows make the tables:
+count the rows the recent-years windows have:
 
     uv run --group pipeline python scripts/synthetic_hotspots_eda.py \\
         data/raw/ebd_US-VT_relNov-2026.txt.gz --out data/eda/US-VT \\
@@ -58,9 +58,8 @@ def to_parquet(ebd_path: Path, out: Path) -> Path:
 USED_COLUMNS = {
     "CATEGORY", "COMMON NAME", "EXOTIC CODE", "OBSERVATION COUNT", "COUNTRY", "COUNTRY CODE",
     "STATE", "STATE CODE", "COUNTY", "COUNTY CODE", "LOCALITY", "LOCALITY ID", "LOCALITY TYPE",
-    "LATITUDE", "LONGITUDE", "OBSERVATION DATE", "TIME OBSERVATIONS STARTED", "OBSERVER ID",
-    "SAMPLING EVENT IDENTIFIER", "PROTOCOL NAME", "DURATION MINUTES", "EFFORT DISTANCE KM",
-    "NUMBER OBSERVERS", "ALL SPECIES REPORTED", "GROUP IDENTIFIER",
+    "LATITUDE", "LONGITUDE", "OBSERVATION DATE", "OBSERVER ID", "SAMPLING EVENT IDENTIFIER",
+    "PROTOCOL NAME", "ALL SPECIES REPORTED", "GROUP IDENTIFIER",
 }
 
 
@@ -109,11 +108,20 @@ def sampling_file_for(ebd_path: Path) -> Path | None:
     return None
 
 
-def measure_windows(source_sql: str, latest_year: int | None,
-                    sampling_path: Path | None = None) -> pd.DataFrame:
-    """Build this state's tables like the pipeline does and count rows per window.
-    hotspot_checklists comes from the sampling event file, as in the pipeline
-    (hotspots only here: the EDA doesn't fold personal locations in)."""
+def effort_rows(sampling_path: Path) -> int:
+    """Rows hotspot_checklists would get from the sampling event file (hotspots
+    only here: the EDA doesn't fold personal locations in)."""
+    con = duckdb.connect()
+    effort_sql = fdp.hotspot_checklists_sql(fdp.sampling_source_sql(sampling_path))
+    row = con.execute(f"SELECT COUNT(*) FROM ({effort_sql})").fetchone()
+    con.close()
+    return row[0] if row else 0
+
+
+def measure_windows(source_sql: str, latest_year: int | None) -> pd.DataFrame:
+    """Build this state's hotspot counts like the pipeline does (without synthetic
+    hotspots) and count the rows each window has. The windows are columns on the
+    same rows, so the recent ones add no rows."""
     con = duckdb.connect()
     fdp.build_region_tables(con, source_sql, latest_year)
     rows = []
@@ -122,21 +130,13 @@ def measure_windows(source_sql: str, latest_year: int | None,
     for w in (fdp.ALL_YEARS, *fdp.RECENT_WINDOWS):
         k_col, _ = window_count_columns(w)
         n = con.execute(f"SELECT COUNT(*) FROM region_counts WHERE {k_col} > 0").fetchone()
-        rows.append({"table": "region_counts", "window_years": w, "rows": n[0] if n else 0})
-    effort = (con.execute(f"SELECT COUNT(*) FROM ({fdp.hotspot_checklists_sql(
-        fdp.sampling_source_sql(sampling_path))})").fetchone() if sampling_path else None)
+        rows.append({"window": f"latest {w} years" if w else "all years",
+                     "rows with detections": n[0] if n else 0})
     con.close()
     df = pd.DataFrame(rows)
-    base = df[df["window_years"] == 0].set_index("table")["rows"]
-    total = df.groupby("table")["rows"].sum()
-    out = pd.DataFrame({"all years only": base, "with 10y and 5y": total,
-                        "growth": (total / base).round(2)}).reset_index()
-    if effort is None:
-        return out
-    extra = pd.DataFrame([{"table": "hotspot_checklists (incomplete lists too)",
-                           "all years only": effort[0]}])
-    return pd.concat([out, extra.astype({"all years only": out["all years only"].dtype})],
-                     ignore_index=True)
+    counts = df["rows with detections"]
+    df["share of all-years rows"] = (counts / max(1, int(counts.iloc[0]))).round(3)
+    return df
 
 
 def missing_counties(source_sql: str) -> tuple[dict[str, int], pd.DataFrame]:
@@ -281,9 +281,15 @@ def main() -> None:
               "", table(assigned) if len(assigned) else "", ""]
 
     lines += ["## Size of the recent-years windows", "",
-              "Rows this state's data makes, built the way the pipeline builds them:", "",
-              table(measure_windows(source, args.latest_year,
-                                   args.sampling or sampling_file_for(args.ebd_file))), ""]
+              "Rows of hotspot, day and species this state's data makes, without synthetic "
+              "hotspots. Each window is a pair of columns on the same rows, so the recent "
+              "windows make rows wider and add none:", "",
+              table(measure_windows(source, args.latest_year)), ""]
+    sampling = args.sampling or sampling_file_for(args.ebd_file)
+    if sampling:
+        lines += [f"hotspot_checklists from {sampling.name}, incomplete checklists included "
+                  "(hotspots only, without synthetic hotspots): "
+                  f"{effort_rows(sampling):,} rows", ""]
 
     if args.ebd_file.suffix != ".parquet":
         columns = header_columns(args.ebd_file)

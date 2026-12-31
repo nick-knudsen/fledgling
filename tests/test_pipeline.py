@@ -406,9 +406,9 @@ def test_resume_refuses_a_split_without_locality_type(pipeline_env):
     ep.check_split_columns(con, regions)  # a current split passes
     _, part, _ = regions[0]
     old = part / "old.parquet"
-    con.execute(f"COPY (SELECT * EXCLUDE (locality_type) FROM read_parquet('{part}/*.parquet', "
+    con.execute(f"COPY (SELECT * EXCLUDE (locality_type) FROM read_parquet('{part}/**/*.parquet', "
                 f"hive_partitioning = false)) TO '{old}' (FORMAT parquet)")
-    for f in part.glob("*.parquet"):
+    for f in part.rglob("*.parquet"):
         if f != old:
             f.unlink()
     with pytest.raises(SystemExit):
@@ -630,6 +630,7 @@ def test_split_resumes_after_crash_in_second_pass(pipeline_env, monkeypatch):
 def test_split_writes_large_partitions_separately(pipeline_env, monkeypatch):
     paths, world, _ = pipeline_env
     monkeypatch.setattr(ep, "LARGE_PARTITION_ROWS", 0)  # every country takes the large path
+    monkeypatch.setattr(ep, "LARGE_COUNTRIES", ())  # none written by state
     con = duckdb.connect()
     expected = con.execute(
         f"SELECT country_code, count(*) FROM ({fdp.ebd_source_sql(world)}) GROUP BY 1 ORDER BY 1"
@@ -642,13 +643,16 @@ def test_split_writes_large_partitions_separately(pipeline_env, monkeypatch):
         assert [f.name for f in part.iterdir()] == ["data_0.parquet"]
 
 
-def test_split_moves_own_partitions_without_rewriting(pipeline_env, monkeypatch):
+def test_split_writes_large_countries_by_state(pipeline_env, monkeypatch):
     paths, world, _ = pipeline_env
     monkeypatch.setattr(ep, "LARGE_COUNTRIES", ("US",))  # CA goes through a hash bucket
     con = duckdb.connect()
     expected = con.execute(
         f"SELECT country_code, count(*) FROM ({fdp.ebd_source_sql(world)}) GROUP BY 1 ORDER BY 1"
     ).fetchall()
+    states = con.execute(
+        f"SELECT state_code, count(*) FROM ({fdp.ebd_source_sql(world)}) "
+        "WHERE country_code = 'US' GROUP BY 1 ORDER BY 1").fetchall()
     written = []
     real_copy = ep._copy_partitioned
 
@@ -661,12 +665,33 @@ def test_split_moves_own_partitions_without_rewriting(pipeline_env, monkeypatch)
     regions = ep.split_world_file(world, "1GB")
 
     assert [(code, rows) for code, _, rows in regions] == expected
-    assert written.count("country_code") == 1  # only CA's bucket is rewritten
+    assert written.count("country_code") == 1  # CA's bucket
+    us = paths["SPLIT_DIR"] / "country_code=US"
+    assert sorted(p.name for p in us.iterdir()) == [f"state_code={s}" for s, _ in states]
+    assert [(code, rows) for code, _, rows in ep.list_partitions(con, us, "state_code")] == states
     cols = con.execute(
-        f"SELECT * FROM read_parquet('{paths['SPLIT_DIR']}/country_code=US/*.parquet', "
-        "hive_partitioning = false) LIMIT 0"
+        f"SELECT * FROM read_parquet('{us}/**/*.parquet', hive_partitioning = false) LIMIT 0"
     ).description
     assert "_bucket" not in [c[0] for c in cols] and "country_code" in [c[0] for c in cols]
+
+
+def test_presplit_country_is_not_split_by_state_again(pipeline_env, monkeypatch):
+    paths, world, _ = pipeline_env
+    regions = ep.split_world_file(world, "1GB")
+    ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
+    columns = []
+    real_partition = ep.partition_to_parquet
+
+    def recording_partition(con, source_sql, column, *args, **kwargs):
+        columns.append(column)
+        return real_partition(con, source_sql, column, *args, **kwargs)
+
+    monkeypatch.setattr(ep, "partition_to_parquet", recording_partition)
+    _, failed = ep.process_regions(regions, "1GB", 1, options={"latest_year": LATEST_YEAR})
+    assert failed == []
+    # US and CA were written by state in the split: only counties are split here.
+    assert columns and set(columns) == {"county_code"}
+    assert not list(paths["SPLIT_DIR"].glob("country_code=*"))  # each processed, then deleted
 
 
 def test_hotspots_without_a_county_get_the_nearest_ones():
