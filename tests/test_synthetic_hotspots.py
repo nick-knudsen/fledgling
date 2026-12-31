@@ -306,6 +306,11 @@ def test_clean_up_moves_locations_to_closer_hotspots():
     # Too few observers left: the hotspot takes all it can reach, the rest stay dropped.
     assert run(cleanup_km=1.05, min_observers=18) == ([*range(1, 12), 21], [list(range(12, 21))])
     assert run(cleanup_km=2.0, min_observers=18) == (list(range(1, 22)), [])
+    # Mostly one observer: dropped later by decide, and its pins don't join.
+    pins["observers"], pins["checklists"] = [[i, 99] for i in range(21)], 2
+    pins["observer_checklists"] = [[1, 2]] * 21
+    assert run(cleanup_km=2.0) == ([*range(1, 8), 21], [list(range(8, 21))])
+    assert run(cleanup_km=1.05, max_radius_km=0.1) == ([*range(1, 8), 21], [list(range(8, 21))])
 
 
 def test_workers_give_the_same_clusters_as_one_process():
