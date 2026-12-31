@@ -35,8 +35,10 @@ Entries from before 1.0.0 are grouped by date only.
   rest are clustered, `--hotspot-density-pins` (default 25) shrinks that distance where locations are dense, and
   `--hotspot-name-km` (off by default) reaches further for names that share a rare, local word.
 - Synthetic hotspots: `--cleanup-km` (default 1) moves locations to a real hotspot after clustering when it is closer
-  than their cluster's centre, or when they are in no kept cluster.
-- Synthetic hotspots need at least 10 pins and 10 observers, up from 3 and 5.
+  than their cluster's centre, or when they are in no kept cluster. It repeats until no location moves, and a location
+  whose closer hotspot is out of reach is in neither.
+- Synthetic hotspots need at least 10 pins and 10 observers, up from 3 and 5, and are dropped if one observer logged
+  more than half of the checklists (`--max-observer-share`).
 - Synthetic hotspot clustering loads scikit-learn once before its worker processes start, instead of once in each, and
   summarizes each cluster in the worker that found it. The clusters are unchanged, row for row; on Vermont the stage
   went from 28-39 s to 18-30 s.
