@@ -38,7 +38,7 @@ Entries from before 1.0.0 are grouped by date only.
   than their cluster's centre, or when they are in no kept cluster. It repeats until no location moves, and a location
   whose closer hotspot is out of reach is in neither.
 - Synthetic hotspots need at least 10 pins and 10 observers, up from 3 and 5, and are dropped if one observer logged
-  more than half of the checklists (`--max-observer-share`).
+  more than half of the checklists (`--max-observer-share`). Those locations don't join a real hotspot either.
 - Synthetic hotspot clustering loads scikit-learn once before its worker processes start, instead of once in each, and
   summarizes each cluster in the worker that found it. The clusters are unchanged, row for row; on Vermont the stage
   went from 28-39 s to 18-30 s.
