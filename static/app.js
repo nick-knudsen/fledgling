@@ -1983,7 +1983,7 @@ function escapeText(text) {
 }
 
 function routeStopMeta(h) {
-    const parts = [h.detour_minutes > 0 ? `+${h.detour_minutes} min driving` : "On the way"];
+    const parts = [h.detour_minutes > 0 ? `+${h.detour_minutes} min drive` : "On the way"];
     if (h.by_ferry) parts.push("crosses a ferry");
     if (h.off_road_km != null) {
         parts.push(`${h.off_road_km} km from ${h.from_landing ? "ferry landing" : "nearest road"}`);
