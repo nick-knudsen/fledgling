@@ -41,8 +41,9 @@ import os
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -197,7 +198,7 @@ def personal_locations_sql(source_sql: str) -> str:
 
 
 # Personal locations summarized at once (see collect_personal).
-COLLECT_LOCATIONS = 500_000
+COLLECT_LOCATIONS = 250_000
 
 
 def collect_personal(con, source_sql: str, chunk_locations: int = COLLECT_LOCATIONS) -> None:
@@ -223,6 +224,7 @@ def collect_personal(con, source_sql: str, chunk_locations: int = COLLECT_LOCATI
         WHERE locality_type = 'P' AND locality_id IS NOT NULL
             AND latitude IS NOT NULL AND longitude IS NOT NULL""")
     (places,) = con.execute("SELECT COUNT(*) FROM personal_places").fetchone()
+    log.info(f"  Read their checklists; listing observers for {places:,} rows")
     chunks = max(1, math.ceil(places / chunk_locations))
     for i in range(chunks):
         part = f"""SELECT v.*, p.* EXCLUDE (locality_id), 'P' AS locality_type,
@@ -839,7 +841,28 @@ def _tile_batches(tile_counts: list[tuple[str, int]], limit: int) -> list[list[s
     return [b for b in batches if b]
 
 
-def cluster_tiles(con, config: SyntheticConfig, hotspots: pd.DataFrame) -> pd.DataFrame:
+@contextmanager
+def worker_pool(config: SyntheticConfig) -> Iterator[ProcessPoolExecutor | None]:
+    """The clustering processes, already running, or None for one worker.
+
+    Forked workers (Linux) keep the memory this process had when they started,
+    so start them while it is small. Forked after the locations were collected,
+    they held on to 0.7 GB between them."""
+    # Imported here so the workers inherit scikit-learn instead of each loading
+    # it, which can take over 10 s on a slow disk.
+    import sklearn.cluster  # noqa: F401
+    import sklearn.neighbors  # noqa: F401
+
+    if config.workers <= 1:
+        yield None
+        return
+    with ProcessPoolExecutor(config.workers) as pool:
+        pool.submit(int).result()  # they start with the first job, not before
+        yield pool
+
+
+def cluster_tiles(con, config: SyntheticConfig, hotspots: pd.DataFrame,
+                  pool: ProcessPoolExecutor | None) -> pd.DataFrame:
     """Give the `personal` locations in con to the real hotspots they belong to
     (see SyntheticConfig.hotspot_km) and cluster the rest, leaving out busy
     homes. Returns the clusters. The world has millions of locations, so which
@@ -856,41 +879,31 @@ def cluster_tiles(con, config: SyntheticConfig, hotspots: pd.DataFrame) -> pd.Da
     batches = _tile_batches(tile_counts, config.batch_locations)
     summaries = []
     tile_hotspots = dict(list(hotspots.groupby("tile")))
-    # Imported here so forked workers (Linux) inherit scikit-learn instead of
-    # each loading it, which can take over 10 s on a slow disk.
-    import sklearn.cluster  # noqa: F401
-    import sklearn.neighbors  # noqa: F401
-
-    pool = ProcessPoolExecutor(config.workers) if config.workers > 1 else None
-    try:
-        for b, tiles in enumerate(batches, 1):
-            df = con.execute(
-                "SELECT * FROM personal WHERE tile IN (SELECT UNNEST(?::VARCHAR[])) "
-                f"AND NOT {busy_home_sql(config)} ORDER BY tile, locality_id", [tiles]).fetchdf()
-            jobs = [(g, tile_hotspots.get(tile, hotspots.iloc[:0]), config)
-                    for tile, g in df.groupby("tile", sort=False)]
-            member_ids, joined = [], []
-            results = pool.map(_process_tile, jobs) if pool else map(_process_tile, jobs)
-            for tile_joined, tile_clusters in results:
-                if len(tile_joined):
-                    joined.append(tile_joined)
-                for summary, ids in tile_clusters:
-                    summaries.append(summary)
-                    member_ids.append(ids)
-            if member_ids:
-                clustered = summaries[-len(member_ids):]
-                _append(con, "cluster_members", pd.DataFrame({
-                    "cluster_id": np.repeat(
-                        np.array([s["locality_id"] for s in clustered], dtype=np.int64),
-                        [len(ids) for ids in member_ids]),
-                    "member_locality_id": np.concatenate(member_ids)}))
-            if joined:
-                _append(con, "joined_locations", pd.concat(joined, ignore_index=True))
-            log.info(f"  Clustered batch {b}/{len(batches)} ({len(tiles)} tiles, "
-                     f"{len(df):,} locations): {len(summaries):,} clusters so far")
-    finally:
-        if pool:
-            pool.shutdown()
+    for b, tiles in enumerate(batches, 1):
+        df = con.execute(
+            "SELECT * FROM personal WHERE tile IN (SELECT UNNEST(?::VARCHAR[])) "
+            f"AND NOT {busy_home_sql(config)} ORDER BY tile, locality_id", [tiles]).fetchdf()
+        jobs = [(g, tile_hotspots.get(tile, hotspots.iloc[:0]), config)
+                for tile, g in df.groupby("tile", sort=False)]
+        member_ids, joined = [], []
+        results = pool.map(_process_tile, jobs) if pool else map(_process_tile, jobs)
+        for tile_joined, tile_clusters in results:
+            if len(tile_joined):
+                joined.append(tile_joined)
+            for summary, ids in tile_clusters:
+                summaries.append(summary)
+                member_ids.append(ids)
+        if member_ids:
+            clustered = summaries[-len(member_ids):]
+            _append(con, "cluster_members", pd.DataFrame({
+                "cluster_id": np.repeat(
+                    np.array([s["locality_id"] for s in clustered], dtype=np.int64),
+                    [len(ids) for ids in member_ids]),
+                "member_locality_id": np.concatenate(member_ids)}))
+        if joined:
+            _append(con, "joined_locations", pd.concat(joined, ignore_index=True))
+        log.info(f"  Clustered batch {b}/{len(batches)} ({len(tiles)} tiles, "
+                 f"{len(df):,} locations): {len(summaries):,} clusters so far")
     return pd.DataFrame(summaries, columns=[
         "locality_id", "latitude", "longitude", "tile", "country", "state", "county",
         "n_locations", "n_observers", "n_checklists", "top_observer_checklists", "radius_km",
@@ -907,7 +920,8 @@ def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
                   ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """cluster_tiles, for a region small enough to hold: (clusters, members,
     joined), the last two being its tables."""
-    clusters = cluster_tiles(con, config, hotspots)
+    with worker_pool(config) as pool:
+        clusters = cluster_tiles(con, config, hotspots, pool)
     return (clusters, *(con.execute(f"SELECT * FROM {t} ORDER BY rowid").fetchdf()
                         for t in ("cluster_members", "joined_locations")))
 
@@ -937,6 +951,8 @@ def build_synthetic_hotspots(
     os.makedirs(temp_dir, exist_ok=True)
     scratch = Path(temp_dir) / "synthetic_scratch.duckdb"
     scratch.unlink(missing_ok=True)
+    workers = ExitStack()
+    pool = workers.enter_context(worker_pool(config))  # before anything uses memory
     con = duckdb.connect(str(scratch))
     try:
         con.execute(f"SET temp_directory = '{temp_dir}'; "
@@ -952,7 +968,8 @@ def build_synthetic_hotspots(
 
         hotspots = con.execute("SELECT * FROM hotspot_locs ORDER BY locality_id").fetchdf()
         con.execute(f"SET memory_limit = '{_share_of(memory_limit, 0.2)}'")
-        clusters = cluster_tiles(con, config, hotspots)
+        clusters = cluster_tiles(con, config, hotspots, pool)
+        workers.close()
         con.execute(f"DROP TABLE personal; SET memory_limit = '{_share_of(memory_limit, 0.5)}'")
         clusters = nearest_hotspots(clusters, hotspots)
         close = clusters[clusters["nearest_km"] <= config.jaccard_km]
@@ -984,6 +1001,7 @@ def build_synthetic_hotspots(
         (out_dir / "config.txt").write_text(
             "\n".join(f"{k} = {v}" for k, v in asdict(config).items()) + "\n")
     finally:
+        workers.close()
         con.close()
         scratch.unlink(missing_ok=True)
     counts = clusters["action"].value_counts().to_dict()

@@ -43,8 +43,9 @@ Entries from before 1.0.0 are grouped by date only.
 - Busy homes (200 or more checklists, nearly all of them one observer's stationary counts) are left out of real and
   synthetic hotspots. `--home-checklists 0` turns that off.
 - Synthetic hotspot clustering uses less memory: it builds each location's observer lists a part at a time and keeps
-  which location went where in its scratch database instead of in Python. On Massachusetts the stage's peak, workers
-  included, went from 2.45 GB to 1.26 GB. The clusters are unchanged, row for row.
+  which location went where in its scratch database instead of in Python, and it starts its workers before using
+  memory. On Massachusetts the stage's peak, workers included, went from 2.45 GB to 0.97 GB. The clusters are
+  unchanged, row for row.
 - Synthetic hotspot clustering loads scikit-learn once before its worker processes start, instead of once in each, and
   summarizes each cluster in the worker that found it. The clusters are unchanged, row for row; on Vermont the stage
   went from 28-39 s to 18-30 s.
