@@ -284,9 +284,9 @@ function loadTrip(tripId) {
     lastResultsData = structuredClone(trip.resultsData);
     excludedLocalityIds = lastRequestBody?.exclude_locality_ids || [];
     resultsMode = "plan";
-    // Saved route trips don't get a link, only route searches do
-    setPageQuery(lastRequestBody?.origin_lat != null ? "" : buildSearchQuery({
+    setPageQuery(buildSearchQuery({
         ...trip.searchParams,
+        destName: trip.resultsData?.route?.destination?.name,
         body: lastRequestBody,
         speciesCodes: selectedSpeciesList.map(sp => sp.speciesCode),
     }));
@@ -460,7 +460,6 @@ function unlockSidebar() {
 function saveCurrentTrip(name) {
     const trip = buildTripSnapshot(name);
     activeTripId = trip.id;
-    if (lastRequestBody?.origin_lat != null) setPageQuery(""); // as in loadTrip
     saveTripToStorage(trip);
     clearTripDirty();
     applySidebarFromTrip(trip);
@@ -1912,7 +1911,7 @@ async function runRoutePlan() {
         body.life_list = [...new Set([...lifeList, ...seenSpecies])];
     }
     lastRequestBody = body;
-    const searchQuery = activeTripId ? "" : buildSearchQuery({
+    const searchQuery = buildSearchQuery({
         targetMode, lifelistSource, listType, searchMode, locationName, destName, body,
         speciesCodes: selectedSpeciesList.map(sp => sp.speciesCode),
     });
