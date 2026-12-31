@@ -240,7 +240,7 @@ def sightings_sql(synthetic_members_sql: str | None = None,
                   observations: str = "SELECT * FROM observations") -> str:
     """Hotspot observations from `observations` (a query with the columns
     build_region_tables reads), with personal-location rows folded into their
-    synthetic (or merged) hotspot and the rest of them left out."""
+    synthetic or real hotspot and the rest of them left out."""
     return f"""
     SELECT
         o.common_name, o.country, o.state, o.state_code, o.county,
@@ -273,7 +273,7 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     # and k. Group ids are negated so they can't collide with sampling event ids.
     # Only hotspot rows and the personal-location rows the synthetic hotspot
     # stage folded into a hotspot are kept (a synthetic one, a cluster of
-    # personal locations, or a real one nearby for a merge); such rows take
+    # personal locations, or a real one they joined); such rows take
     # their target's id, name and position. Other personal locations are never
     # copied: region names come from a narrow read of their own.
     observations = f"""

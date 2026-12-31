@@ -2,12 +2,10 @@
 
 Reads the clusters scripts/synthetic_hotspots_sweep.py saved for a setting, decides
 each one's outcome the way the pipeline would, and writes a single HTML file to pan
-and zoom: real hotspots, synthetic ones coloured by outcome (kept, merged, dropped),
-an arrow from each merged one to its real hotspot, and a shape around each one's
-member locations. Real hotspots get a shape around themselves and the personal
-locations that joined them before clustering. Open the file in a
-browser; Leaflet and the OpenStreetMap
-background load from the web.
+and zoom: real hotspots, synthetic ones coloured by outcome (kept, dropped), and a
+shape around each one's member locations. Real hotspots get a shape around
+themselves and the personal locations that joined them before clustering. Open the
+file in a browser; Leaflet and the OpenStreetMap background load from the web.
 
     uv run --group pipeline python scripts/synthetic_hotspots_map.py \\
         ~/fledgling-runs/US-VT/eda/observations.parquet --out ~/fledgling-runs/US-VT/sweep \\
@@ -102,18 +100,12 @@ def convex_hull(points: np.ndarray) -> list[list[float]]:
 
 def outcomes(con: duckdb.DuckDBPyConnection, clusters: pd.DataFrame, members: pd.DataFrame,
              joined: pd.DataFrame, config: syn.SyntheticConfig) -> tuple[pd.DataFrame, set[int]]:
-    """Clusters with jaccard and outcome columns, and the hotspots, real ones and
+    """Clusters with an outcome column, and the hotspots, real ones and
     clusters, that reach the database."""
-    close = clusters[clusters["nearest_km"] <= max(config.overlap_km, config.jaccard_km)]
-    jaccard = syn.species_jaccard(con, "SELECT * FROM species_years",
-                                  close[["locality_id", "nearest_hotspot_id"]].astype("int64"),
-                                  members)
-    clusters = clusters.assign(jaccard=clusters["locality_id"].map(jaccard).astype(np.float64))
-    clusters["outcome"] = [syn.decide(c, config) for c in clusters.to_dict("records")]
-    used = clusters[clusters["outcome"].isin(["keep", "merge"])]
-    target = used["locality_id"].where(used["outcome"] == "keep", used["nearest_hotspot_id"])
-    folded = members.merge(pd.DataFrame(
-        {"cluster_id": used["locality_id"], "target": target.astype("int64")}), on="cluster_id")
+    clusters = clusters.assign(outcome=[syn.decide(c, config)
+                                        for c in clusters.to_dict("records")])
+    kept = clusters.loc[clusters["outcome"] == "keep", "locality_id"]
+    folded = members.merge(pd.DataFrame({"cluster_id": kept, "target": kept}), on="cluster_id")
     left = surviving(con, pd.concat([folded[["member_locality_id", "target"]],
                                      joined[["member_locality_id", "target"]]]))
     filtered = (clusters["outcome"] == "keep") & ~clusters["locality_id"].isin(left)
@@ -173,7 +165,6 @@ def map_data(con: duckdb.DuckDBPyConnection, out: Path, setting: str,
                                                          round(c["longitude"], 5)],
             "outcome": c["outcome"], "near": near,
             "km": None if pd.isna(c["nearest_km"]) else round(c["nearest_km"], 2),
-            "jaccard": None if pd.isna(c["jaccard"]) else round(c["jaccard"], 2),
             "observers": int(c["n_observers"]), "checklists": int(c["n_checklists"]),
             "species": species.get(c["locality_id"], 0), "radius": round(c["radius_km"], 2),
             **pin_shape(pins[c["locality_id"]], round(c["latitude"], 5),
@@ -182,7 +173,7 @@ def map_data(con: duckdb.DuckDBPyConnection, out: Path, setting: str,
         "min_cluster_size": config.min_cluster_size,
         "epsilon_km": config.cluster_selection_epsilon_km, "max_radius_km": config.max_radius_km,
         "min_observers": config.min_observers, "overlap_rule": config.overlap_rule,
-        "overlap_km": config.overlap_km, "min_jaccard": config.merge_min_jaccard,
+        "overlap_km": config.overlap_km,
         "hotspot_km": config.hotspot_km, "hotspot_name_km": config.hotspot_name_km,
         "hotspot_density_pins": config.hotspot_density_pins, "cleanup_km": config.cleanup_km,
         "max_observer_share": config.max_observer_share,
@@ -237,9 +228,8 @@ def main() -> None:
                         help="Map the synthetic hotspots the pipeline saved here, with its "
                              "default settings, instead of a sweep's")
     parser.add_argument("--min-observers", type=int, default=10)
-    parser.add_argument("--overlap-rule", choices=syn.OVERLAP_RULES, default="merge")
+    parser.add_argument("--overlap-rule", choices=syn.OVERLAP_RULES, default="keep")
     parser.add_argument("--overlap-km", type=float, default=1.0)
-    parser.add_argument("--min-jaccard", type=float, default=0.5)
     parser.add_argument("--html", type=Path, help="Where to write the map (default: in --out)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stdout)
@@ -253,8 +243,7 @@ def main() -> None:
     setting, kwargs = parse_setting(args.setting)
     config = syn.SyntheticConfig(
         **kwargs, min_observers=args.min_observers,
-        overlap_rule=args.overlap_rule, overlap_km=args.overlap_km,
-        merge_min_jaccard=args.min_jaccard)
+        overlap_rule=args.overlap_rule, overlap_km=args.overlap_km)
     if args.pipeline:
         rebuild(args.observations, args.out, args.pipeline, args.setting, config)
     if not (args.out / f"clusters_{setting}.parquet").exists():

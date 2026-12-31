@@ -37,7 +37,6 @@ import synthetic_hotspots as syn  # noqa: E402
 from hotspot_optimizer import window_count_columns  # noqa: E402
 
 DISTANCE_BINS_KM = [0, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, np.inf]
-JACCARD_BINS = [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0001]
 
 
 def to_parquet(ebd_path: Path, out: Path) -> Path:
@@ -172,9 +171,8 @@ def main() -> None:
                else to_parquet(args.ebd_file, out))
     source = f"SELECT * FROM read_parquet('{parquet}') WHERE true {fdp.protocol_filter()}"
 
-    # Rule "keep" with a wide Jaccard radius, so every cluster's numbers are
-    # reported and the rules can be compared below.
-    config = syn.SyntheticConfig(overlap_rule="keep", jaccard_km=2.0,
+    # Rule "keep", so the rules can be compared below.
+    config = syn.SyntheticConfig(overlap_rule="keep",
                                  min_observers=args.min_observers,
                                  min_cluster_size=args.min_cluster_size,
                                  max_radius_km=args.max_radius_km, workers=args.workers)
@@ -202,23 +200,13 @@ def main() -> None:
               ""]
     lines += ["### Distance to the nearest real hotspot (same county)", "",
               histogram(eligible["nearest_km"], DISTANCE_BINS_KM, km), ""]
-    close = eligible[eligible["nearest_km"] <= config.jaccard_km].copy()
-    lines += [f"### Species overlap (Jaccard) for clusters within {config.jaccard_km} km", ""]
-    for lo, hi in [(0, 0.25), (0.25, 1.0), (1.0, 2.0)]:
-        band = close[(close["nearest_km"] >= lo) & (close["nearest_km"] < hi)]
-        lines += [f"**{km(lo)} to {km(hi)}** ({len(band)} clusters)", "",
-                  histogram(band["jaccard"], JACCARD_BINS, lambda x: f"{min(x, 1):.1f}"), ""]
     lines += ["### What each rule would do", "",
-              "| rule | overlap within | min Jaccard | merged | discarded | kept separate |",
-              "|---|---|---|---|---|---|"]
+              "| rule | overlap within | discarded | kept separate |",
+              "|---|---|---|---|"]
     for overlap_km in (0.25, 0.5, 1.0):
         near = eligible["nearest_km"] <= overlap_km
-        lines.append(f"| discard | {km(overlap_km)} | | 0 | {int(near.sum())} | "
+        lines.append(f"| discard | {km(overlap_km)} | {int(near.sum())} | "
                      f"{int((~near).sum())} |")
-        for j in (0.3, 0.5, 0.7):
-            merge = near & (eligible["jaccard"] >= j)
-            lines.append(f"| merge | {km(overlap_km)} | {j} | {int(merge.sum())} | 0 | "
-                         f"{int((~merge).sum())} |")
     naming = syn.naming_summary(clusters, config)
     lines += ["", "### How synthetic hotspots get their names", "",
               f"Rule: at least {config.name_min_observers} observers, and at least "
@@ -236,7 +224,7 @@ def main() -> None:
                         lambda x: "∞" if np.isinf(x) else f"{x:g}"), ""]
 
     show = ["locality_id", "typed_name", "latitude", "longitude", "n_observers", "n_checklists",
-            "radius_km", "nearest_hotspot", "nearest_km", "jaccard", "action"]
+            "radius_km", "nearest_hotspot", "nearest_km", "action"]
     lines += ["### Most-birded clusters", "",
               table(eligible.sort_values("n_checklists", ascending=False)[show].head(25)), ""]
     for point in args.check:
