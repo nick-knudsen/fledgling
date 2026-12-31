@@ -84,6 +84,32 @@ def test_summaries_of_a_run(pipeline_env, tmp_path):  # noqa: F811
     assert table.loc["hotspots", "US-VT"] == int(s["hotspots"].iloc[0]["hotspots"])
 
 
+def test_log_of_a_run_after_a_failed_one(tmp_path):
+    path = tmp_path / "pipeline.log"
+    path.write_text("""2026-12-29 10:45:00,000 INFO
+New database ready at data/combined_new.duckdb
+2026-12-29 12:00:00,000 INFO Found completed split with 0 remaining countries in data/raw/split
+2026-12-29 12:00:01,000 ERROR No observations
+2026-12-29 15:00:00,000 INFO Splitting ebd_relNov-2026.txt by country into Parquet...
+2026-12-29 15:05:00,000 INFO
+Processing complete in 2m 12s: 4 hotspots, 9 count rows
+2026-12-29 15:06:00,000 INFO
+New database ready at data/combined_new.duckdb
+""", encoding="utf-8")
+    log = prs.parse_log(path)
+    assert log["wall_minutes"] == 6.0 and log["errors"] == []
+    assert log["processing"] == "Processing complete in 2m 12s: 4 hotspots, 9 count rows"
+
+
+def test_find_runs_takes_one_run_dir(tmp_path):
+    run = tmp_path / "US-VT"
+    run.mkdir()
+    assert prs.find_runs(run) == {}
+    (run / "combined_new.duckdb").touch()
+    assert prs.find_runs(run) == {"US-VT": run}
+    assert prs.find_runs(tmp_path) == {"US-VT": run}
+
+
 def test_missing_state_file_messages(monkeypatch, tmp_path, caplog):
     for name in PATH_NAMES:
         monkeypatch.setattr(ep, name, getattr(ep, name))

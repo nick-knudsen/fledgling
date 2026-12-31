@@ -7,6 +7,11 @@ Run it on your own computer, from the repository root:
 It reads each state's run under data/test-runs/<state>/ (see the first cell for
 how to make one) and compares them side by side. The numbers come from
 scripts/pipeline_run_summary.py.
+
+--root picks another folder, of runs or of one run. To run it without the editor:
+
+    uv run --group eda marimo export html notebooks/pipeline_test_runs.py \
+        -o report.html -- --root ~/fledgling-runs/US-VT
 """
 
 import marimo
@@ -57,8 +62,8 @@ def _(mo):
 
 @app.cell
 def _(mo, root_dir):
-    root = mo.ui.text(value=str(root_dir / "data" / "test-runs"), label="Test runs folder",
-                      full_width=True)
+    root = mo.ui.text(value=str(mo.cli_args().get("root") or root_dir / "data" / "test-runs"),
+                      label="Test runs folder, or one run's folder", full_width=True)
     refresh = mo.ui.button(label="Refresh", value=0, on_click=lambda v: v + 1)
     mo.hstack([root, refresh], align="end")
     return refresh, root
