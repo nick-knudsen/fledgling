@@ -21,6 +21,8 @@ Entries from before 1.0.0 are grouped by date only.
   the coordinates. Links made earlier that say "Current location" open with the coordinates too.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
   folding it while the search runs.
+- Hotspots now include checklists birders logged at their own locations nearby (within 1 km), so they have more data
+  behind them.
 
 ### Internal
 - Each country's pass counts each checklist once per hotspot and day of year, with the latest year it has there,
@@ -29,6 +31,12 @@ Entries from before 1.0.0 are grouped by date only.
   hotspots take in instead of copying every observation, and keeps its scratch database in memory (spilling to the
   temp folder past the memory limit). detection_counts is unchanged; on 15M generated rows the pass went from 41 s
   to 17 s, and a dense 10M-row piece from 10 s to 3.4 s.
+- Synthetic hotspots: `--hotspot-km` (default 1) lets real hotspots take the personal locations near them before the
+  rest are clustered, `--hotspot-density-pins` (default 25) shrinks that distance where locations are dense, and
+  `--hotspot-name-km` (off by default) reaches further for names that share a rare, local word.
+- Synthetic hotspots: `--cleanup-km` (default 1) moves locations to a real hotspot after clustering when it is closer
+  than their cluster's centre, or when they are in no kept cluster.
+- Synthetic hotspots need at least 10 pins and 10 observers, up from 3 and 5.
 - Synthetic hotspot clustering loads scikit-learn once before its worker processes start, instead of once in each, and
   summarizes each cluster in the worker that found it. The clusters are unchanged, row for row; on Vermont the stage
   went from 28-39 s to 18-30 s.

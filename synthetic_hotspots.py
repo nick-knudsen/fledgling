@@ -52,18 +52,20 @@ import pandas as pd
 log = logging.getLogger("ebird_pipeline")
 
 EARTH_RADIUS_KM = 6371.0088
+DENSITY_KM = 2.5  # how far around a hotspot the density of locations is measured
+MIN_REACH_KM = 0.2
 OVERLAP_RULES = ("keep", "merge", "discard")
 
 
 @dataclass(frozen=True)
 class SyntheticConfig:
     # A cluster needs this many distinct observers to become a hotspot.
-    min_observers: int = 5
+    min_observers: int = 10
     # HDBSCAN settings, in distinct (rounded) coordinates.
-    min_cluster_size: int = 3
+    min_cluster_size: int = 10
     min_samples: int | None = None
     # Clusters closer than this are merged rather than split further, so a
-    # tight group of pins isn't broken into pieces of three.
+    # tight group of pins isn't broken into small pieces.
     cluster_selection_epsilon_km: float = 0.25
     # Locations farther than this from a cluster's median position are trimmed
     # from it, then clusters whose 90th-percentile distance from their centre
@@ -73,6 +75,21 @@ class SyntheticConfig:
     # Coordinates are rounded to this many decimals before clustering, so
     # several pins on one spot count once (4 decimals is ~10 m).
     coord_decimals: int = 4
+    # Real hotspots count as clusters already: before clustering, each personal
+    # location within hotspot_km of the nearest real hotspot in its county joins
+    # it, and only the rest are clustered. No minimum number of pins or observers
+    # applies. 0 turns this off.
+    hotspot_km: float = 1.0
+    # If set, that distance shrinks where locations are dense (towns), to about
+    # what would hold this many of them; hotspot_km is then the most it can be.
+    hotspot_density_pins: int = 25
+    # If set, a location also joins a hotspot this far away when their names
+    # share a word that is rare in the county and used around one place.
+    hotspot_name_km: float = 0.0
+    rare_word_share: float = 0.01
+    # If set, a cleanup pass after clustering (see clean_up): no pin joins a
+    # hotspot farther away than this in it.
+    cleanup_km: float = 1.0
     # What to do with a cluster whose nearest real hotspot is within
     # overlap_km: keep it as its own synthetic hotspot, merge it into that
     # hotspot (only if their species lists' Jaccard similarity is at least
@@ -321,7 +338,8 @@ def naming_summary(clusters: pd.DataFrame, config: SyntheticConfig) -> dict[str,
     kept = clusters[clusters["action"] == "keep"] if "action" in clusters else clusters
     top = kept["top_name_observers"].fillna(0).astype(int)
     total = kept["n_observers"].astype(int)
-    agreed = [name_is_agreed(t, n, config) for t, n in zip(top, total, strict=True)]
+    agreed = np.array([name_is_agreed(t, n, config) for t, n in zip(top, total, strict=True)],
+                      dtype=bool)  # also when nothing was kept
     kept = kept.assign(agreed=agreed, top_share=(top / total).round(2))
     split = pd.DataFrame([
         {"named by": "typed names agree", "clusters": int(kept["agreed"].sum())},
@@ -380,16 +398,178 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
     }
 
 
-def _cluster_and_summarize_tile(args: tuple[pd.DataFrame, SyntheticConfig]
-                                ) -> list[tuple[dict, np.ndarray]]:
-    """One worker's job: cluster a tile's `personal` rows and summarize each
-    cluster. Returns (summary, member locality_ids) per cluster."""
-    locations, config = args
+# ---------------------------------------------------------------------------
+# Joining real hotspots
+# ---------------------------------------------------------------------------
+
+# "US-VT-Swanton-Missisquoi NWR - 44.96x-73.17": an eBird app's default name.
+_REGION_PREFIX = re.compile(r"^[A-Z]{2}-[A-Z0-9]{1,3}-[^-]+-(?=.)")
+
+
+def _name_words(name: str | None) -> set[str]:
+    """The words of a place's own name, for matching: up to the first comma,
+    bracket or dash, which is where eBird's names go on to the town, region or
+    coordinates, without numbers. Neighbours are added run together, so "Sand
+    Bar" matches "Sandbar"."""
+    text = _REGION_PREFIX.sub("", clean_name(name)).split("--")[-1].strip(" -")
+    head = re.sub(r"['’]", "", re.split(r",|\(|\s[-–]\s", text)[0].lower())
+    words = [_ABBREVIATIONS.get(w, w) for w in re.sub(r"[^\w&]+", " ", head).split()
+             if not any(c.isdigit() for c in w)]
+    return set(words) | {a + b for a, b in zip(words, words[1:], strict=False)}
+
+
+def telling_words(names: list[set[str]], lat: np.ndarray, lon: np.ndarray,
+                  words: set[str], config: SyntheticConfig) -> dict[str, float]:
+    """The given words that point to one place in this tile, with their weights.
+
+    names are the words of each location's name. A telling word is rare (in at
+    most rare_word_share of the names) and tight (at least half of the locations
+    using it are within hotspot_name_km of their median position), so "delta"
+    tells and "park", "rd" or a town's name don't, in any language and without a
+    list of places. The weight is its inverse document frequency."""
+    used: dict[str, list[int]] = {}
+    for i, name in enumerate(names):
+        for w in name & words:
+            used.setdefault(w, []).append(i)
+    weights = {}
+    for w, idx in used.items():
+        if len(idx) > max(3, config.rare_word_share * len(names)):
+            continue
+        a, b = lat[idx], lon[idx]
+        if np.median(haversine_km(np.median(a), np.median(b), a, b)) <= config.hotspot_name_km:
+            weights[w] = math.log(len(names) / len(idx))
+    return weights
+
+
+def hotspot_reach_km(hotspots: np.ndarray, tree, config: SyntheticConfig) -> np.ndarray:
+    """How far each hotspot (lat, lon in radians) takes in locations. With
+    hotspot_density_pins it shrinks where locations are dense: the radius of a
+    circle that would hold that many at the average density within
+    DENSITY_KM, between MIN_REACH_KM and hotspot_km."""
+    if not config.hotspot_density_pins:
+        return np.full(len(hotspots), config.hotspot_km)
+    around = tree.query_radius(hotspots, r=DENSITY_KM / EARTH_RADIUS_KM, count_only=True)
+    reach = DENSITY_KM * np.sqrt(config.hotspot_density_pins / np.maximum(around, 1))
+    return np.clip(reach, min(MIN_REACH_KM, config.hotspot_km), config.hotspot_km)
+
+
+def assign_to_hotspots(locations: pd.DataFrame, hotspots: pd.DataFrame,
+                       config: SyntheticConfig) -> pd.DataFrame:
+    """The personal locations of one tile that join one of its real hotspots:
+    (member_locality_id, hotspot_id, km, by_name). A location joins the nearest
+    hotspot if it is within that one's reach, so without names each hotspot's
+    locations stay in its own area. With hotspot_name_km, a hotspot whose name
+    shares telling words with the location's comes first: the one with the most
+    weight, then the nearest."""
+    columns = ["member_locality_id", "hotspot_id", "km", "by_name"]
+    if max(config.hotspot_km, config.hotspot_name_km) <= 0 or hotspots.empty or locations.empty:
+        return pd.DataFrame(columns=columns)
+    from sklearn.neighbors import BallTree
+
+    at = np.radians(locations[["latitude", "longitude"]].to_numpy(np.float64))
+    hotspots_at = np.radians(hotspots[["latitude", "longitude"]].to_numpy(np.float64))
+    tree = BallTree(hotspots_at, metric="haversine")
+    dist, idx = tree.query(at, k=1)
+    chosen, km = idx[:, 0], dist[:, 0] * EARTH_RADIUS_KM
+    reach = hotspot_reach_km(
+        hotspots_at, BallTree(at, metric="haversine") if config.hotspot_density_pins else None,
+        config)
+    joins = km <= reach[chosen]
+    by_name = np.zeros(len(at), dtype=bool)
+
+    if config.hotspot_name_km > 0:
+        names = [_name_words(n) for n in locations["locality"]]
+        hotspot_names = [_name_words(n) for n in hotspots["locality"]]
+        weights = telling_words(names, np.degrees(at[:, 0]), np.degrees(at[:, 1]),
+                                set().union(*hotspot_names), config)
+        told = [name & weights.keys() for name in hotspot_names]
+        candidates = np.flatnonzero([not name.isdisjoint(weights) for name in names])
+        if len(candidates):
+            near, near_dist = tree.query_radius(
+                at[candidates], r=config.hotspot_name_km / EARTH_RADIUS_KM, return_distance=True)
+            for i, hs, ds in zip(candidates.tolist(), near, near_dist, strict=True):
+                best = None
+                for h, d in zip(hs.tolist(), ds.tolist(), strict=True):
+                    shared = names[i] & told[h]
+                    if shared:
+                        rank = (-sum(weights[w] for w in sorted(shared)), d)
+                        if best is None or rank < best[0]:
+                            best = (rank, h, d)
+                if best is not None:
+                    chosen[i], km[i] = best[1], best[2] * EARTH_RADIUS_KM
+                    joins[i] = by_name[i] = True
+
+    return pd.DataFrame({
+        "member_locality_id": locations["locality_id"].to_numpy()[joins],
+        "hotspot_id": hotspots["locality_id"].to_numpy()[chosen[joins]],
+        "km": km[joins], "by_name": by_name[joins]})
+
+
+def clean_up(by_id: pd.DataFrame, clusters: list[tuple[dict, np.ndarray]],
+             hotspots: pd.DataFrame, config: SyntheticConfig
+             ) -> tuple[pd.DataFrame, list[tuple[dict, np.ndarray]]]:
+    """Give a tile's real hotspots the locations clustering left closer to them.
+
+    A clustered location moves to its nearest hotspot if that is closer than its
+    cluster's centre. Then every location outside a cluster that is still good
+    enough to keep (its cluster was dropped, or it was never in one) joins its
+    nearest hotspot. Both only within cleanup_km. Clusters are judged again on
+    what they have left, and go if that is under min_cluster_size locations.
+    by_id is the tile's locations no hotspot has yet, indexed by locality_id.
+    Returns (assign_to_hotspots' rows for the new joins, clusters)."""
+    from sklearn.neighbors import BallTree
+
+    tree = BallTree(np.radians(hotspots[["latitude", "longitude"]].to_numpy(np.float64)),
+                    metric="haversine")
+    dist, idx = tree.query(np.radians(by_id[["latitude", "longitude"]].to_numpy(np.float64)), k=1)
+    km = pd.Series(dist[:, 0] * EARTH_RADIUS_KM, index=by_id.index)
+    within = km <= config.cleanup_km
+    joins = within.copy()  # everything in reach, except what a kept cluster holds on to
+    left = []
+    for summary, ids in clusters:
+        members = by_id.loc[ids]
+        own = haversine_km(summary["latitude"], summary["longitude"],
+                           members["latitude"], members["longitude"])
+        near = within.loc[ids].to_numpy()
+        rest = ids[~(near & (km.loc[ids].to_numpy() < own))]
+        for remaining in (rest, ids[~near]):
+            if len(remaining) < config.min_cluster_size:
+                continue
+            if len(remaining) < len(ids):
+                summary = summarize_cluster(by_id.loc[remaining], config)
+            if (summary["n_observers"] >= config.min_observers
+                    and summary["radius_km"] <= config.max_radius_km):
+                joins.loc[remaining] = False
+                left.append((summary, remaining))
+                break
+        else:
+            if len(remaining) >= config.min_cluster_size:
+                left.append((summary, remaining))  # dropped later, by decide
+    taken = joins.to_numpy()
+    return pd.DataFrame({
+        "member_locality_id": by_id.index.to_numpy()[taken],
+        "hotspot_id": hotspots["locality_id"].to_numpy()[idx[taken, 0]],
+        "km": km.to_numpy()[taken], "by_name": False}), left
+
+
+def _process_tile(args: tuple[pd.DataFrame, pd.DataFrame, SyntheticConfig]
+                  ) -> tuple[pd.DataFrame, list[tuple[dict, np.ndarray]]]:
+    """One worker's job: give a tile's `personal` rows to its real hotspots,
+    then cluster the rest and summarize each cluster. Returns the locations
+    that joined a hotspot, and (summary, member locality_ids) per cluster."""
+    locations, hotspots, config = args
+    joined = assign_to_hotspots(locations, hotspots, config)
+    if len(joined):
+        locations = locations[~locations["locality_id"].isin(joined["member_locality_id"])]
     tile_clusters = _cluster_tile((
         locations["locality_id"].to_numpy(), locations["latitude"].to_numpy(np.float64),
         locations["longitude"].to_numpy(np.float64), config))
     by_id = locations.set_index("locality_id", drop=False)
-    return [(summarize_cluster(by_id.loc[ids], config), ids) for ids in tile_clusters]
+    clusters = [(summarize_cluster(by_id.loc[ids], config), ids) for ids in tile_clusters]
+    if config.cleanup_km > 0 and len(hotspots) and len(locations):
+        more, clusters = clean_up(by_id, clusters, hotspots, config)
+        joined = more if joined.empty else pd.concat([joined, more], ignore_index=True)
+    return joined, clusters
 
 
 # ---------------------------------------------------------------------------
@@ -533,13 +713,17 @@ def _tile_batches(tile_counts: list[tuple[str, int]], limit: int) -> list[list[s
     return [b for b in batches if b]
 
 
-def find_clusters(con, config: SyntheticConfig) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Cluster the `personal` table in con. Returns (clusters, members) where
-    members has (cluster_id, member_locality_id)."""
+def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
+                  ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Give the `personal` locations in con to the real hotspots they belong to
+    (see SyntheticConfig.hotspot_km) and cluster the rest. Returns (clusters,
+    members, joined): members has (cluster_id, member_locality_id), joined is
+    assign_to_hotspots' rows for every tile."""
     tile_counts = con.execute(
         "SELECT tile, COUNT(*) FROM personal GROUP BY tile ORDER BY tile").fetchall()
     batches = _tile_batches(tile_counts, config.batch_locations)
-    summaries, member_rows = [], []
+    summaries, member_ids, joined = [], [], []
+    tile_hotspots = dict(list(hotspots.groupby("tile")))
     # Imported here so forked workers (Linux) inherit scikit-learn instead of
     # each loading it, which can take over 10 s on a slow disk.
     import sklearn.cluster  # noqa: F401
@@ -551,13 +735,14 @@ def find_clusters(con, config: SyntheticConfig) -> tuple[pd.DataFrame, pd.DataFr
             df = con.execute(
                 "SELECT * FROM personal WHERE tile IN (SELECT UNNEST(?::VARCHAR[])) "
                 "ORDER BY tile, locality_id", [tiles]).fetchdf()
-            jobs = [(g, config) for _, g in df.groupby("tile", sort=False)]
-            results = (pool.map(_cluster_and_summarize_tile, jobs) if pool
-                       else map(_cluster_and_summarize_tile, jobs))
-            for tile_clusters in results:
+            jobs = [(g, tile_hotspots.get(tile, hotspots.iloc[:0]), config)
+                    for tile, g in df.groupby("tile", sort=False)]
+            results = pool.map(_process_tile, jobs) if pool else map(_process_tile, jobs)
+            for tile_joined, tile_clusters in results:
+                joined.append(tile_joined)
                 for summary, ids in tile_clusters:
                     summaries.append(summary)
-                    member_rows += [(summary["locality_id"], int(i)) for i in ids]
+                    member_ids.append(ids)
             log.info(f"  Clustered batch {b}/{len(batches)} ({len(tiles)} tiles, "
                      f"{len(df):,} locations): {len(summaries):,} clusters so far")
     finally:
@@ -567,8 +752,14 @@ def find_clusters(con, config: SyntheticConfig) -> tuple[pd.DataFrame, pd.DataFr
         "locality_id", "latitude", "longitude", "tile", "country", "state", "county",
         "n_locations", "n_observers", "n_checklists", "radius_km", "typed_name", "top_name",
         "top_name_observers"])
-    members = pd.DataFrame(member_rows, columns=["cluster_id", "member_locality_id"])
-    return clusters, members
+    # Arrays, not tuples: the world has millions of members.
+    members = pd.DataFrame({
+        "cluster_id": np.repeat(clusters["locality_id"].to_numpy(dtype=np.int64),
+                                [len(ids) for ids in member_ids]),
+        "member_locality_id": np.concatenate([np.empty(0, np.int64), *member_ids])})
+    found = [j for j in joined if len(j)]
+    return clusters, members, (pd.concat(found, ignore_index=True) if found else
+                               assign_to_hotspots(hotspots.iloc[:0], hotspots, config))
 
 
 def build_synthetic_hotspots(
@@ -593,8 +784,8 @@ def build_synthetic_hotspots(
         n_personal = con.execute("SELECT COUNT(*) FROM personal").fetchone()
         log.info(f"  {n_personal[0] if n_personal else 0:,} personal locations")
 
-        clusters, members = find_clusters(con, config)
-        hotspots = con.execute("SELECT * FROM hotspot_locs").fetchdf()
+        hotspots = con.execute("SELECT * FROM hotspot_locs ORDER BY locality_id").fetchdf()
+        clusters, members, joined = find_clusters(con, config, hotspots)
         clusters = nearest_hotspots(clusters, hotspots)
         close = clusters[clusters["nearest_km"] <= config.jaccard_km]
         pairs = close[["locality_id", "nearest_hotspot_id"]].astype("int64")
@@ -613,7 +804,7 @@ def build_synthetic_hotspots(
             clusters.at[i, "name"] = name or coordinate_name(lat, lon)
             clusters.at[i, "name_source"] = "geocoded" if name else "coordinates"
 
-        mapping = _member_mapping(clusters, members, hotspots)
+        mapping = _member_mapping(clusters, members, joined, hotspots)
         con.register("_clusters", clusters.drop(columns=["typed_name"]))
         con.register("_mapping", mapping)
         con.execute(f"COPY _clusters TO '{out_dir / 'clusters.parquet'}' (FORMAT parquet)")
@@ -637,10 +828,13 @@ def build_synthetic_hotspots(
              f"{counts.get('discard', 0):,} discarded near hotspots, "
              f"{counts.get('too_few_observers', 0):,} with too few observers, "
              f"{counts.get('too_spread_out', 0):,} too spread out")
+    if config.hotspot_km or config.hotspot_name_km:
+        log.info(f"  {len(joined):,} personal locations joined {joined['hotspot_id'].nunique():,} "
+                 f"real hotspots before clustering, {int(joined['by_name'].sum()):,} by name")
     return clusters, mapping
 
 
-def _member_mapping(clusters: pd.DataFrame, members: pd.DataFrame,
+def _member_mapping(clusters: pd.DataFrame, members: pd.DataFrame, joined: pd.DataFrame,
                     hotspots: pd.DataFrame) -> pd.DataFrame:
     kept = clusters[clusters["action"] == "keep"].assign(synthetic=True)[
         ["locality_id", "locality_id", "name", "latitude", "longitude", "synthetic"]]
@@ -661,6 +855,16 @@ def _member_mapping(clusters: pd.DataFrame, members: pd.DataFrame,
     mapping = members.merge(targets, on="cluster_id")[[
         "member_locality_id", "target_locality_id", "target_locality", "target_latitude",
         "target_longitude", "synthetic"]]
+    if len(joined):
+        direct = joined.merge(hotspots, left_on="hotspot_id", right_on="locality_id")
+        mapping = pd.concat([mapping, pd.DataFrame({
+            "member_locality_id": direct["member_locality_id"],
+            "target_locality_id": direct["hotspot_id"],
+            "target_locality": direct["locality"],
+            "target_latitude": direct["latitude"],
+            "target_longitude": direct["longitude"],
+            "synthetic": False,
+        })], ignore_index=True)
     return mapping.astype({"member_locality_id": "int64", "target_locality_id": "int64",
                            "target_latitude": "float32", "target_longitude": "float32",
                            "synthetic": bool})

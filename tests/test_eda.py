@@ -18,6 +18,7 @@ def test_eda_report(tmp_path):
             f.write("\t".join(r[c] for c in EBD_COLUMNS) + "\t\n")
     out = tmp_path / "eda"
     subprocess.run([sys.executable, str(SCRIPT), str(ebd), "--out", str(out), "--workers", "1",
+                    "--min-cluster-size", "3", "--min-observers", "5",
                     "--check", "44.05,-73.10", "--check-name", "gore"], check=True)
     report = (out / "report.md").read_text()
     assert "Gore Rd, Highgate" in report
