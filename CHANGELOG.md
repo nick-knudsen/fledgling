@@ -23,6 +23,10 @@ Entries from before 1.0.0 are grouped by date only.
   folding it while the search runs.
 
 ### Internal
+- Each country's pass counts checklists and detections once per hotspot, year and day, then sums them into the
+  window columns, instead of copying every sighting once per window first. It also reads only hotspot rows and the
+  personal locations synthetic hotspots take in, instead of copying every observation. detection_counts is unchanged;
+  on 15M generated rows the pass went from 41 s to 19 s.
 - The synthetic hotspot join in each region uses a hash join instead of a nested loop join, which took most of each county's time in the Vermont test run.
 - The run log calls processed pieces "pieces processed" and says the regions table lists every country and state.
 - The world split now keeps personal-location rows (with a `locality_type` column) and the hotspot tables drop them
