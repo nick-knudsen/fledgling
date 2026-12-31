@@ -29,6 +29,8 @@ Entries from before 1.0.0 are grouped by date only.
   hotspots take in instead of copying every observation, and keeps its scratch database in memory (spilling to the
   temp folder past the memory limit). detection_counts is unchanged; on 15M generated rows the pass went from 41 s
   to 17 s, and a dense 10M-row piece from 10 s to 3.4 s.
+- The taxonomy step stores the species table in one statement instead of one per taxon (13 s to 0.3 s for
+  17,500 taxa on a test machine). The table is unchanged, row for row and in the same order.
 - The world split writes the largest countries (US, Canada, Australia, Britain, India, Spain) by state, so they no
   longer get rewritten by state before processing. A run that stops partway through one of them resumes with its
   remaining states.
