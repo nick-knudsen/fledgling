@@ -14,7 +14,8 @@ hotspot with its own frequency numbers.
    to live in one piece. So tiles need no overlap or stitching; a spot right on
    a county line is split, and each side stands or falls on its own.
 3. Keep a cluster only if at least `min_observers` different observers logged
-   it (privacy, and signal), and only if it is compact (`max_radius_km`).
+   it and no one of them logged most of it (privacy, and signal), and only if
+   it is compact (`max_radius_km`).
 4. Name it from the names birders typed when enough of them agree, else from
    OpenStreetMap reverse geocoding when a geocoder is configured, else from its
    coordinates. Every synthetic hotspot is flagged `synthetic` so the app can
@@ -61,6 +62,10 @@ OVERLAP_RULES = ("keep", "merge", "discard")
 class SyntheticConfig:
     # A cluster needs this many distinct observers to become a hotspot.
     min_observers: int = 10
+    # A cluster is dropped if one observer logged more than this share of its
+    # checklists: mostly someone's home, which a few others visited. 1 turns
+    # this off.
+    max_observer_share: float = 0.5
     # HDBSCAN settings, in distinct (rounded) coordinates.
     min_cluster_size: int = 10
     min_samples: int | None = None
@@ -127,21 +132,41 @@ _TILE = ("COALESCE(NULLIF(ANY_VALUE(county_code), ''), NULLIF(ANY_VALUE(state_co
 
 
 def personal_locations_sql(source_sql: str) -> str:
+    """One row per personal location. observer_checklists[i] is how many
+    checklists observers[i] has there; a group checklist counts for each of its
+    observers, but once in `checklists`."""
     return f"""
     SELECT
         locality_id,
         ANY_VALUE(latitude) AS latitude,
         ANY_VALUE(longitude) AS longitude,
         ANY_VALUE(locality) AS locality,
-        {_TILE} AS tile,
+        ANY_VALUE(tile) AS tile,
         ANY_VALUE(country) AS country,
         ANY_VALUE(state) AS state,
         ANY_VALUE(county) AS county,
-        LIST(DISTINCT observer_id) FILTER (WHERE observer_id IS NOT NULL) AS observers,
-        COUNT(DISTINCT COALESCE(-group_id, sampling_id)) AS checklists
-    FROM ({source_sql})
-    WHERE locality_type = 'P' AND locality_id IS NOT NULL
-        AND latitude IS NOT NULL AND longitude IS NOT NULL
+        COALESCE(LIST(observer_id ORDER BY observer_id)
+            FILTER (WHERE observer_id IS NOT NULL), []) AS observers,
+        COALESCE(LIST(alone + LEN(outings) ORDER BY observer_id)
+            FILTER (WHERE observer_id IS NOT NULL), []) AS observer_checklists,
+        (SUM(alone) + LEN(LIST_DISTINCT(FLATTEN(LIST(outings)))))::BIGINT AS checklists
+    FROM (
+        SELECT
+            locality_id, observer_id,
+            ANY_VALUE(latitude) AS latitude,
+            ANY_VALUE(longitude) AS longitude,
+            ANY_VALUE(locality) AS locality,
+            {_TILE} AS tile,
+            ANY_VALUE(country) AS country,
+            ANY_VALUE(state) AS state,
+            ANY_VALUE(county) AS county,
+            COUNT(DISTINCT sampling_id) FILTER (WHERE group_id IS NULL) AS alone,
+            COALESCE(LIST(DISTINCT group_id) FILTER (WHERE group_id IS NOT NULL), []) AS outings
+        FROM ({source_sql})
+        WHERE locality_type = 'P' AND locality_id IS NOT NULL
+            AND latitude IS NOT NULL AND longitude IS NOT NULL
+        GROUP BY locality_id, observer_id
+    )
     GROUP BY locality_id
     """
 
@@ -373,9 +398,10 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
     lat = float(np.average(members["latitude"], weights=weights))
     lon = float(np.average(members["longitude"], weights=weights))
     dist = haversine_km(lat, lon, members["latitude"], members["longitude"])
-    observers: set[int] = set()
-    for obs in members["observers"]:
-        observers.update(int(o) for o in obs)
+    observers, who = np.unique(
+        np.concatenate([np.asarray(o, dtype=np.int64) for o in members["observers"]]),
+        return_inverse=True)
+    each = np.concatenate([np.asarray(n, dtype=np.int64) for n in members["observer_checklists"]])
     first = members.iloc[0]
     return {
         "locality_id": -int(members["locality_id"].min()),
@@ -388,6 +414,7 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
         "n_locations": len(members),
         "n_observers": len(observers),
         "n_checklists": int(weights.sum()),
+        "top_observer_checklists": int(np.bincount(who, weights=each).max(initial=0)),
         "radius_km": float(np.quantile(dist, 0.9)),
         "typed_name": agreed_name(members["locality"], members["observers"], len(observers),
                                   config),
@@ -510,11 +537,13 @@ def clean_up(by_id: pd.DataFrame, clusters: list[tuple[dict, np.ndarray]],
              ) -> tuple[pd.DataFrame, list[tuple[dict, np.ndarray]]]:
     """Give a tile's real hotspots the locations clustering left closer to them.
 
-    A clustered location moves to its nearest hotspot if that is closer than its
-    cluster's centre. Then every location outside a cluster that is still good
-    enough to keep (its cluster was dropped, or it was never in one) joins its
-    nearest hotspot. Both only within cleanup_km. Clusters are judged again on
-    what they have left, and go if that is under min_cluster_size locations.
+    A clustered location leaves its cluster if a hotspot is closer than the
+    cluster's centre. That moves the centre, so it is repeated until none
+    leaves. Then every location outside a cluster that is still good enough to
+    keep (it left, its cluster was dropped, or it was never in one) joins its
+    nearest hotspot if that is within cleanup_km, and otherwise goes unused.
+    Clusters are judged again on what they have left, and go if that is under
+    min_cluster_size locations.
     by_id is the tile's locations no hotspot has yet, indexed by locality_id.
     Returns (assign_to_hotspots' rows for the new joins, clusters)."""
     from sklearn.neighbors import BallTree
@@ -528,17 +557,29 @@ def clean_up(by_id: pd.DataFrame, clusters: list[tuple[dict, np.ndarray]],
     left = []
     for summary, ids in clusters:
         members = by_id.loc[ids]
-        own = haversine_km(summary["latitude"], summary["longitude"],
-                           members["latitude"], members["longitude"])
-        near = within.loc[ids].to_numpy()
-        rest = ids[~(near & (km.loc[ids].to_numpy() < own))]
-        for remaining in (rest, ids[~near]):
+        lat, lon, weights = (members[c].to_numpy(np.float64)
+                             for c in ("latitude", "longitude", "checklists"))
+        real_km, near = km.loc[ids].to_numpy(), within.loc[ids].to_numpy()
+
+        def settle(stay: np.ndarray, lat=lat, lon=lon, weights=weights,
+                   real_km=real_km) -> np.ndarray:
+            """Which of these locations are left once no hotspot is closer to
+            any of them than their centre (summarize_cluster's)."""
+            while stay.any():
+                own = haversine_km(np.average(lat[stay], weights=weights[stay]),
+                                   np.average(lon[stay], weights=weights[stay]), lat, lon)
+                closer = stay & (real_km < own)
+                if not closer.any():
+                    break
+                stay = stay & ~closer
+            return stay
+
+        for remaining in (ids[settle(np.ones(len(ids), dtype=bool))], ids[settle(~near)]):
             if len(remaining) < config.min_cluster_size:
                 continue
             if len(remaining) < len(ids):
                 summary = summarize_cluster(by_id.loc[remaining], config)
-            if (summary["n_observers"] >= config.min_observers
-                    and summary["radius_km"] <= config.max_radius_km):
+            if drop_reason(summary, config) is None:
                 joins.loc[remaining] = False
                 left.append((summary, remaining))
                 break
@@ -682,12 +723,21 @@ def species_jaccard(con, source_sql: str, pairs: pd.DataFrame,
     return pd.Series({cid: j for cid, j in rows}, dtype=np.float64)
 
 
-def decide(row, config: SyntheticConfig) -> str:
-    """keep | merge | discard | too_few_observers | too_spread_out for one cluster."""
+def drop_reason(row, config: SyntheticConfig) -> str | None:
+    """Why a cluster isn't good enough to be a hotspot, or None if it is."""
     if row["n_observers"] < config.min_observers:
         return "too_few_observers"
+    if row["top_observer_checklists"] > config.max_observer_share * row["n_checklists"]:
+        return "mostly_one_observer"
     if row["radius_km"] > config.max_radius_km:
         return "too_spread_out"
+    return None
+
+
+def decide(row, config: SyntheticConfig) -> str:
+    """keep | merge | discard, or drop_reason's answer, for one cluster."""
+    if reason := drop_reason(row, config):
+        return reason
     near = not math.isnan(row["nearest_km"]) and row["nearest_km"] <= config.overlap_km
     if not near or config.overlap_rule == "keep":
         return "keep"
@@ -750,8 +800,8 @@ def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
             pool.shutdown()
     clusters = pd.DataFrame(summaries, columns=[
         "locality_id", "latitude", "longitude", "tile", "country", "state", "county",
-        "n_locations", "n_observers", "n_checklists", "radius_km", "typed_name", "top_name",
-        "top_name_observers"])
+        "n_locations", "n_observers", "n_checklists", "top_observer_checklists", "radius_km",
+        "typed_name", "top_name", "top_name_observers"])
     # Arrays, not tuples: the world has millions of members.
     members = pd.DataFrame({
         "cluster_id": np.repeat(clusters["locality_id"].to_numpy(dtype=np.int64),
@@ -827,6 +877,7 @@ def build_synthetic_hotspots(
              f"{counts.get('merge', 0):,} merged into hotspots, "
              f"{counts.get('discard', 0):,} discarded near hotspots, "
              f"{counts.get('too_few_observers', 0):,} with too few observers, "
+             f"{counts.get('mostly_one_observer', 0):,} mostly one observer, "
              f"{counts.get('too_spread_out', 0):,} too spread out")
     if config.hotspot_km or config.hotspot_name_km:
         log.info(f"  {len(joined):,} personal locations joined {joined['hotspot_id'].nunique():,} "
