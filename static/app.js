@@ -2089,6 +2089,8 @@ function renderRouteView() {
     document.getElementById("collapse-all-btn").addEventListener("click", () => {
         container.querySelectorAll(".hotspot-body").forEach(b => b.classList.remove("open"));
     });
+
+    updateDrivingTime();
 }
 
 function renderResults(data) {
@@ -2138,6 +2140,10 @@ function renderResults(data) {
 
     // Initialize map
     if (map) { map.remove(); map = null; }
+    // The line went with the old map; ignore one still loading and draw it anew
+    routeLine = null;
+    lastRouteKey = null;
+    routeRequestId++;
 
     map = L.map("map", { zoomControl: false });
     const theme = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
@@ -2213,6 +2219,10 @@ function stopLetter(index) {
     return letters;
 }
 
+// A car and a flag, for the ends of a route
+const START_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.92 6.01C18.72 5.42 18.16 5 17.5 5h-11c-.66 0-1.21.42-1.42 1.01L3 12v8c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-1h12v1c0 .55.45 1 1 1h1c.55 0 1-.45 1-1v-8l-2.08-5.99zM6.5 16c-.83 0-1.5-.67-1.5-1.5S5.67 13 6.5 13s1.5.67 1.5 1.5S7.33 16 6.5 16zm11 0c-.83 0-1.5-.67-1.5-1.5s.67-1.5 1.5-1.5 1.5.67 1.5 1.5-.67 1.5-1.5 1.5zM5 11l1.5-4.5h11L19 11H5z"/></svg>`;
+const END_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M14.4 6L14 4H5v17h2v-7h5.6l.4 2h7V6z"/></svg>`;
+
 function updateMap(fitToResults = false) {
     if (!map) return;
 
@@ -2254,9 +2264,9 @@ function updateMap(fitToResults = false) {
     }
 
     if (route) {
-        // The trip's start and end
-        [["origin", "S", route.origin], ["destination", "E", route.destination]].forEach(([key, label, p]) => {
-            markerEntries.push({ locality_id: key, lat: p.lat, lng: p.lon, label,
+        // The trip's start and end: icons, since letters are the plan's stops
+        [["origin", START_ICON, "Start", route.origin], ["destination", END_ICON, "End", route.destination]].forEach(([key, label, title, p]) => {
+            markerEntries.push({ locality_id: key, lat: p.lat, lng: p.lon, label, title,
                 markerClass: "map-marker-inner route-end-marker", inItinerary: true, order: -1, isResult: true });
         });
     }
@@ -2286,7 +2296,7 @@ function updateMap(fitToResults = false) {
             iconSize: [28, 28],
             iconAnchor: [14, 14],
         });
-        const marker = L.marker([e.lat, e.lng], { icon, zIndexOffset: i * 10 }).addTo(map);
+        const marker = L.marker([e.lat, e.lng], { icon, zIndexOffset: i * 10, title: e.title || "" }).addTo(map);
         markers[e.locality_id] = marker;
 
         marker.on("mouseover", () => highlightHotspot(e.locality_id, true));
@@ -2328,30 +2338,35 @@ function clearRoute() {
     if (routeLine) { routeLine.remove(); routeLine = null; }
 }
 
-async function updateDrivingTime() {
-    const el = document.getElementById("driving-time-value");
-    if (!el) return;
+function showDrivingTime(text) {
+    lastDrivingTime = text;
+    const el = document.getElementById("driving-time-value"); // only in Plan
+    if (el) el.textContent = text;
+}
 
-    // A route search's plan starts and ends at the trip's ends
+// The drive through the plan's stops: its line on the map and, in Plan, its
+// time. A route search's drive starts and ends at the trip's ends, so it's
+// drawn in Explore too, before any stops are added.
+async function updateDrivingTime() {
     const ends = lastResultsData?.route;
+    if (!ends && !document.getElementById("driving-time-value")) return;
+
     const routeKey = (ends ? `${ends.origin.lat},${ends.origin.lon};` : "")
         + itinerary.map(h => h.locality_id).join(",")
         + (ends ? `;${ends.destination.lat},${ends.destination.lon}` : "");
     if (routeKey === lastRouteKey) {
-        el.textContent = lastDrivingTime;
+        showDrivingTime(lastDrivingTime);
         return;
     }
 
     clearRoute();
     lastRouteKey = routeKey;
     const requestId = ++routeRequestId;
-    if (!el) return;
-    if (itinerary.length < (ends ? 1 : 2)) {
-        lastDrivingTime = "—";
-        el.textContent = lastDrivingTime;
+    if (!ends && itinerary.length < 2) {
+        showDrivingTime("—");
         return;
     }
-    el.textContent = "...";
+    showDrivingTime("...");
     const points = itinerary.map(h => `${h.longitude},${h.latitude}`);
     if (ends) {
         points.unshift(`${ends.origin.lon},${ends.origin.lat}`);
@@ -2360,14 +2375,13 @@ async function updateDrivingTime() {
     const coords = points.join(";");
     try {
         const res = await fetch(`https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`);
-        if (requestId !== routeRequestId) return;
         const data = await res.json();
+        if (requestId !== routeRequestId) return;
         if (data.code === "Ok" && data.routes.length > 0) {
             const seconds = data.routes[0].duration;
             const hours = Math.floor(seconds / 3600);
             const minutes = Math.round((seconds % 3600) / 60);
-            lastDrivingTime = hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
-            el.textContent = lastDrivingTime;
+            showDrivingTime(hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`);
 
             if (map) {
                 const geojson = data.routes[0].geometry;
@@ -2390,12 +2404,10 @@ async function updateDrivingTime() {
                 }).addTo(map);
             }
         } else {
-            lastDrivingTime = "N/A";
-            el.textContent = lastDrivingTime;
+            showDrivingTime("N/A");
         }
     } catch {
-        lastDrivingTime = "N/A";
-        el.textContent = lastDrivingTime;
+        if (requestId === routeRequestId) showDrivingTime("N/A");
     }
 }
 

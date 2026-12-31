@@ -15,6 +15,8 @@ Entries from before 1.0.0 are grouped by date only.
   each, counting the extra driving, a few minutes to park at each stop, and the time birding.
 - Each recommended hotspot shows how much time it adds to the drive and the targets it adds; open it to see the
   recommended birding time. Click + to add it, or any of the other stops listed below, to your plan.
+- The map draws the drive as soon as route results load, with a car at the start and a flag at the end, and reroutes
+  it through the stops in your plan.
 - Trips that cross a ferry say so, with a reminder to check the ferry schedule.
 - Route searches can be shared too: the page address holds the route, and the link icon next to "Recommended Hotspots"
   copies it.
