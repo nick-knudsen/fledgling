@@ -21,9 +21,8 @@ A sampling file has no species, so two things are approximate:
 - The pipeline drops a hotspot where no species was seen in more than two
   different years. Here a hotspot needs checklists in more than two years, which
   that rule implies, so counts of real and synthetic hotspots run a little high.
-- The merge rule compares species lists. Here every cluster near a real hotspot
-  counts as folded into it ("near_km"), which gives the fewest synthetic
-  hotspots merging could leave; near_km empty (none folded) gives the most.
+- near_km counts every cluster that close to a real hotspot as folded into it,
+  the fewest synthetic hotspots an overlap rule could leave. Empty: none folded.
 
 Changes no pipeline default.
 """

@@ -71,7 +71,7 @@ FEW_OBSERVERS = [  # only 3 observers: dropped
     (5103, "Spot C", 44.1998, -72.9996, 203, 102),
     (5104, "Spot D", 44.2002, -73.0002, 201, 102),
 ]
-NEAR_HOTSPOT_101 = [  # 5 observers ~200 m from hotspot 101, same birds: merged or kept
+NEAR_HOTSPOT_101 = [  # 5 observers ~200 m from hotspot 101, same birds: discarded or kept
     (5201, "Lake path", 44.5018, -73.2000, 301, 101),
     (5202, "Lake path", 44.5021, -73.2004, 302, 101),
     (5203, "Lake path", 44.5016, -73.1996, 303, 101),
@@ -524,7 +524,7 @@ def test_hotspot_checklists_keep_effort(pipeline_env):
     assert stationary_distance[0] == stationary_distance[1]
 
 
-@pytest.mark.parametrize("rule", ["keep", "merge"])
+@pytest.mark.parametrize("rule", ["keep", "discard"])
 def test_synthetic_hotspots_join_the_hotspot_tables(pipeline_env, rule):
     paths, world, rows = pipeline_env
     mapping = _run(paths, world, 1, synthetic_rule=rule)  # subdivided down to counties
@@ -537,7 +537,7 @@ def test_synthetic_hotspots_join_the_hotspot_tables(pipeline_env, rule):
     # Hotspot 101's own stray personal-location checklist (LOCALITY ID L101,
     # type P) sits inside this cluster too, so it gives the cluster its id.
     near_id = -min(near_ids | {101})
-    assert near == ({101} if rule == "merge" else {near_id})
+    assert near == ({None} if rule == "discard" else {near_id})
 
     con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
     actual = {
@@ -555,7 +555,7 @@ def test_synthetic_hotspots_join_the_hotspot_tables(pipeline_env, rule):
     if rule == "keep":
         expected_synthetic.insert(0, (near_id, "Lake path", True))
     assert synthetic == sorted(expected_synthetic)
-    assert real_101 == ("Hotspot 101", False)  # a merge keeps the hotspot's own name
+    assert real_101 == ("Hotspot 101", False)
 
 
 def test_synthetic_stage_must_run_before_regions(pipeline_env):

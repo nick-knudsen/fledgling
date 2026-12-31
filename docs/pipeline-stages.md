@@ -116,10 +116,8 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   dropped, join their nearest real hotspot if it is within `--cleanup-km`, and otherwise go unused.
   Clusters are judged again on what they have left. Hotspots and locations are matched within a
   county, by the county eBird records for each.
-- Overlap (`--overlap-rule`): each cluster is compared with the nearest real hotspot in its county
-  (distance, and Jaccard similarity of their species lists). `keep` (default for now) keeps every
-  cluster separate; `merge` folds a cluster within 1 km whose Jaccard is at least 0.5 into that
-  hotspot; `discard` drops clusters within 1 km. Open until the EDA.
+- Overlap (`--overlap-rule`): `keep` (default) keeps every cluster separate; `discard` drops
+  clusters within 1 km of a real hotspot in their county.
 - A synthetic hotspot's `locality_id` is minus the smallest personal locality id in it: negative,
   never an eBird id, and mostly stable between builds. `hotspots.synthetic` is true for them, the
   API returns `synthetic` per hotspot, the result cards tag them "Unofficial", and the recent
@@ -228,8 +226,8 @@ uv run --group pipeline python scripts/synthetic_hotspots_eda.py \
     data/raw/ebd_US-VT_relNov-2026.txt.gz --out data/eda/US-VT --check-name gore
 ```
 
-Its `report.md` has the synthetic hotspot numbers (distance to the nearest hotspot, Jaccard by
-distance, what each overlap rule would do, names, the most-birded clusters, and any `--check
+Its `report.md` has the synthetic hotspot numbers (distance to the nearest hotspot,
+what each overlap rule would do, names, the most-birded clusters, and any `--check
 LAT,LON` or `--check-name` you ask for), hotspots eBird left without a county, the rows each recent-years window has for that state, and the file's columns (to spot an
 access or locality-feature column in a new release). `clusters.geojson` puts the clusters on a map.
 

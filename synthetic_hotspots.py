@@ -8,7 +8,7 @@ hotspot with its own frequency numbers.
 
 1. Collapse personal-location checklists to one row per personal location,
    with its coordinates, the name its owner typed and its observers.
-2. Cluster those locations with HDBSCAN (haversine distance), one county at a
+2. Cluster those locations with HDBSCAN (straight-line distance), one county at a
    time and in parallel. Clusters never cross a county line: the pipeline
    processes regions in county-sized pieces at the finest, and a hotspot has
    to live in one piece. So tiles need no overlap or stitching; a spot right on
@@ -20,9 +20,8 @@ hotspot with its own frequency numbers.
    OpenStreetMap reverse geocoding when a geocoder is configured, else from its
    coordinates. Every synthetic hotspot is flagged `synthetic` so the app can
    tag it as unofficial.
-5. Compare each cluster with the nearest real hotspot in its county (distance,
-   and Jaccard overlap of their species lists) and apply `overlap_rule`:
-   keep it separate, merge it into that hotspot, or discard it.
+5. Find the nearest real hotspot in each cluster's county and apply
+   `overlap_rule`: keep the cluster separate, or discard it when one is near.
 
 Output, in out_dir:
 - members.parquet: (member_locality_id, target_locality_id, target_locality,
@@ -56,7 +55,7 @@ log = logging.getLogger("ebird_pipeline")
 EARTH_RADIUS_KM = 6371.0088
 DENSITY_KM = 2.5  # how far around a hotspot the density of locations is measured
 MIN_REACH_KM = 0.2
-OVERLAP_RULES = ("keep", "merge", "discard")
+OVERLAP_RULES = ("keep", "discard")
 
 
 @dataclass(frozen=True)
@@ -109,15 +108,9 @@ class SyntheticConfig:
     # hotspot farther away than this in it.
     cleanup_km: float = 1.0
     # What to do with a cluster whose nearest real hotspot is within
-    # overlap_km: keep it as its own synthetic hotspot, merge it into that
-    # hotspot (only if their species lists' Jaccard similarity is at least
-    # merge_min_jaccard; otherwise keep), or discard it. Open until the EDA.
+    # overlap_km: keep it as its own synthetic hotspot, or discard it.
     overlap_rule: str = "keep"
     overlap_km: float = 1.0
-    merge_min_jaccard: float = 0.5
-    # Jaccard similarity is computed for clusters with a hotspot this close,
-    # for the rule and for the EDA report.
-    jaccard_km: float = 2.0
     # A typed name is used when this many observers, and this share of the
     # cluster's observers, used it (after normalizing).
     name_min_observers: int = 3
@@ -140,7 +133,7 @@ class SyntheticConfig:
 
 # The tile a location is clustered in: its county, else its state, else its
 # country. It matches how ebird_pipeline subdivides regions, so a cluster and
-# any hotspot it merges into always land in the same piece.
+# any hotspot its locations join always land in the same piece.
 _TILE = ("COALESCE(NULLIF(ANY_VALUE(county_code), ''), NULLIF(ANY_VALUE(state_code), ''), "
          "ANY_VALUE(country_code))")
 
@@ -766,46 +759,6 @@ def nearest_hotspots(clusters: pd.DataFrame, hotspots: pd.DataFrame) -> pd.DataF
     return out
 
 
-def species_jaccard(con, source_sql: str, pairs: pd.DataFrame,
-                    members: pd.DataFrame) -> pd.Series:
-    """Jaccard similarity of each cluster's species list (from its member
-    locations) and its nearest hotspot's. pairs: (locality_id, nearest_hotspot_id)
-    of clusters; members: (cluster_id, member_locality_id). Indexed by cluster id."""
-    if pairs.empty:
-        return pd.Series(dtype=np.float64)
-    con.register("_pairs", pairs)
-    con.register("_members", members[members["cluster_id"].isin(pairs["locality_id"])])
-    try:
-        rows = con.execute(f"""
-            WITH obs AS (
-                SELECT DISTINCT locality_type, locality_id, common_name FROM ({source_sql})
-                WHERE locality_id IN (SELECT member_locality_id FROM _members)
-                   OR locality_id IN (SELECT nearest_hotspot_id FROM _pairs)
-            ),
-            cluster_species AS (
-                SELECT DISTINCT m.cluster_id, o.common_name
-                FROM obs o JOIN _members m ON o.locality_id = m.member_locality_id
-                WHERE o.locality_type = 'P'
-            ),
-            hotspot_species AS (
-                SELECT DISTINCT p.locality_id AS cluster_id, o.common_name
-                FROM obs o JOIN _pairs p ON o.locality_id = p.nearest_hotspot_id
-                WHERE o.locality_type = 'H'
-            ),
-            both_lists AS (
-                SELECT cluster_id, common_name, COUNT(*) AS lists
-                FROM (SELECT * FROM cluster_species UNION ALL SELECT * FROM hotspot_species)
-                GROUP BY ALL
-            )
-            SELECT cluster_id, COUNT(*) FILTER (WHERE lists = 2) / COUNT(*) AS jaccard
-            FROM both_lists GROUP BY cluster_id
-        """).fetchall()
-    finally:
-        con.unregister("_pairs")
-        con.unregister("_members")
-    return pd.Series({cid: j for cid, j in rows}, dtype=np.float64)
-
-
 def drop_reason(row, config: SyntheticConfig) -> str | None:
     """Why a cluster isn't good enough to be a hotspot, or None if it is."""
     if row["n_observers"] < config.min_observers:
@@ -818,16 +771,11 @@ def drop_reason(row, config: SyntheticConfig) -> str | None:
 
 
 def decide(row, config: SyntheticConfig) -> str:
-    """keep | merge | discard, or drop_reason's answer, for one cluster."""
+    """keep | discard, or drop_reason's answer, for one cluster."""
     if reason := drop_reason(row, config):
         return reason
     near = not math.isnan(row["nearest_km"]) and row["nearest_km"] <= config.overlap_km
-    if not near or config.overlap_rule == "keep":
-        return "keep"
-    if config.overlap_rule == "discard":
-        return "discard"
-    jaccard = row["jaccard"]
-    return "merge" if not math.isnan(jaccard) and jaccard >= config.merge_min_jaccard else "keep"
+    return "discard" if near and config.overlap_rule == "discard" else "keep"
 
 
 # ---------------------------------------------------------------------------
@@ -977,12 +925,6 @@ def build_synthetic_hotspots(
         workers.close()
         con.execute(f"DROP TABLE personal; SET memory_limit = '{_share_of(memory_limit, 0.5)}'")
         clusters = nearest_hotspots(clusters, hotspots)
-        close = clusters[clusters["nearest_km"] <= config.jaccard_km]
-        pairs = close[["locality_id", "nearest_hotspot_id"]].astype("int64")
-        members = con.execute("SELECT * FROM cluster_members").fetchdf()
-        jaccard = species_jaccard(con, source_sql, pairs, members)
-        del members
-        clusters["jaccard"] = clusters["locality_id"].map(jaccard).astype(np.float64)
         clusters["action"] = [decide(row, config) for _, row in clusters.iterrows()]
 
         # Names, only for clusters that become synthetic hotspots.
@@ -1011,7 +953,6 @@ def build_synthetic_hotspots(
         scratch.unlink(missing_ok=True)
     counts = clusters["action"].value_counts().to_dict()
     log.info(f"  Synthetic hotspots: {counts.get('keep', 0):,} kept, "
-             f"{counts.get('merge', 0):,} merged into hotspots, "
              f"{counts.get('discard', 0):,} discarded near hotspots, "
              f"{counts.get('too_few_observers', 0):,} with too few observers, "
              f"{counts.get('mostly_one_observer', 0):,} mostly one observer, "
@@ -1037,11 +978,6 @@ MEMBER_MAPPING_SQL = """
             c.longitude AS target_longitude, true AS synthetic
         FROM cluster_members m JOIN _clusters c ON c.locality_id = m.cluster_id
         WHERE c.action = 'keep'
-        UNION ALL
-        SELECT m.member_locality_id, h.locality_id, h.locality, h.latitude, h.longitude, false
-        FROM cluster_members m JOIN _clusters c ON c.locality_id = m.cluster_id
-            JOIN hotspot_locs h ON h.locality_id = c.nearest_hotspot_id
-        WHERE c.action = 'merge'
         UNION ALL
         SELECT j.member_locality_id, h.locality_id, h.locality, h.latitude, h.longitude, false
         FROM joined_locations j JOIN hotspot_locs h ON h.locality_id = j.hotspot_id

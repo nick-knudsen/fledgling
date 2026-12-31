@@ -47,6 +47,8 @@ Entries from before 1.0.0 are grouped by date only.
   synthetic hotspots. `--home-checklists 0` turns that off.
 - Each country's pass counts species by number instead of by name, and puts the names back at the end. Vermont's pass
   went from about 32 s to 14 s; every table is unchanged.
+- Synthetic hotspots are no longer compared with nearby hotspots by species, and `--overlap-rule merge`, the only thing
+  that used it, is gone. `clusters.parquet` has no `jaccard` column.
 - Synthetic hotspot clustering measures straight-line instead of great-circle distances, which are the same at these
   scales. On the largest Costa Rican province that step takes 2.7 s of processor time instead of 18.4 s. Vermont's
   clusters are unchanged, row for row; near-ties can move a few locations elsewhere.
@@ -72,7 +74,7 @@ Entries from before 1.0.0 are grouped by date only.
   `/api/hotspot-details` take an optional `recent_years` (5 or 10), and return 422 for it on a database built before
   this.
 - Synthetic hotspots: a pipeline stage clusters personal-location checklists (HDBSCAN, per county) into hotspots with
-  their own counts, or merges them into a nearby hotspot, depending on `--overlap-rule`. `hotspots.synthetic` and the
+  their own counts; `--overlap-rule discard` drops those near a real hotspot. `hotspots.synthetic` and the
   API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.
 - `hotspot_checklists` keeps each hotspot checklist's date and effort for future insight histograms. Stationary
   checklists count as 0 km.
