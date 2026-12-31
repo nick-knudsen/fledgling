@@ -1983,7 +1983,7 @@ function escapeText(text) {
 }
 
 function routeStopMeta(h) {
-    const parts = [h.detour_minutes > 0 ? `Adds ${h.detour_minutes} min to the drive` : "On the way"];
+    const parts = [h.detour_minutes > 0 ? `+${h.detour_minutes} min driving` : "On the way"];
     if (h.by_ferry) parts.push("crosses a ferry");
     if (h.off_road_km != null) {
         parts.push(`${h.off_road_km} km from ${h.from_landing ? "ferry landing" : "nearest road"}`);
@@ -2579,18 +2579,8 @@ function showRecentSightings(localityId) {
     const shown = resultsMode === "explore" ? lastResultsData?.hotspots : itinerary;
     const h = shown?.find(h => h.locality_id === localityId);
     if (!card || !h) return;
-    card.querySelector(".recent-note").textContent = recentNote(h);
     const tbody = card.querySelector("tbody");
     tbody.innerHTML = speciesRows(h, h.target_species.slice(0, tbody.rows.length));
-}
-
-function recentNote(h) {
-    if (h.target_species.length === 0) return "";
-    if (h.recently_birded === false) return "No eBird checklists here in the last 30 days.";
-    if (h.recently_birded !== null) return "";
-    return loadingRecent.has(h.locality_id)
-        ? "Loading recent sightings from eBird..."
-        : "Couldn't load recent sightings from eBird.";
 }
 
 // Whether a species was reported in the last 30 days. A cross would be
@@ -2624,7 +2614,6 @@ function speciesRows(h, species) {
 function speciesTable(h) {
     const total = h.target_species.length;
     return `
-        <div class="recent-note">${recentNote(h)}</div>
         <table>
             <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
             <tbody>${speciesRows(h, h.target_species.slice(0, SPECIES_SHOWN))}</tbody>
