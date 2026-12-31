@@ -19,7 +19,10 @@ on `combined_new.duckdb` before the swap, or stop the app first if you point it 
 
 Complete checklists only, at every locality type (hotspots and personal locations), with:
 species, exotic code, region codes and names, locality id, name, type and position, date,
-observer, checklist and group ids, and protocol. An older split lacks some of these, and resuming from one stops with instructions to redo it.
+observer, checklist and group ids, and protocol. The largest countries (`LARGE_COUNTRIES`: US,
+Canada, Australia, Britain, India, Spain) are written by state (`country_code=US/state_code=US-VT/`),
+so processing them needs no second split by state; their big states are still split by county
+when they're over `--max-region-rows`. An older split lacks some of these, and resuming from one stops with instructions to redo it.
 
 ## Which checklists count
 

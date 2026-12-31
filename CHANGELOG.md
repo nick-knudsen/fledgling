@@ -27,6 +27,9 @@ Entries from before 1.0.0 are grouped by date only.
   window columns, instead of copying every sighting once per window first. It also reads only hotspot rows and the
   personal locations synthetic hotspots take in, instead of copying every observation. detection_counts is unchanged;
   on 15M generated rows the pass went from 41 s to 19 s.
+- The world split writes the largest countries (US, Canada, Australia, Britain, India, Spain) by state, so they no
+  longer get rewritten by state before processing. A run that stops partway through one of them resumes with its
+  remaining states.
 - The synthetic hotspot join in each region uses a hash join instead of a nested loop join, which took most of each county's time in the Vermont test run.
 - The run log calls processed pieces "pieces processed" and says the regions table lists every country and state.
 - The world split now keeps personal-location rows (with a `locality_type` column) and the hotspot tables drop them
