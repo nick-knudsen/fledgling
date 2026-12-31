@@ -66,7 +66,7 @@ naturalized species like House Sparrow stay, and provisional ones stay unless yo
 Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into synthetic hotspots:
 
 - One row per personal location (position, typed name, observers, checklists), clustered with
-  HDBSCAN on haversine distance, one county at a time, in a process pool (`--workers`).
+  HDBSCAN on straight-line distance, one county at a time, in a process pool (`--workers`).
 - Tiles are counties, not a grid: the observation pass works in county-sized pieces at the finest,
   and a hotspot must live in one piece. So there is no overlap or stitching; a spot right on a
   county line is split, and each side stands or falls on its own.
