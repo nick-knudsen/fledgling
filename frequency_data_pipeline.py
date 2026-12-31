@@ -371,10 +371,12 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     """)
 
     # Step 4: rolling 7-day detection counts, for all years and each recent
-    # window. Checklists and detections are counted once per hotspot, year and
-    # day (and species): a checklist has a single date, so these counts add up
-    # exactly to any span of years, and each window's daily count is a sum over
-    # the years it covers. Each daily count is then fanned out to the 7 target
+    # window. Each checklist is reduced to one row per hotspot and day of year
+    # (and species) with the latest year it has there; a window counts it on
+    # that day when that year is in the window. That is exactly a distinct count
+    # per window, also for a group checklist whose copies carry different years
+    # on the same day of year (eBird group 10815074: June 24, 2018 and 2023),
+    # which counts once. Each daily count is then fanned out to the 7 target
     # days whose window it falls in (wrapping across the year boundary) and
     # summed - linear in the input, unlike a self-join on a day range. Output is
     # limited to target days that had at least one checklist themselves (in that
@@ -384,10 +386,10 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     windows = [(w, *window_count_columns(w), 0 if w == ALL_YEARS else latest_year - w + 1)
                for w in (ALL_YEARS, *RECENT_WINDOWS)]
 
-    def by_window(value: str, prefix: str) -> str:
-        """`value` summed over each window's years, as {prefix}{suffix} columns."""
+    def by_window(prefix: str) -> str:
+        """Checklists counted in each window, as {prefix}{suffix} columns."""
         return ", ".join(
-            f"COALESCE(SUM({value}) FILTER (year >= {first}), 0) AS {prefix}{k[1:]}"
+            f"COUNT(*) FILTER (last_year >= {first}) AS {prefix}{k[1:]}"
             for _w, k, _n, first in windows)
 
     def rolled(prefix: str) -> str:
@@ -405,27 +407,26 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
         for _w, k, n, _f in windows)
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE region_counts AS
-    WITH yearly_checklists AS (
-        SELECT locality_id, YEAR(observation_date) AS year,
-            DAYOFYEAR(observation_date) AS doy, COUNT(DISTINCT checklist_id) AS c
+    WITH checklist_days AS (
+        SELECT locality_id, DAYOFYEAR(observation_date) AS doy, checklist_id,
+            MAX(YEAR(observation_date)) AS last_year
         FROM sightings_filtered
         GROUP BY ALL
     ),
-    yearly_detections AS (
-        SELECT locality_id, YEAR(observation_date) AS year,
-            DAYOFYEAR(observation_date) AS doy, common_name,
-            COUNT(DISTINCT checklist_id) AS d
+    detection_days AS (
+        SELECT locality_id, DAYOFYEAR(observation_date) AS doy, common_name, checklist_id,
+            MAX(YEAR(observation_date)) AS last_year
         FROM sightings_filtered
         GROUP BY ALL
     ),
     daily_checklists AS (
-        SELECT locality_id, doy, {by_window("c", "c")}
-        FROM yearly_checklists
+        SELECT locality_id, doy, {by_window("c")}
+        FROM checklist_days
         GROUP BY ALL
     ),
     daily_detections AS (
-        SELECT locality_id, doy, common_name, {by_window("d", "d")}
-        FROM yearly_detections
+        SELECT locality_id, doy, common_name, {by_window("d")}
+        FROM detection_days
         GROUP BY ALL
     ),
     offsets AS (
