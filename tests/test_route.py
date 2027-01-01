@@ -2,6 +2,7 @@
 
 import json
 import math
+import time
 from datetime import date
 from pathlib import Path
 
@@ -582,3 +583,54 @@ def test_route_detour_hotspots_end_to_end(monkeypatch, tmp_path, route_graph):
     between.prepare(201)
     back = between(202, 201)
     assert back is not None and back[0] == pytest.approx(SPUR + half, rel=1e-4)
+
+
+def test_planning_a_route_again_reuses_its_hotspots(monkeypatch, route_graph):
+    region = api.DriveRegion("Test", route_graph.graph_dir, ((43.0, 45.0, -74.0, -72.0),))
+    monkeypatch.setattr(api, "driving_region", lambda lat, lon: region)
+    monkeypatch.setattr(api, "_route_memory", api.RouteMemory())
+    monkeypatch.setattr(api, "_hotspot_positions", {"Test": (
+        route_graph, np.array([h[0] for h in HOTSPOTS]), _access(route_graph))})
+    first = api.route_detour_hotspots(COORDS[0], COORDS[4], 60)
+    assert first is not None and first.drive_between is not None
+    first.drive_between.set_nearby({201: [], 202: []})  # a plan that needed no drives between
+    first.drive_between.prepare(201)
+    assert first.drive_between(201, 202) is None
+
+    with monkeypatch.context() as m:
+        m.setattr(route_graph, "route_detours", lambda *a: pytest.fail("searched the roads"))
+        again = api.route_detour_hotspots(COORDS[0], COORDS[4], 60)
+    assert again is not None and again.hotspots == first.hotspots
+    # Another plan can ask about drives the first one didn't.
+    assert again.drive_between is not None
+    again.drive_between.set_nearby({201: [202], 202: [201]})
+    found = again.drive_between(201, 202)
+    assert found is not None
+    with monkeypatch.context() as m:
+        m.setattr(route_graph, "hotspot_times", lambda *a: pytest.fail("searched the roads"))
+        third = api.route_detour_hotspots(COORDS[0], COORDS[4], 60)
+        assert third is not None and third.drive_between is not None
+        third.drive_between.set_nearby({201: [202], 202: [201]})
+        assert third.drive_between(201, 202) == found
+
+    searched = []
+    monkeypatch.setattr(route_graph, "route_detours", lambda *a: searched.append(a))
+    api.route_detour_hotspots(COORDS[0], COORDS[4], 90)
+    assert len(searched) == 1  # a different extra time is a different search
+
+
+def test_remembered_routes_are_deleted():
+    memory = api.RouteMemory(seconds=0.05)
+    memory.put(("a",), _found(h1=(0.0, 0.0)))
+    deadline = time.monotonic() + 5
+    while memory._routes and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not memory._routes  # gone without anyone asking for it
+
+    memory = api.RouteMemory(max_hotspots=3)
+    two = _found(h1=(0.0, 0.0), h2=(0.0, 0.0))
+    memory.put(("a",), two)
+    memory.put(("b",), two)
+    assert set(memory._routes) == {("b",)}
+    memory.put(("c",), _found(h1=(0.0, 0.0), h2=(0.0, 0.0), h3=(0.0, 0.0), h4=(0.0, 0.0)))
+    assert set(memory._routes) == {("b",)}  # too big to keep
