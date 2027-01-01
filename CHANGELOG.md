@@ -15,6 +15,9 @@ Entries from before 1.0.0 are grouped by date only.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
   folding it while the search runs.
 
+### Internal
+- `run.sh` reads the eBird API key from `secrets.toml` when `EBIRD_API_KEY` isn't set, so recent sightings load locally.
+
 ## 1.4.2 - 2026-12-30
 
 ### Added

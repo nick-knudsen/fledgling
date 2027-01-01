@@ -20,9 +20,22 @@ if [ -f .env ]; then
   set +a
 fi
 
+# Otherwise use the key in secrets.toml, the file fetch_taxonomy.py reads. It's gitignored,
+# so a git worktree doesn't have its own copy: look in the main checkout too.
+if [ -z "${EBIRD_API_KEY:-}" ]; then
+  main_checkout="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)/.."
+  for secrets in secrets.toml "$main_checkout/secrets.toml"; do
+    if [ -f "$secrets" ]; then
+      EBIRD_API_KEY="$(sed -nE "s/^[[:space:]]*api_key[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "$secrets" | head -n 1)"
+      export EBIRD_API_KEY
+      break
+    fi
+  done
+fi
+
 # api.py won't start without this variable, so fall back to a placeholder.
 if [ -z "${EBIRD_API_KEY:-}" ]; then
-  echo "Warning: EBIRD_API_KEY is not set, so recent eBird sightings won't load." >&2
+  echo "Warning: no eBird API key in EBIRD_API_KEY, .env or secrets.toml, so recent eBird sightings won't load." >&2
   export EBIRD_API_KEY=not-set
 fi
 

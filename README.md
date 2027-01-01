@@ -135,13 +135,18 @@ works normally. Set `DRIVE_GRAPH_DIR` to load a graph from somewhere other than
 
 ### Secrets
 
-- `fetch_taxonomy.py` reads an eBird API key from a gitignored `secrets.toml`:
-  ```toml
-  [ebird]
-  api_key = "..."
-  ```
-- The running app reads its eBird API key from the `EBIRD_API_KEY` environment variable
-  instead (see `docker-compose.yml`).
+The app needs an eBird API key to load recent sightings, and `fetch_taxonomy.py` needs one to fetch
+the taxonomy. Locally, put it in a gitignored `secrets.toml`, which both `run.sh` and
+`fetch_taxonomy.py` read:
+
+```toml
+[ebird]
+api_key = "..."
+```
+
+In a git worktree, `run.sh` falls back to the main checkout's `secrets.toml`. An `EBIRD_API_KEY`
+environment variable takes precedence, and `run.sh` also reads one from `.env`. In Docker the app only
+uses the environment variable (see `docker-compose.yml`).
 
 ## Testing & linting
 
