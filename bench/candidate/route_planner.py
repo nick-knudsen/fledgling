@@ -1,0 +1,525 @@
+"""Birding along a route: the best stops, and how long to stay at each, within an extra-time budget.
+
+The drive-time side (each hotspot's drive from the origin and on to the
+destination) is ``DriveTimeGraph.route_detours``; this module picks the stops.
+It reuses the hotspot optimizer's candidates (``load_probability_matrix``) and
+its marginal-gain scoring: a species already missed with probability m adds
+p * m.
+
+What a plan costs, out of a total extra-time budget B (decisions of Dec 31):
+
+- Driving: the real extra drive of the stops in driving order. A stop is
+  priced by its insertion cost against the plan as it stands - the drive in
+  and out of it, minus the leg it replaces - so a second stop near the first
+  costs only the hop between them. Drive times between hotspots are only
+  looked up for hotspots within ``PAIR_RADIUS_M`` of each other; stops further
+  apart count as separate trips off the route.
+- A flat ``STOP_OVERHEAD_SECONDS`` per stop for parking and gear.
+- The time spent birding. Stays aren't fixed: detection odds grow with time,
+  fastest at first, so a hotspot whose checklists find a species with
+  probability p finds it in t minutes with 1 - (1 - p) ** effort(t), where
+  effort(t) = (t / 60) ** 0.525 (``REFERENCE_MINUTES``, ``EFFORT_EXPONENT``).
+  The optimizer hands out stay time in ``STAY_CHUNK_MINUTES`` chunks to
+  whichever stop gains most.
+
+How stops are picked:
+
+1. Greedy, by expected new targets per minute of the budget, over three kinds
+   of step: a new stop (with whichever first stay is best per minute), a pair
+   of hotspots near each other as one step (neither may be worth it alone),
+   and another chunk of time at a stop already in the plan.
+2. Big stops: per-minute greedy undervalues one far detour that's worth it,
+   so the hotspots with the most expected targets among those costing over
+   B/3 are also tried as seeds, alone and in pairs, with the rest filled
+   greedily.
+3. The plan with the most expected targets wins.
+
+``max_stops`` caps the number of stops as a backup. Stops the user pinned are
+kept, at the stay they set if they set one; stops they removed are left out.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from itertools import combinations
+from typing import Protocol
+
+import duckdb
+import numpy as np
+
+from hotspot_optimizer import (
+    DEFAULT_CONFIDENCE,
+    SpeciesProb,
+    date_range_to_days_of_year,
+    load_probability_matrix,
+)
+
+# Parking, getting gear out and back in: added to every stop.
+STOP_OVERHEAD_SECONDS = 5 * 60.0
+# Stay time is handed out in chunks of this many minutes.
+STAY_CHUNK_MINUTES = 10
+# First stays tried for a new stop (multiples of the chunk).
+NEW_STOP_STAYS = (10, 20, 30, 40, 60, 90, 120)
+MAX_STAY_MINUTES = 180
+SHORTEST_STOP_SECONDS = STOP_OVERHEAD_SECONDS + STAY_CHUNK_MINUTES * 60.0
+# A hotspot's probabilities come from its checklists; they're taken as what an
+# hour there finds, until the database keeps checklist durations.
+REFERENCE_MINUTES = 60.0
+# How finding birds slows during a visit: 1 would make every minute as good as
+# the first. 0.525 fits species against checklist length best on complete
+# checklists from 5,431 hotspots around the world (2015 on). Curves per region,
+# family or species fit a little better but hardly change the recommended stops.
+EFFORT_EXPONENT = 0.525
+# Hotspots this close (straight line) are priced by the drive between them.
+PAIR_RADIUS_M = 12_000.0
+# The best hotspots by expected targets that may be paired up as one step.
+MAX_PAIR_HOTSPOTS = 20
+# Candidates kept, by expected targets per minute (and a third as many by
+# expected targets alone).
+MAX_CANDIDATES = 300
+# How many of the expensive hotspots (over a third of the budget) are tried as
+# seeds alone, and how many of those in pairs.
+MAX_BIG_SEEDS = 20
+MAX_BIG_PAIR_SEEDS = 8
+# Alternatives returned for swapping in.
+NUM_ALTERNATIVES = 20
+
+class DriveBetween(Protocol):
+    """Drive times between nearby hotspots, by locality_id."""
+
+    def __call__(self, a: int, b: int) -> tuple[float, bool] | None:
+        """(seconds, crosses a ferry) from a to b; None if unknown (beyond the
+        search, or no road)."""
+
+    def prepare(self, lid: int) -> None:
+        """A hotspot about to be asked about often, from and to (optional)."""
+
+    def set_nearby(self, nearby: dict[int, list[int]]) -> None:
+        """Each hotspot's others it can be asked about with (optional)."""
+
+
+@dataclass(frozen=True)
+class RouteCandidate:
+    """A hotspot near the route, from ``DriveTimeGraph.route_detours``."""
+
+    from_origin_seconds: float
+    to_destination_seconds: float
+    by_ferry: bool = False  # the drive in or out crosses a ferry (one the direct drive doesn't)
+
+
+@dataclass
+class RouteStop:
+    locality: str
+    locality_id: int
+    latitude: float
+    longitude: float
+    county: str
+    state: str
+    stay_minutes: int  # suggested (or the user's) time birding there
+    # Time this stop takes from the budget: extra drive against the stops
+    # around it, the stop overhead and the stay. For a stop in the plan, what
+    # dropping it would give back; for an alternative, what adding it costs.
+    added_seconds: float
+    drive_seconds: float  # the drive part of added_seconds
+    from_origin_seconds: float  # drive from the origin to here, for ordering stops
+    # For a stop in the plan: expected targets lost by dropping it. For an
+    # alternative: expected targets added by adding it to the plan.
+    added_expected: float
+    target_species: list[SpeciesProb]  # chances at this stay
+    by_ferry: bool = False
+    pinned: bool = False
+    stay_fixed: bool = False  # the user set the stay
+    fits: bool = True  # alternative: fits in the time left over
+
+
+@dataclass
+class RoutePlan:
+    stops: list[RouteStop]  # in driving order
+    total_expected: float
+    used_seconds: float  # drive + overheads + stays
+    drive_seconds: float  # extra drive for every stop together
+    budget_seconds: float
+    num_candidate_hotspots: int
+    num_potential_lifers: int
+    species_combined_probs: list[SpeciesProb]
+    alternatives: list[RouteStop]  # best hotspots not in the plan, by added_expected
+    ferry_on_route: bool = False  # the direct drive or any stop crosses a ferry
+
+
+def _expected(miss_prob: np.ndarray) -> float:
+    return float((1.0 - miss_prob).sum())
+
+
+@dataclass
+class _Plan:
+    stops: list[int] = field(default_factory=list)  # rows, in driving order
+    stay: dict[int, int] = field(default_factory=dict)  # row -> minutes
+    fixed: set[int] = field(default_factory=set)  # stays the user set
+
+    def copy(self) -> "_Plan":
+        return _Plan(list(self.stops), dict(self.stay), set(self.fixed))
+
+
+def _haversine_vec(lat: float, lon: float, lats: np.ndarray, lons: np.ndarray) -> np.ndarray:
+    p1, p2 = np.radians(lat), np.radians(lats)
+    a = (np.sin((p2 - p1) / 2) ** 2
+         + np.cos(p1) * np.cos(p2) * np.sin(np.radians(lons - lon) / 2) ** 2)
+    return 2 * 6_371_000.0 * np.arcsin(np.sqrt(np.minimum(a, 1.0)))
+
+
+def effort(minutes):
+    """Birding time (a number or array of minutes) as a share of what
+    ``REFERENCE_MINUTES`` is worth."""
+    return (np.asarray(minutes, np.float64) / REFERENCE_MINUTES) ** EFFORT_EXPONENT
+
+
+class StopFitter:
+    """Stops and stays for one route; see the module docstring.
+
+    Rows index the candidates' arrays. ``rates`` is -ln(1 - p) per
+    ``REFERENCE_MINUTES``, so missing a species for t minutes is
+    exp(-rate * effort(t)). ``between(a, b)`` is the drive from
+    row a to row b, or None; it's only asked about nearby rows. ``prepare(r)``
+    is called for rows about to be asked about often (stops, paired hotspots).
+    """
+
+    def __init__(self, rates: np.ndarray, out_s: np.ndarray, back_s: np.ndarray,
+                 direct: float, lat: np.ndarray, lon: np.ndarray,
+                 between: Callable[[int, int], float | None] | None,
+                 budget: float, max_stops: int,
+                 prepare: Callable[[int], None] | None = None):
+        self.rates, self.out, self.back, self.direct = rates, out_s, back_s, direct
+        self.between = between or (lambda a, b: None)
+        self.prepare = prepare or (lambda r: None)
+        self.budget, self.max_stops = budget, max_stops
+        self.progress = out_s - back_s  # along the route: stops are kept in this order
+        self.detour = np.maximum(out_s + back_s - direct, 0.0)
+        self.levels = np.array(NEW_STOP_STAYS, np.float64)
+        # Miss factor per (first stay, hotspot, species).
+        self.miss_at = np.exp(-rates[None, :, :] * effort(self.levels)[:, None, None])
+        self.near = [
+            {int(j) for j in np.flatnonzero(_haversine_vec(lat[i], lon[i], lat, lon)
+                                            <= PAIR_RADIUS_M) if j != i}
+            for i in range(len(out_s))
+        ]
+
+    # --- drive cost -------------------------------------------------------------
+
+    def _link(self, a: int | None, b: int | None) -> float:
+        """The drive from stop a to stop b (None: the origin / destination), as
+        counted in the plan's total: out(first) + links + back(last) - direct."""
+        if a is None:
+            return self.direct if b is None else float(self.out[b])
+        if b is None:
+            return float(self.back[a])
+        apart = float(self.back[a] + self.out[b] - self.direct)  # separate trips off the route
+        t = self.between(a, b) if b in self.near[a] else None
+        return max(0.0, apart if t is None else min(t, apart))
+
+    def drive(self, stops: list[int]) -> float:
+        """Extra drive for stops in driving order."""
+        total, prev = 0.0, None
+        for x in stops:
+            total += self._link(prev, x)
+            prev = x
+        return max(0.0, total + self._link(prev, None) - self.direct)
+
+    def insert(self, stops: list[int], new: list[int]) -> list[int]:
+        return sorted(stops + new, key=lambda r: self.progress[r])
+
+    def insertion_costs(self, stops: list[int]) -> np.ndarray:
+        """Extra drive for adding each hotspot to ``stops`` (inf for stops)."""
+        costs = self.detour.copy()  # exact unless it's near a stop
+        if stops:
+            # Going in between two stops priced by the drive between them
+            # breaks that link: charge what it saved.
+            saved = [0.0]
+            for a, b in zip(stops, stops[1:], strict=False):
+                apart = float(self.back[a] + self.out[b] - self.direct)
+                saved.append(max(0.0, apart - self._link(a, b)))
+            saved.append(0.0)
+            pos = np.searchsorted(self.progress[stops], self.progress)
+            costs += np.array(saved)[pos]
+            for s in stops:
+                if self.near[s]:
+                    self.prepare(s)
+            base = self.drive(stops)
+            for h in set().union(*(self.near[s] for s in stops)) - set(stops):
+                costs[h] = self.drive(self.insert(stops, [h])) - base
+            costs[stops] = np.inf
+        return np.maximum(costs, 0.0)
+
+    # --- the greedy fill ----------------------------------------------------------
+
+    def miss(self, plan: _Plan) -> np.ndarray:
+        if not plan.stops:
+            return np.ones(self.rates.shape[1])
+        stays = np.array([plan.stay[r] for r in plan.stops], np.float64)
+        return np.exp(-(self.rates[plan.stops] * effort(stays)[:, None]).sum(0))
+
+    def used(self, plan: _Plan) -> float:
+        return (self.drive(plan.stops) + STOP_OVERHEAD_SECONDS * len(plan.stops)
+                + 60.0 * sum(plan.stay.values()))
+
+    def fill(self, plan: _Plan, available: np.ndarray, pairs: list[tuple[int, int]]) -> _Plan:
+        """Add the best step per minute until nothing more fits or helps."""
+        plan = plan.copy()
+        avail = available.copy()
+        avail[plan.stops] = False
+        stays = self.levels * 60.0
+        chunk_s = STAY_CHUNK_MINUTES * 60.0
+        while True:
+            m = self.miss(plan)
+            left = self.budget - self.used(plan)
+            # The best step so far: (rows, first stay level), level -1 for
+            # another chunk at a stop already in the plan.
+            best_score, best_level = 0.0, -1
+            best_rows: tuple[int, ...] = ()
+            if chunk_s <= left:  # another chunk at a stop
+                for r in plan.stops:
+                    if r in plan.fixed or plan.stay[r] + STAY_CHUNK_MINUTES > MAX_STAY_MINUTES:
+                        continue
+                    # Worth less the longer the stay already is.
+                    extra = effort(plan.stay[r] + STAY_CHUNK_MINUTES) - effort(plan.stay[r])
+                    chunk_score = float(m @ (1.0 - np.exp(-self.rates[r] * extra))) / chunk_s
+                    if chunk_score > best_score:
+                        best_score, best_rows, best_level = chunk_score, (r,), -1
+            slots = self.max_stops - len(plan.stops)
+            if slots >= 1 and avail.any():  # a new stop
+                gains = m.sum() - self.miss_at @ m  # (first stay, hotspot)
+                cost = ((self.insertion_costs(plan.stops) + STOP_OVERHEAD_SECONDS)[None, :]
+                        + stays[:, None])
+                scores = np.where(avail[None, :] & (cost <= left), gains / cost, -1.0)
+                li, h = np.unravel_index(int(np.argmax(scores)), scores.shape)
+                if scores[li, h] > best_score:
+                    best_score, best_rows, best_level = float(scores[li, h]), (int(h),), int(li)
+            if slots >= 2:  # two nearby hotspots as one step
+                base = self.drive(plan.stops)
+                for a, b in pairs:
+                    if not (avail[a] and avail[b]):
+                        continue
+                    drive = self.drive(self.insert(plan.stops, [a, b])) - base
+                    pair_cost = drive + 2 * STOP_OVERHEAD_SECONDS + 2 * stays
+                    pair_gain = m.sum() - (self.miss_at[:, a] * self.miss_at[:, b]) @ m
+                    pair_scores = np.where(pair_cost <= left, pair_gain / pair_cost, -1.0)
+                    li2 = int(np.argmax(pair_scores))
+                    if pair_scores[li2] > best_score:
+                        best_score, best_rows, best_level = float(pair_scores[li2]), (a, b), li2
+            if not best_rows or best_score <= 1e-12:
+                return plan
+            if best_level < 0:
+                plan.stay[best_rows[0]] += STAY_CHUNK_MINUTES
+            else:
+                plan.stops = self.insert(plan.stops, list(best_rows))
+                for r in best_rows:
+                    plan.stay[r] = int(NEW_STOP_STAYS[best_level])
+                    avail[r] = False
+
+    def best_first_stay(self, plan: _Plan, h: int) -> tuple[int, float, float]:
+        """(stay minutes, expected gain, budget seconds) of adding ``h``, best per minute."""
+        m = self.miss(plan)
+        drive = self.drive(self.insert(plan.stops, [h])) - self.drive(plan.stops)
+        gains = m.sum() - self.miss_at[:, h] @ m
+        costs = drive + STOP_OVERHEAD_SECONDS + self.levels * 60.0
+        li = int(np.argmax(gains / costs))
+        return int(NEW_STOP_STAYS[li]), float(gains[li]), float(costs[li])
+
+    def fit(self, pinned: list[tuple[int, int | None]]) -> _Plan:
+        """The best plan around the pinned stops: (row, stay or None to choose)."""
+        start = _Plan()
+        for r, stay in pinned:
+            start.stops = self.insert(start.stops, [r])
+            start.stay[r] = STAY_CHUNK_MINUTES if stay is None else int(stay)
+            if stay is not None:
+                start.fixed.add(r)
+        available = np.ones(len(self.out), bool)
+        available[start.stops] = False
+
+        m0 = self.miss(start)
+        solo = (1.0 - self.miss_at[-1]) @ m0  # at the longest first stay
+        tops = [int(i) for i in np.argsort(-solo, kind="stable")[:MAX_PAIR_HOTSPOTS]
+                if available[i] and solo[i] > 0]
+        top_set = set(tops)
+        pairs = sorted({(a, b) if self.progress[a] <= self.progress[b] else (b, a)
+                        for a in tops for b in self.near[a] if b in top_set})
+        for r in {r for pair in pairs for r in pair}:
+            self.prepare(r)
+
+        best = self.fill(start, available, pairs)
+        best_exp = _expected(self.miss(best))
+        first = self.detour + SHORTEST_STOP_SECONDS
+        big = np.flatnonzero(available & (first > self.budget / 3)
+                             & (first <= self.budget - self.used(start)))
+        big_list = [int(i) for i in big[np.argsort(-solo[big], kind="stable")[:MAX_BIG_SEEDS]]]
+        seeds: list[tuple[int, ...]] = [(i,) for i in big_list]
+        if self.max_stops - len(start.stops) >= 2:
+            seeds += list(combinations(big_list[:MAX_BIG_PAIR_SEEDS], 2))
+        if self.max_stops - len(start.stops) < 1:
+            seeds = []
+        for seed in seeds:
+            plan = start.copy()
+            plan.stops = self.insert(plan.stops, list(seed))
+            for r in seed:
+                plan.stay[r] = STAY_CHUNK_MINUTES
+            if self.used(plan) > self.budget:
+                continue
+            plan = self.fill(plan, available, pairs)
+            e = _expected(self.miss(plan))
+            if e > best_exp + 1e-9:
+                best, best_exp = plan, e
+        return best
+
+
+def _species(probs: np.ndarray, species_list: list[str]) -> list[SpeciesProb]:
+    out = [SpeciesProb(name, float(p)) for name, p in zip(species_list, probs, strict=True)
+           if p >= 0.001]
+    out.sort(key=lambda x: x.probability, reverse=True)
+    return out
+
+
+def _keep_candidates(prob_matrix: np.ndarray, detour: np.ndarray, keep: set[int]) -> np.ndarray:
+    """Rows worth planning with: the best by expected targets per minute (an
+    hour's stay) and by expected targets, plus any the user pinned."""
+    solo = prob_matrix.sum(1)
+    per_min = solo / (detour + STOP_OVERHEAD_SECONDS + 3600.0)
+    rows = set(np.argsort(-per_min, kind="stable")[:MAX_CANDIDATES].tolist())
+    rows |= set(np.argsort(-solo, kind="stable")[:MAX_CANDIDATES // 3].tolist())
+    rows = {int(r) for r in rows if solo[r] > 0} | keep
+    return np.array(sorted(rows), np.int64)
+
+
+def plan_route(
+    db: duckdb.DuckDBPyConnection,
+    life_list_names: list[str],
+    start_date: date,
+    end_date: date,
+    candidates: dict[int, RouteCandidate],
+    direct_seconds: float,
+    budget_seconds: float,
+    max_stops: int,
+    pinned: dict[int, int | None] | None = None,
+    drive_between: DriveBetween | None = None,
+    target_species: list[str] | None = None,
+    confidence: int = DEFAULT_CONFIDENCE,
+    direct_by_ferry: bool = False,
+) -> RoutePlan:
+    """Plan stops for a drive.
+
+    ``candidates`` maps each hotspot near the route to its drive times (leave
+    out hotspots the user removed). ``pinned`` maps stops to keep to the stay
+    the user set, or None to let the optimizer pick it. ``drive_between``
+    gives drive times between nearby hotspots; without it, stops are priced
+    as separate trips off the route. Pinned hotspots that aren't candidates,
+    or have no expected targets, are left out.
+    """
+    pinned = pinned or {}
+    days_of_year = date_range_to_days_of_year(start_date, end_date)
+    hotspot_info, prob_matrix, species_list = load_probability_matrix(
+        db, days_of_year, life_list_names, locality_ids=list(candidates),
+        target_species=target_species, confidence=confidence,
+    )
+    if prob_matrix.size == 0:
+        return RoutePlan([], 0.0, 0.0, 0.0, budget_seconds, 0, 0, [], [],
+                         ferry_on_route=direct_by_ferry)
+
+    all_ids = hotspot_info["locality_id"].to_numpy(dtype=np.int64)
+    out_all = np.array([candidates[int(i)].from_origin_seconds for i in all_ids])
+    back_all = np.array([candidates[int(i)].to_destination_seconds for i in all_ids])
+    rows = _keep_candidates(prob_matrix, np.maximum(out_all + back_all - direct_seconds, 0.0),
+                            {r for r, i in enumerate(all_ids) if int(i) in pinned})
+    info = hotspot_info.iloc[rows].reset_index(drop=True)
+    ids = all_ids[rows]
+    rates = -np.log1p(-np.clip(prob_matrix[rows], 0.0, 0.999))
+
+    ferry_legs: set[tuple[int, int]] = set()
+    cache: dict[tuple[int, int], float | None] = {}
+
+    def prepare(r: int) -> None:
+        if drive_between is not None and hasattr(drive_between, "prepare"):
+            drive_between.prepare(int(ids[r]))
+
+    def between(a: int, b: int) -> float | None:
+        if (a, b) not in cache:
+            got = drive_between(int(ids[a]), int(ids[b])) if drive_between else None
+            cache[(a, b)] = None if got is None else got[0]
+            if got is not None and got[1]:
+                ferry_legs.add((a, b))
+        return cache[(a, b)]
+
+    fitter = StopFitter(rates, out_all[rows], back_all[rows], direct_seconds,
+                        info["latitude"].to_numpy(np.float64),
+                        info["longitude"].to_numpy(np.float64),
+                        between, budget_seconds, max_stops, prepare)
+    if drive_between is not None and hasattr(drive_between, "set_nearby"):
+        drive_between.set_nearby({int(ids[r]): [int(ids[j]) for j in sorted(near)]
+                                  for r, near in enumerate(fitter.near)})
+    row_of = {int(i): r for r, i in enumerate(ids)}
+    plan = fitter.fit([(row_of[i], stay) for i, stay in pinned.items() if i in row_of])
+
+    miss = fitter.miss(plan)
+    drive = fitter.drive(plan.stops)
+    used = fitter.used(plan)
+
+    def crosses_ferry(r: int, stops: list[int]) -> bool:
+        if candidates[int(ids[r])].by_ferry:
+            return True
+        i = stops.index(r)
+        legs = {(stops[i - 1], r)} if i > 0 else set()
+        if i < len(stops) - 1:
+            legs.add((r, stops[i + 1]))
+        return bool(legs & ferry_legs)
+
+    def stop(r: int, stay: int, added: float, seconds: float, drive_s: float,
+             stops_with: list[int], fits: bool = True) -> RouteStop:
+        row = info.iloc[r]
+        lid = int(ids[r])
+        probs = 1.0 - np.exp(-rates[r] * effort(stay))
+        return RouteStop(
+            locality=row["locality"], locality_id=lid,
+            latitude=float(row["latitude"]), longitude=float(row["longitude"]),
+            county=row["county"], state=row["state"], stay_minutes=stay,
+            added_seconds=seconds, drive_seconds=drive_s,
+            from_origin_seconds=candidates[lid].from_origin_seconds,
+            added_expected=added, target_species=_species(probs, species_list),
+            by_ferry=crosses_ferry(r, stops_with), pinned=lid in pinned,
+            stay_fixed=r in plan.fixed, fits=fits,
+        )
+
+    # Each stop's worth is what dropping it would lose, and its time what
+    # dropping it would give back, with the other stops as they are. So the
+    # stops' numbers don't add up to the plan's totals.
+    stops = []
+    for r in plan.stops:
+        others = _Plan([x for x in plan.stops if x != r],
+                       {x: s for x, s in plan.stay.items() if x != r})
+        drive_s = drive - fitter.drive(others.stops)
+        stops.append(stop(r, plan.stay[r], _expected(miss) - _expected(fitter.miss(others)),
+                          drive_s + STOP_OVERHEAD_SECONDS + 60.0 * plan.stay[r], drive_s,
+                          plan.stops))
+
+    alternatives = []
+    gains = (1.0 - fitter.miss_at[-1]) @ miss
+    gains[plan.stops] = -1.0
+    for r in [int(r) for r in np.argsort(-gains, kind="stable")[:NUM_ALTERNATIVES]
+              if gains[r] > 0]:
+        stay, gain, seconds = fitter.best_first_stay(plan, r)
+        with_it = fitter.insert(plan.stops, [r])
+        alternatives.append(stop(
+            r, stay, gain, seconds, fitter.drive(with_it) - drive, with_it,
+            fits=used + seconds <= budget_seconds and len(plan.stops) < max_stops,
+        ))
+    alternatives.sort(key=lambda s: -s.added_expected)
+
+    combined = _species(1.0 - miss, species_list)
+    return RoutePlan(
+        stops=stops,
+        total_expected=_expected(miss),
+        used_seconds=used,
+        drive_seconds=drive,
+        budget_seconds=budget_seconds,
+        num_candidate_hotspots=len(hotspot_info),
+        num_potential_lifers=len(combined),
+        species_combined_probs=combined,
+        alternatives=alternatives,
+        ferry_on_route=direct_by_ferry or any(s.by_ferry for s in stops),
+    )
