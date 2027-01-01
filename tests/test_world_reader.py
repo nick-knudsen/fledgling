@@ -3,6 +3,8 @@ never lets a damaged file pass for a whole one."""
 
 import gzip
 import random
+import sys
+import tarfile
 import threading
 
 import duckdb
@@ -12,7 +14,7 @@ pytest.importorskip("isal")
 
 import ebird_pipeline as ep  # noqa: E402
 import frequency_data_pipeline as fdp  # noqa: E402
-from world_reader import trimmed_columns  # noqa: E402
+from world_reader import gz_file, gz_in_tar, trimmed_columns  # noqa: E402
 
 COLUMNS = ["GLOBAL UNIQUE IDENTIFIER", *fdp.EBD_COLUMNS, "SPECIES COMMENTS", ""]
 
@@ -106,5 +108,66 @@ def test_leaving_early_ends_the_threads(tmp_path, text, query):
 def test_missing_column(tmp_path):
     path = tmp_path / "ebd.txt.gz"
     path.write_bytes(gzip.compress(b"A\tB\n1\t2\n"))
-    with pytest.raises(ValueError, match="no C column"), trimmed_columns(path, {"C": False}):
+    with (pytest.raises(ValueError, match="no C column"),
+          trimmed_columns(gz_file(path), {"C": False})):
         pass
+
+
+NAME = "ebd_relOct-2026"
+
+
+def _tar(folder, text):
+    """A tar like eBird's: the observations file between others."""
+    files = {"terms_of_use.txt": b"terms", f"{NAME}.txt.gz": gzip.compress(text),
+             f"{NAME}_sampling.txt.gz": gzip.compress(b"A\tB\n")}
+    for name, data in files.items():
+        (folder / name).write_bytes(data)
+    with tarfile.open(folder / f"{NAME}.tar", "w") as tar:
+        for name in files:
+            tar.add(folder / name, f"{NAME}/{name}")
+            (folder / name).unlink()
+    return folder / f"{NAME}.tar"
+
+
+def test_reads_inside_a_tar(tmp_path, text):
+    plain = tmp_path / "ebd.txt.gz"
+    plain.write_bytes(gzip.compress(text))
+    archive = _tar(tmp_path, text)
+    gz = gz_in_tar(archive, f"{NAME}.txt.gz")
+    assert gz is not None and ep.observation_file_problem(gz) is None
+    assert "sampling event file" not in ep.observation_file_problem(
+        gz_in_tar(archive, f"{NAME}_sampling.txt.gz"))
+    assert gz_in_tar(archive, "other.txt.gz") is None
+    with fdp.open_ebd(gz) as sql:
+        assert _rows(sql) == _rows(fdp.ebd_source_sql(plain))
+
+
+def test_cut_off_tar(tmp_path, text):
+    archive = _tar(tmp_path, text)
+    data = archive.read_bytes()
+    archive.write_bytes(data[:len(data) // 2])
+    with pytest.raises(tarfile.ReadError):
+        gz_in_tar(archive, f"{NAME}.txt.gz")
+
+
+@pytest.mark.parametrize("has_isal", [True, False])
+def test_build_from_a_tar(tmp_path, text, monkeypatch, has_isal):
+    """The split is made without extracting the tar, or by extracting it if need be."""
+    for name, value in list(vars(ep).items()):  # set_data_dir changes them; put them back
+        if name.isupper():
+            monkeypatch.setattr(ep, name, value)
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    archive = _tar(raw, text)
+    if not has_isal:
+        monkeypatch.setitem(sys.modules, "world_reader", None)
+    monkeypatch.setattr(sys, "argv", [
+        "ebird_pipeline.py", "--release", "relOct-2026", "--data-dir", str(tmp_path),
+        "--dry-run", "--no-synthetic"])
+    ep.main()
+    assert archive.exists() == has_isal
+    assert (raw / f"{NAME}.txt.gz").exists() != has_isal
+    rows = duckdb.execute(f"SELECT count(*) FROM read_parquet('{raw}/split/**/*.parquet')")
+    plain = tmp_path / "ebd.txt.gz"
+    plain.write_bytes(gzip.compress(text))
+    assert rows.fetchone() == (len(_rows(fdp.ebd_source_sql(plain))),)
