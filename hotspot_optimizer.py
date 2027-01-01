@@ -262,8 +262,9 @@ def load_candidates(
     best_excluded = np.ma.filled(got["best_excluded_gain"][:1].astype(np.float64), np.nan)[0]
     best_excluded_gain = None if np.isnan(best_excluded) else float(best_excluded)
 
-    hotspot_idx, row_codes = np.unique(np.asarray(got["hotspot_idx"]), return_inverse=True)
-    species_idx, col_codes = np.unique(np.asarray(got["species_idx"]), return_inverse=True)
+    got_hotspots, got_species = np.asarray(got["hotspot_idx"]), np.asarray(got["species_idx"])
+    hotspot_idx = np.flatnonzero(np.bincount(got_hotspots))
+    species_idx = np.flatnonzero(np.bincount(got_species))
     hotspot_info = con.execute(
         "SELECT hotspot_idx, locality_id, locality, latitude, longitude, county, state "
         "FROM hotspots WHERE hotspot_idx IN (SELECT unnest(?::BIGINT[])) ORDER BY locality_id",
@@ -276,12 +277,12 @@ def load_candidates(
     species_list = [name for name, _ in species]
 
     # Dense (hotspot x species) matrix, rows by locality_id and columns by name.
-    row_of = np.empty(len(hotspot_idx), np.int64)
-    row_of[np.searchsorted(hotspot_idx, hotspot_info.pop("hotspot_idx"))] = np.arange(len(row_of))
-    col_of = np.empty(len(species_idx), np.int64)
-    col_of[np.searchsorted(species_idx, [i for _, i in species])] = np.arange(len(col_of))
-    prob_matrix = np.zeros((len(row_of), len(col_of)), dtype=np.float64)
-    prob_matrix[row_of[row_codes], col_of[col_codes]] = got["detection_prob"]
+    row_of = np.zeros(int(hotspot_idx[-1]) + 1, np.int64)
+    row_of[hotspot_info.pop("hotspot_idx").to_numpy()] = np.arange(len(hotspot_idx))
+    col_of = np.zeros(int(species_idx[-1]) + 1, np.int64)
+    col_of[[i for _, i in species]] = np.arange(len(species))
+    prob_matrix = np.zeros((len(hotspot_idx), len(species)), dtype=np.float64)
+    prob_matrix[row_of[got_hotspots], col_of[got_species]] = got["detection_prob"]
 
     return Candidates(hotspot_info, prob_matrix, species_list, num_qualifying, best_excluded_gain)
 

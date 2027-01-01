@@ -7,7 +7,9 @@ import os
 import re
 import threading
 import tomllib
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -22,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import route_planner
-from drive_time import DriveTimeGraph, HotspotAccess, get_graph
+from drive_time import DriveTimeGraph, HotspotAccess, Reach, RouteReach, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
     date_range_to_days_of_year,
@@ -43,7 +45,14 @@ EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 with open(BASE_DIR / "pyproject.toml", "rb") as f:
     VERSION: str = tomllib.load(f)["project"]["version"]
 
-app = FastAPI(title="Fledgling", version=VERSION)
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    threading.Thread(target=_prepare_drive_times, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Fledgling", version=VERSION, lifespan=_lifespan)
 
 # Must match hotspot_optimizer.CONFIDENCE_LEVELS (asserted in tests).
 Confidence = Literal[90, 75, 60]
@@ -408,6 +417,18 @@ def _get_hotspot_positions(
     return cached
 
 
+def _prepare_drive_times() -> None:
+    """Open the road graphs and place their hotspots as the server starts, so
+    the first search after a restart doesn't wait for it."""
+    installed = [r for r in (WORLD_REGION, *DRIVE_REGIONS)
+                 if (r.graph_dir / "meta.json").exists()]
+    for region in installed[:1] if WORLD_REGION in installed else installed:
+        try:
+            _get_hotspot_positions(region)
+        except Exception:  # the search itself reports what's wrong
+            logger.exception("Couldn't prepare drive times for %s", region.name)
+
+
 # Off-road distances shorter than this aren't worth showing (most hotspots are
 # a few hundred metres from their road point - a park's centroid, a trailhead).
 MIN_OFF_ROAD_KM_SHOWN = 1.0
@@ -443,16 +464,22 @@ def drive_time_filter_hotspots(
     if reach is None:
         return {}
     found = np.flatnonzero(np.isfinite(reach.seconds))
-    out = {}
-    for i in found:
-        km = float(reach.off_road_m[i]) / 1000
-        out[int(ids[i])] = DriveInfo(
-            minutes=max(1, round(float(reach.seconds[i]) / 60)),
+    return dict(zip(ids[found].tolist(), _drive_infos(reach.seconds, reach, found), strict=True))
+
+
+def _drive_infos(seconds: np.ndarray, reach: Reach | RouteReach,
+                 rows: np.ndarray) -> Iterator[DriveInfo]:
+    """How each of these hotspots is reached, ``seconds`` from the start."""
+    for s, m, ferry, landing in zip(seconds[rows].tolist(), reach.off_road_m[rows].tolist(),
+                                    reach.by_ferry[rows].tolist(),
+                                    reach.via_landing[rows].tolist(), strict=True):
+        km = m / 1000
+        yield DriveInfo(
+            minutes=max(1, round(s / 60)),
             off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
-            by_ferry=bool(reach.by_ferry[i]),
-            from_landing=bool(reach.via_landing[i]),
+            by_ferry=ferry,
+            from_landing=landing,
         )
-    return out
 
 
 def _drive_fields(info: DriveInfo | None) -> dict:
@@ -684,22 +711,16 @@ def route_detour_hotspots(
     reach = graph.route_detours(*origin, *destination, extra_minutes * 60, access)
     if reach is None:
         return None
-    out = {}
     near = np.flatnonzero(np.isfinite(reach.detour_seconds))
-    for i in near:
-        km = float(reach.off_road_m[i]) / 1000
-        info = DriveInfo(
-            minutes=max(1, round(float(reach.from_origin_seconds[i]) / 60)),
-            off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
-            by_ferry=bool(reach.by_ferry[i]),
-            from_landing=bool(reach.via_landing[i]),
-        )
+    out = {}
+    for lid, there, back, info in zip(
+        ids[near].tolist(), reach.from_origin_seconds[near].tolist(),
+        reach.to_destination_seconds[near].tolist(),
+        _drive_infos(reach.from_origin_seconds, reach, near), strict=True,
+    ):
         # A stop's own ferry flag is for a ferry the direct drive doesn't
         # already cross (that one gets the trip's ferry note).
-        cand = RouteCandidate(float(reach.from_origin_seconds[i]),
-                              float(reach.to_destination_seconds[i]),
-                              info.by_ferry and not reach.direct_by_ferry)
-        out[int(ids[i])] = (cand, info)
+        out[lid] = (RouteCandidate(there, back, info.by_ferry and not reach.direct_by_ferry), info)
     return RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
                         DriveBetweenHotspots(graph, ids[near], access.subset(near)))
 

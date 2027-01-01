@@ -349,11 +349,12 @@ def _snap_points(lats, lons, node_lat, node_lon, snap_nodes, cell_start,
             for r in range(r0 - ring, r0 + ring + 1):
                 if r < 0 or r >= n_rows:
                     continue
-                for c in range(c0 - ring, c0 + ring + 1):
+                # Only the new ring's border: whole rows at the top and bottom,
+                # the two end cells of those between.
+                step = 1 if abs(r - r0) == ring else 2 * ring
+                for c in range(c0 - ring, c0 + ring + 1, step):
                     if c < 0 or c >= n_cols:
                         continue
-                    if max(abs(r - r0), abs(c - c0)) != ring:
-                        continue  # only the new ring's border cells
                     cell = r * n_cols + c
                     for k in range(cell_start[cell], cell_start[cell + 1]):
                         node = snap_nodes[k]
@@ -362,10 +363,10 @@ def _snap_points(lats, lons, node_lat, node_lon, snap_nodes, cell_start,
                             best_d, best = d, node
             # A node found within `ring` cells is at most (ring+1) cells away;
             # anything in later rings is at least `ring` cells away. Stop once
-            # the best is closer than the next ring could possibly be.
-            if best >= 0 and best_d <= ring * cell_deg * 111_000.0 * math.cos(
-                math.radians(min(abs(lat) + cell_deg * (ring + 1), 89.0))
-            ):
+            # the best, or the limit, is closer than the next ring could be.
+            next_m = ring * cell_deg * 111_000.0 * math.cos(
+                math.radians(min(abs(lat) + cell_deg * (ring + 1), 89.0)))
+            if best_d <= next_m or max_m < next_m:
                 break
         if best >= 0 and best_d <= max_m:
             out_node[p] = best
