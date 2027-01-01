@@ -618,6 +618,8 @@ class DriveBetweenHotspots:
 
     A search out from a hotspot gives the times from it to every other; once
     a hotspot is a stop, a search back to it gives the times to it as well.
+    Each search reads off its time at every hotspot in ``ids``, so pass only
+    the ones that will be asked about, not the whole region's.
     """
 
     def __init__(self, graph: DriveTimeGraph, ids: np.ndarray, access: HotspotAccess):
@@ -669,7 +671,8 @@ def route_detour_hotspots(
     if reach is None:
         return None
     out = {}
-    for i in np.flatnonzero(np.isfinite(reach.detour_seconds)):
+    near = np.flatnonzero(np.isfinite(reach.detour_seconds))
+    for i in near:
         km = float(reach.off_road_m[i]) / 1000
         info = DriveInfo(
             minutes=max(1, round(float(reach.from_origin_seconds[i]) / 60)),
@@ -684,7 +687,7 @@ def route_detour_hotspots(
                               info.by_ferry and not reach.direct_by_ferry)
         out[int(ids[i])] = (cand, info)
     return RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
-                        DriveBetweenHotspots(graph, ids, access))
+                        DriveBetweenHotspots(graph, ids[near], access.subset(near)))
 
 
 def _species_fields(species) -> list[dict]:

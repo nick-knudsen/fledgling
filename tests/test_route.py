@@ -544,6 +544,7 @@ def test_route_detour_hotspots_end_to_end(monkeypatch, tmp_path, route_graph):
     # Drives between hotspots, from a search out of one and back to the other.
     between = found.drive_between
     assert between is not None
+    assert set(between.index) == {201, 202}  # only looks up hotspots on the way
     half = _secs(1, 2, 100) / 2
     there = between(202, 201)
     assert there is not None and there[0] == pytest.approx(SPUR + half, rel=1e-4)

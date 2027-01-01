@@ -18,7 +18,7 @@ import json
 import logging
 import math
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +68,11 @@ class HotspotAccess:
     @property
     def ok(self) -> np.ndarray:
         return (self.u >= 0) | (self.land >= 0)
+
+    def subset(self, rows: np.ndarray) -> "HotspotAccess":
+        """Just these hotspots, so a search only reads off their times."""
+        return HotspotAccess(**{f.name: getattr(self, f.name)[rows] for f in fields(self)
+                                if f.name != "boarding"})
 
 
 @dataclass
