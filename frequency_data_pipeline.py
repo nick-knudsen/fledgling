@@ -27,12 +27,14 @@ handy for local development):
     python frequency_data_pipeline.py data/raw/ebd_US-VT_smp_relOct-2026.txt
 """
 
+import contextlib
 import logging
 import os
 import shutil
 import sys
 import threading
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -62,14 +64,27 @@ _EBD_FILTER = """
 """
 
 
-def ebd_source_sql(path: str | Path) -> str:
+def ebd_source_sql(path: str | Path, trimmed: str | None = None) -> str:
     """SELECT over a raw EBD TSV (plain or .gz) yielding filtered, normalized rows.
 
     Everything is read as VARCHAR and cast explicitly: the sniffer only samples
     the start of the file, and a bad type guess on a multi-hundred-GB world file
     would otherwise fail hours in. Rows with the wrong number of fields are
     skipped, as the old line-by-line splitter did.
+
+    trimmed: a read_csv call to use instead of the file, over EBD_COLUMNS with the
+    ids already reduced to their numbers (see open_ebd).
     """
+    if trimmed:
+        source = trimmed
+    else:
+        source = (f"read_csv('{path}', delim='\\t', quote='', escape='', header=true, "
+                  "all_varchar=true, ignore_errors=true)")
+
+    def number(column: str) -> str:
+        digits = column if trimmed else f"REGEXP_EXTRACT({column}, '(\\d+)$')"
+        return f"TRY_CAST({digits} AS BIGINT)"
+
     return f"""
     SELECT
         "COMMON NAME" AS common_name,
@@ -81,21 +96,47 @@ def ebd_source_sql(path: str | Path) -> str:
         "COUNTY CODE" AS county_code,
         "LOCALITY" AS locality,
         "LOCALITY TYPE" AS locality_type,
-        TRY_CAST(REGEXP_EXTRACT("LOCALITY ID", '(\\d+)$') AS BIGINT) AS locality_id,
+        {number('"LOCALITY ID"')} AS locality_id,
         TRY_CAST("LATITUDE" AS FLOAT) AS latitude,
         TRY_CAST("LONGITUDE" AS FLOAT) AS longitude,
         TRY_CAST("OBSERVATION DATE" AS DATE) AS observation_date,
-        TRY_CAST(REGEXP_EXTRACT("SAMPLING EVENT IDENTIFIER", '(\\d+)$') AS BIGINT)
+        {number('"SAMPLING EVENT IDENTIFIER"')}
             AS sampling_id,
-        TRY_CAST(REGEXP_EXTRACT("GROUP IDENTIFIER", '(\\d+)$') AS BIGINT) AS group_id,
-        TRY_CAST(REGEXP_EXTRACT("OBSERVER ID", '(\\d+)$') AS BIGINT) AS observer_id,
+        {number('"GROUP IDENTIFIER"')} AS group_id,
+        {number('"OBSERVER ID"')} AS observer_id,
         NULLIF("EXOTIC CODE", '') AS exotic_code,
         NULLIF("PROTOCOL NAME", '') AS protocol
-    FROM read_csv('{path}',
-        delim='\\t', quote='', escape='', header=true,
-        all_varchar=true, ignore_errors=true)
+    FROM {source}
     WHERE {_EBD_FILTER}
     """
+
+
+# The columns ebd_source_sql uses, and whether only the number it ends with is.
+EBD_COLUMNS = {
+    "CATEGORY": False, "COMMON NAME": False, "OBSERVATION COUNT": False, "EXOTIC CODE": False,
+    "COUNTRY": False, "COUNTRY CODE": False, "STATE": False, "STATE CODE": False,
+    "COUNTY": False, "COUNTY CODE": False, "LOCALITY": False, "LOCALITY ID": True,
+    "LOCALITY TYPE": False, "LATITUDE": False, "LONGITUDE": False, "OBSERVATION DATE": False,
+    "OBSERVER ID": True, "SAMPLING EVENT IDENTIFIER": True, "PROTOCOL NAME": False,
+    "ALL SPECIES REPORTED": False, "GROUP IDENTIFIER": True,
+}
+
+
+@contextlib.contextmanager
+def open_ebd(path: str | Path) -> Iterator[str]:
+    """ebd_source_sql(path), to be read once inside the `with` block. A .gz is
+    unpacked by world_reader, about a quarter faster than by DuckDB, where that
+    can run: it needs isal (the pipeline group) and named pipes (not Windows)."""
+    if str(path).endswith(".gz"):
+        try:
+            from world_reader import trimmed_columns
+        except ImportError as e:
+            log.warning(f"  Reading the .gz with DuckDB alone, which is slower: {e}")
+        else:
+            with trimmed_columns(path, EBD_COLUMNS) as trimmed:
+                yield ebd_source_sql(path, trimmed)
+            return
+    yield ebd_source_sql(path)
 
 
 def _source_sql(input_path: str | Path) -> str:
