@@ -18,6 +18,8 @@ ENV PATH="/app/.venv/bin:${PATH}"
 # numba caches compiled kernels next to the source by default; /app is fine to
 # write in the image, but keep the cache somewhere explicitly writable.
 ENV NUMBA_CACHE_DIR=/tmp/numba-cache
+# Compile the road search now, so the first search after a deploy doesn't wait.
+RUN python -c "import drive_time; drive_time.compile_kernels()"
 
 # Data directory should be mounted as a volume at runtime:
 #   docker run -v /path/to/data:/app/data ...

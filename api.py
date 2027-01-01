@@ -391,15 +391,18 @@ def _get_hotspot_positions(
                     raise DriveTimeUnavailable(region.name)
                 con = get_cursor()
                 try:
+                    boxes = " OR ".join(
+                        "(latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?)"
+                        for _ in region.boxes)
                     rows = con.execute(
-                        "SELECT locality_id, latitude, longitude FROM hotspots"
-                    ).fetchall()
+                        f"SELECT locality_id, latitude, longitude FROM hotspots WHERE {boxes}",
+                        [x for box in region.boxes for x in box],
+                    ).fetchnumpy()
                 finally:
                     con.close()
-                rows = [r for r in rows if region.contains(r[1], r[2])]
-                ids = np.array([r[0] for r in rows], np.int64)
-                lats = np.array([r[1] for r in rows], np.float64)
-                lons = np.array([r[2] for r in rows], np.float64)
+                ids = np.asarray(rows["locality_id"], np.int64)
+                lats = np.asarray(rows["latitude"], np.float64)
+                lons = np.asarray(rows["longitude"], np.float64)
                 cached = (graph, ids, graph.hotspot_positions(ids, lats, lons))
                 _hotspot_positions[region.name] = cached
     return cached
