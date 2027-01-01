@@ -3261,7 +3261,13 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".date-row",
             title: "Pick a Date Range",
-            desc: "Choose when you're going. Probabilities come from checklists around these dates in all past years.",
+            desc: "Choose when you're going. Probabilities come from checklists around these dates in past years.",
+            prefer: "right"
+        },
+        {
+            selector: "#advanced-settings",
+            title: "Advanced Settings",
+            desc: "Adjust the confidence level, use only recent years, change how many hotspots you see, or leave out unofficial ones.",
             prefer: "right"
         },
         {
