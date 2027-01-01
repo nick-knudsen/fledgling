@@ -49,9 +49,10 @@ def peak(L):
 
 def estimate(L, cells):
     """b and its standard error for rows that belong together, leaving out a block of hotspots at a time."""
-    tot = L.sum(0); u, inv = np.unique(cells, return_inverse=True); n = len(u)
-    if n < 3: return peak(tot)[0], np.nan, n
-    g = min(n, 60); S = np.zeros((g, len(BS))); np.add.at(S, (inv * 7919) % n % g, L); j = peak(tot - S); return peak(tot)[0], float(np.sqrt((g - 1) / g * ((j - j.mean()) ** 2).sum())), n
+    tot = L.sum(0); w = np.exp(tot - tot.max()); w /= w.sum(); own = float(np.sqrt((w * (BS - (w * BS).sum()) ** 2).sum()))  # what the likelihood alone allows
+    u, inv = np.unique(cells, return_inverse=True); n = len(u)
+    if n < 3: return peak(tot)[0], max(own, .2), n
+    g = min(n, 60); S = np.zeros((g, len(BS))); np.add.at(S, (inv * 7919) % n % g, L); j = peak(tot - S); return peak(tot)[0], max(own, float(np.sqrt((g - 1) / g * ((j - j.mean()) ** 2).sum()))), n
 
 def levels(L, cells, lab):
     """{label: (b, se, hotspots)}"""
@@ -101,6 +102,10 @@ def main():
     Sp = levels(LL, loc, S); fam_of = {s: f for s, f in zip(S, fam)}
     dev = [(b - Fp[fam_of[s]], e, n) for s, (b, e, n) in Sp.items() if np.isfinite(e)]; sdS = spread(dev)[0]; Spp = pull(Sp, {s: Fp[fam_of[s]] for s in Sp}, sdS)
     sdall = spread(Sp.values())[0]; print(f"\nSPECIES: {len(Sp)}; real spread between all species {sdall:.3f}, within families {sdS:.3f}; so family explains about {100 * max(0, 1 - sdS**2 / sdall**2):.0f}% of it")
+    nest = lambda a, b: np.char.add(a.astype(str), np.char.add("|", b.astype(str))); SR, FR, FS = nest(S, region), nest(fam, region), nest(fam, season)
+    print("\nHOW MANY STAND ON THEIR OWN (+-0.10 or better; +-0.05 or better; of all with any usable data)")
+    for label, lab, mask in (("families", fam, slice(None)), ("species", S, slice(None)), ("family and region pairs", FR, slice(None)), ("species and region pairs", SR, slice(None))):
+        e = np.array([x[1] for x in levels(LL[mask], loc[mask], lab[mask]).values()]); print(f"  {label:26} {np.sum(e <= .1):6d} {np.sum(e <= .05):6d} {len(e):6d}")
     # Hotspots held out in fifths: which set of curves predicts new hotspots best?
     u, inv = np.unique(loc, return_inverse=True); fold = np.random.default_rng(0).permutation(len(u))[inv] % 5; gain = {}
     def at(L, b): b = np.clip(b, BS[0], BS[-1] - 1e-6); i = ((b - BS[0]) / .1).astype(int); w = (b - BS[i]) / .1; r = np.arange(len(L)); return L[r, i] * (1 - w) + L[r, i + 1] * w
@@ -110,9 +115,16 @@ def main():
             e = levels(LL[tr], loc[tr], lab[tr]); d = spread(e.values())[0]; return pull(e, parent, d)
         rb, sb, ob, fb = (fill(get(lev(x), x[te]), m) for x in (region, season, order, fam)); ff = lev(fam); e = levels(LL[tr], loc[tr], S[tr]); par = {s: ff[fam_of[s]] for s in e}
         d = spread([(b - par[s], q, n) for s, (b, q, n) in e.items() if np.isfinite(q)])[0]; spb = fill(get(pull(e, par, d), S[te]), fb)
-        fs = np.char.add(fam.astype(str), np.char.add("|", season.astype(str))); e2 = levels(LL[tr], loc[tr], fs[tr]); par2 = {x: ff[x.split("|")[0]] for x in e2}; d2 = spread([(b - par2[s], q, n) for s, (b, q, n) in e2.items() if np.isfinite(q)])[0]; fsb = fill(get(pull(e2, par2, d2), fs[te]), fb)
+        shift = rb - m
+        def pairs(lab, parent_of, fallback):
+            """Curves for pairs such as species|region, each pulled toward parent_of(first, second)."""
+            e = levels(LL[tr], loc[tr], lab[tr]); par = {x: parent_of(*x.split("|")) for x in e}; d = spread([(b - par[s], q, n) for s, (b, q, n) in e.items()])[0]
+            return fill(get(pull(e, par, d), lab[te]), fallback), d
+        rs = dict(zip(region[te], shift)); sps = pull(e, par, d)
+        fsb, d1 = pairs(FS, lambda f, _: ff[f], fb); frb, d2 = pairs(FR, lambda f, g: ff[f] + rs.get(g, 0), fb + shift); srb, d3 = pairs(SR, lambda s, g: sps[int(s)] + rs.get(g, 0), spb + shift)
+        if k == 0: print(f"\nreal spread left: species within family {d:.3f}, family by season {d1:.3f}, family by region {d2:.3f}, species by region {d3:.3f}")
         one = np.full(te.sum(), m)
-        for name, b in {"1.0, every minute alike": one * 0 + 1, "0.6 (PR 24)": one * 0 + .6, "one shared": one, "by season": sb, "by region": rb, "by order": ob, "by family": fb, "family and region": fb + rb - m, "family by season": fsb, "by species": spb, "species and region": spb + rb - m}.items():
+        for name, b in {"1.0, every minute alike": one * 0 + 1, "0.6 (PR 24)": one * 0 + .6, "one shared": one, "by season": sb, "by region": rb, "by order": ob, "by family": fb, "family + region shift": fb + shift, "family by season": fsb, "family by region": frb, "by species": spb, "species + region shift": spb + shift, "species by region": srb}.items():
             g = gain.setdefault(name, np.zeros(len(u))); np.add.at(g, inv[te], at(LL[te], b))
     base = gain["one shared"]; used = base != 0; best = gain["1.0, every minute alike"]
     print(f"\nPREDICTING HELD-OUT HOTSPOTS: log likelihood against one shared curve, +-se over {used.sum()} hotspots; share of hotspots improved")
