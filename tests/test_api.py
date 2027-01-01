@@ -757,6 +757,26 @@ def test_optimize_marks_synthetic_hotspots(client, sample_db_path):
     assert flags == {1: False, 2: False, 3: True}
 
 
+def test_exclude_synthetic_leaves_out_synthetic_hotspots(client, sample_db_path):
+    _add_recent_windows_and_synthetic(sample_db_path)
+    hotspots = _optimize(client, k=10, exclude_synthetic=True)["hotspots"]
+    assert {h["locality_id"] for h in hotspots} == {1, 2}
+
+    def search(**params):
+        found = client.get("/api/search-hotspots", params={"q": "Hotspot", **params}).json()
+        return {h["locality_id"] for h in found}
+
+    assert search() == {1, 2, 3}
+    assert search(exclude_synthetic=True) == {1, 2}
+
+
+def test_exclude_synthetic_changes_nothing_on_an_old_database(client):
+    hotspots = _optimize(client, k=10, exclude_synthetic=True)["hotspots"]
+    assert {h["locality_id"] for h in hotspots} == {1, 2, 3}
+    resp = client.get("/api/search-hotspots", params={"q": "Hotspot", "exclude_synthetic": True})
+    assert len(resp.json()) == 3
+
+
 def test_old_database_has_no_synthetic_hotspots_or_recent_years(client):
     assert all(not h["synthetic"] for h in _optimize(client, k=10)["hotspots"])
     resp = client.post("/api/optimize", json={
