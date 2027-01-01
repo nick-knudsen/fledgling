@@ -18,7 +18,7 @@ import json
 import logging
 import math
 import threading
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 import numpy as np
@@ -127,6 +127,14 @@ class _AtNodes:
     ds: np.ndarray
     extra: np.ndarray | None = None  # dist at extra nodes asked for
 
+    @property
+    def reached(self) -> np.ndarray:
+        return (self.du > 0) | (self.dv > 0) | (self.dl > 0) | (self.ds > 0)
+
+    def subset(self, rows: np.ndarray) -> "_AtNodes":
+        return replace(self, **{f.name: getattr(self, f.name)[rows] for f in fields(self)
+                                if f.name != "extra"})
+
 
 # ---------------------------------------------------------------------------
 # numba kernels
@@ -187,8 +195,17 @@ def _haversine_m(lat1, lon1, lat2, lon2):
 
 
 @njit(cache=True, nogil=True)
+def _chord_m(lat, lon, goal_lat, goal_lon, goal_cos):
+    """Straight line through the Earth to a goal: a little under the distance
+    over its surface, and quicker to work out. ``goal_cos``: cos(goal_lat)."""
+    s = math.sin((goal_lat - lat) * (math.pi / 360))
+    t = math.sin((goal_lon - lon) * (math.pi / 360))
+    return 12_742_000.0 * math.sqrt(s * s + math.cos(lat * (math.pi / 180)) * goal_cos * t * t)
+
+
+@njit(cache=True, nogil=True)
 def goal_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, ferry,
-                  node_lat, node_lon, goal_lat, goal_lon, sec_per_m, target):
+                  node_lat, node_lon, goal_lat, goal_lon, sec_per_m, target, extra):
     """Shortest times from ``source``, explored only up to ``limit``, optionally aimed at a goal.
 
     ``dist`` must be all-zero on entry. Reached nodes get ``time + 1`` written
@@ -204,8 +221,10 @@ def goal_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, fer
     m/s). Nodes whose time plus that bound is over ``limit`` are skipped, as
     they can't be on a route through the goal within the limit, and the heap
     is ordered by time plus bound (A*). Every node kept still gets its exact
-    shortest time. With ``target >= 0`` the search stops as soon as ``target``
-    is settled; ``dist`` then holds its exact time but is incomplete elsewhere.
+    shortest time. With ``target >= 0`` the limit drops to ``target``'s time
+    plus ``extra`` once ``target`` is settled. Nodes written before that which
+    turn out to be over the new limit keep times that may be too long, but
+    those times plus the bound are over it too.
     With ``sec_per_m == 0`` this is plain Dijkstra.
     """
     aimed = sec_per_m > 0.0
@@ -214,25 +233,27 @@ def goal_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, fer
     size = 0
     dist[source] = 1.0
     n_reached = 1
-    h0 = _haversine_m(node_lat[source], node_lon[source], goal_lat, goal_lon) * sec_per_m \
+    goal_cos = math.cos(math.radians(goal_lat))
+    h0 = _chord_m(node_lat[source], node_lon[source], goal_lat, goal_lon, goal_cos) * sec_per_m \
         if aimed else 0.0
     keys, vals, size = _heap_push(keys, vals, size, np.float32(h0), np.int32(source))
     while size > 0:
         key, u, size = _heap_pop(keys, vals, size)
         if aimed:
+            if key > limit:
+                break  # past the limit set when the target was settled
+            if ferry[u] & 2:
+                continue  # stale heap entry: expanded since its last change
+            ferry[u] |= 2
             d = dist[u] - np.float32(1.0)  # best time so far
-            hu = _haversine_m(node_lat[u], node_lon[u], goal_lat, goal_lon) * sec_per_m
-            # Stale heap entry, if its key is above the best time so far. The
-            # slack covers float32 rounding (dist holds time + 1); expanding a
-            # stale entry again only costs time, as d is the current best.
-            if key > d + hu + 1e-3 + 1e-5 * key:
-                continue
         else:
             d = key
             if d + np.float32(1.0) > dist[u]:
                 continue  # stale heap entry
         if u == target:
-            return n_reached
+            limit = min(limit, np.float32(d + extra))
+            if extra <= 0:
+                break
         for e in range(indptr[u], indptr[u + 1]):
             v = indices[e]
             nd = d + weights[e]
@@ -243,14 +264,104 @@ def goal_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, fer
                 continue
             hv = 0.0
             if aimed:
-                hv = _haversine_m(node_lat[v], node_lon[v], goal_lat, goal_lon) * sec_per_m
+                hv = _chord_m(node_lat[v], node_lon[v], goal_lat, goal_lon, goal_cos) * sec_per_m
                 if nd + hv > limit:
                     continue
             if cur == 0.0:
                 n_reached += 1
             dist[v] = nd + np.float32(1.0)
-            ferry[v] = ferry[u] | edge_ferry[e]
+            ferry[v] = (ferry[u] & 1) | edge_ferry[e]
             keys, vals, size = _heap_push(keys, vals, size, np.float32(nd + hv), v)
+    return n_reached
+
+
+@njit(cache=True, nogil=True)
+def return_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, ferry, there):
+    """Dijkstra back from a route's end, over the reversed graph.
+
+    ``there`` is ``dist`` from the finished search out from its start. Only
+    nodes that can be on a drive from start to end within ``limit`` are kept:
+    those where the time there plus the time back is within it. ``dist`` and
+    ``ferry`` are as in ``goal_dijkstra``. Returns the number of nodes reached.
+    """
+    keys = np.empty(1024, np.float32)
+    vals = np.empty(1024, np.int32)
+    size = 0
+    dist[source] = 1.0
+    n_reached = 1
+    # A second of slack, for rounding and for hotspots right at a junction.
+    most = limit + np.float32(2.0)  # ``there`` holds time + 1
+    keys, vals, size = _heap_push(keys, vals, size, np.float32(0.0), np.int32(source))
+    while size > 0:
+        d, u, size = _heap_pop(keys, vals, size)
+        if d + np.float32(1.0) > dist[u]:
+            continue  # stale heap entry
+        for e in range(indptr[u], indptr[u + 1]):
+            v = indices[e]
+            nd = d + weights[e]
+            cur = dist[v]
+            if cur != 0.0 and nd + np.float32(1.0) >= cur:
+                continue
+            if there[v] == 0.0 or there[v] + nd > most:
+                continue
+            if cur == 0.0:
+                n_reached += 1
+            dist[v] = nd + np.float32(1.0)
+            ferry[v] = ferry[u] | edge_ferry[e]
+            keys, vals, size = _heap_push(keys, vals, size, nd, v)
+    return n_reached
+
+
+@njit(cache=True, nogil=True)
+def nearby_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, ferry,
+                    wanted, wanted_s):
+    """Dijkstra from ``source`` until every place in ``wanted`` has its best time.
+
+    A place is ``wanted_s`` seconds on from its node (the other end of its road
+    piece may be quicker). Once all those nodes are reached the search only
+    goes on for as long as any of these times can still be beaten. ``dist``
+    and ``ferry`` are as in ``goal_dijkstra``, but only hold exact times as
+    far as the search got. Returns the number of nodes reached.
+    """
+    keys = np.empty(1024, np.float32)
+    vals = np.empty(1024, np.int32)
+    size = 0
+    dist[source] = 1.0
+    n_reached = 1
+    left = 0
+    for w in wanted:
+        if ferry[w] == 0:
+            ferry[w] = 4  # wanted and not reached yet
+            left += 1
+    beaten_by = np.float32(0.0)
+    keys, vals, size = _heap_push(keys, vals, size, np.float32(0.0), np.int32(source))
+    while size > 0:
+        d, u, size = _heap_pop(keys, vals, size)
+        if d > limit:
+            break
+        if d + np.float32(1.0) > dist[u]:
+            continue  # stale heap entry
+        if ferry[u] & 4:
+            ferry[u] &= 3
+            left -= 1
+            for i in range(wanted.shape[0]):
+                if wanted[i] == u:
+                    beaten_by = max(beaten_by, d + wanted_s[i])
+            if left == 0:
+                limit = min(limit, beaten_by)
+        for e in range(indptr[u], indptr[u + 1]):
+            v = indices[e]
+            nd = d + weights[e]
+            if nd > limit:
+                continue
+            cur = dist[v]
+            if cur != 0.0 and nd + np.float32(1.0) >= cur:
+                continue
+            if cur == 0.0:
+                n_reached += 1
+            dist[v] = nd + np.float32(1.0)
+            ferry[v] = (ferry[v] & 4) | (ferry[u] & 1) | edge_ferry[e]
+            keys, vals, size = _heap_push(keys, vals, size, nd, v)
     return n_reached
 
 
@@ -262,7 +373,7 @@ def bounded_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, 
     """
     no_coords = np.empty(1, np.float64)
     return goal_dijkstra(indptr, indices, weights, edge_ferry, source, limit, dist, ferry,
-                         no_coords, no_coords, 0.0, 0.0, 0.0, -1)
+                         no_coords, no_coords, 0.0, 0.0, 0.0, -1, 0.0)
 
 
 @njit(cache=True, nogil=True)
@@ -450,9 +561,10 @@ class DriveTimeGraph:
 
         A stop's detour is t(origin -> hotspot) + t(hotspot -> destination) -
         t(origin -> destination), from one search out from the origin and one
-        back from the destination over the reversed graph, both limited to the
-        direct time plus the budget and aimed at the other end, so they only
-        explore an ellipse-like area around the route. Hotspots whose detour
+        back from the destination over the reversed graph. The first is aimed
+        at the destination and carries on past it for the budget, so it only
+        explores an ellipse-like area around the route; the second only keeps
+        to places the first shows can be on the way within the budget. Hotspots whose detour
         is over ``budget_seconds`` get inf. Returns None if either end isn't
         near a routable road or the destination can't be reached.
 
@@ -467,30 +579,33 @@ class DriveTimeGraph:
         if source < 0 or target < 0:
             return None
         sec_per_m = 3.6 / GOAL_SPEED_KMH
-        lat_s, lon_s = float(self.node_lat[source]), float(self.node_lon[source])
         lat_t, lon_t = float(self.node_lat[target]), float(self.node_lon[target])
+        boarding = self._boarding(access)
         with self._lock:
-            dist = np.zeros(self.n_nodes, np.float32)
-            ferry = np.zeros(self.n_nodes, np.uint8)
+            dist, ferry = self._working_arrays()
             goal_dijkstra(self.indptr, self.indices, self.weights, self.edge_ferry, source,
                           np.float32(MAX_ROUTE_SECONDS), dist, ferry, self.node_lat,
-                          self.node_lon, lat_t, lon_t, sec_per_m, target)
+                          self.node_lon, lat_t, lon_t, sec_per_m, target, budget_seconds)
             direct = float(dist[target]) - 1.0
-            direct_by_ferry = bool(ferry[target])
-            del dist, ferry
-        if direct < 0:
-            return None  # not reachable (or further than MAX_ROUTE_SECONDS)
-        limit = direct + budget_seconds
-        boarding = self._boarding(access)
-        out_nodes = self._search(source, limit, access, goal=(lat_t, lon_t),
-                                 extra_nodes=boarding.node)
-        back_nodes = self._search(target, limit, access, goal=(lat_s, lon_s), reverse=True,
-                                  extra_nodes=boarding.node)
-        # A stop is reached and left the same way: by its ferry landing if
-        # either direction would use it.
-        landing = (self._access_times(out_nodes, access, source, limit, reverse=False)[1]
-                   | self._access_times(back_nodes, access, target, limit, reverse=True)[1])
-        out, _ = self._access_times(out_nodes, access, source, limit, False, landing)
+            if direct < 0:
+                return None  # not reachable (or further than MAX_ROUTE_SECONDS)
+            direct_by_ferry = bool(ferry[target] & 1)
+            limit = direct + budget_seconds
+            out_nodes = self._read_off(access, dist, ferry, boarding.node)
+            # Nothing else can be on the way, so it's left out from here on.
+            near = np.flatnonzero(out_nodes.reached | np.isin(np.arange(len(access.u)),
+                                                              boarding.hotspot))
+            n_all, access, out_nodes = len(access.u), access.subset(near), out_nodes.subset(near)
+            board_h = np.searchsorted(near, boarding.hotspot)
+            back_dist, back_ferry = self._working_arrays()
+            return_dijkstra(self.rev_indptr, self.rev_indices, self.rev_weights,
+                            self.rev_edge_ferry, target, np.float32(limit), back_dist,
+                            back_ferry, dist)
+            back_nodes = self._read_off(access, back_dist, back_ferry, boarding.node)
+            del dist, ferry, back_dist, back_ferry
+        # A stop is reached and left the same way: by its ferry landing if the
+        # way there uses it.
+        out, landing = self._access_times(out_nodes, access, source, limit, reverse=False)
         back, _ = self._access_times(back_nodes, access, target, limit, True, landing)
         out_s, back_s = out.seconds.copy(), back.seconds.copy()
         by_ferry = out.by_ferry | back.by_ferry
@@ -505,10 +620,10 @@ class DriveTimeGraph:
             trip_back = np.where(ok, bd - 1 + boarding.boat_s, np.inf)
             total = trip_out + trip_back
             best = np.full(len(out_s), np.inf)
-            np.minimum.at(best, boarding.hotspot, total)
-            pick = np.flatnonzero(np.isfinite(total) & (total <= best[boarding.hotspot]))
+            np.minimum.at(best, board_h, total)
+            pick = np.flatnonzero(np.isfinite(total) & (total <= best[board_h]))
             for k in pick:  # one row per hotspot wins (the first of any ties)
-                h = boarding.hotspot[k]
+                h = board_h[k]
                 if landing[h] and total[k] < out_s[h] + back_s[h] and total[k] == best[h]:
                     out_s[h], back_s[h] = trip_out[k], trip_back[k]
                     by_ferry[h] = True
@@ -516,13 +631,19 @@ class DriveTimeGraph:
         detour = np.maximum(out_s + back_s - direct, 0.0)
         detour[~(detour <= budget_seconds)] = np.inf  # also clears nan (inf - inf)
         reached = np.isfinite(detour)
+
+        def everywhere(values, fill):  # back to one per hotspot asked about
+            full = np.full(n_all, fill, values.dtype)
+            full[near] = values
+            return full
+
         return RouteReach(
-            direct_seconds=direct, detour_seconds=detour,
-            from_origin_seconds=np.where(reached, out_s, np.inf),
-            off_road_m=out.off_road_m,
-            by_ferry=by_ferry & reached,
-            via_landing=out.via_landing & reached,
-            to_destination_seconds=np.where(reached, back_s, np.inf),
+            direct_seconds=direct, detour_seconds=everywhere(detour, np.inf),
+            from_origin_seconds=everywhere(np.where(reached, out_s, np.inf), np.inf),
+            off_road_m=everywhere(out.off_road_m, np.inf),
+            by_ferry=everywhere(by_ferry & reached, False),
+            via_landing=everywhere(out.via_landing & reached, False),
+            to_destination_seconds=everywhere(np.where(reached, back_s, np.inf), np.inf),
             direct_by_ferry=direct_by_ferry,
         )
 
@@ -574,6 +695,8 @@ class DriveTimeGraph:
 
         For pricing two stops near each other: the drive between them, not two
         separate trips off the route. None if the hotspot has no road position.
+        The search stops once it has every hotspot in ``access``, so it's
+        quick when they're all nearby.
         The search starts at the nearer end of the hotspot's road piece that
         can be driven in that direction: pieces always permit u -> v, so
         leaving goes on to ``v`` and arriving comes from ``u`` unless the road
@@ -588,7 +711,12 @@ class DriveTimeGraph:
             start, offset = (v, tv) if two_way and tv < tu else (u, tu)
         else:
             start, offset = (u, tu) if two_way and tu < tv else (v, tv)
-        at = self._search(start, max_seconds, access, reverse=reverse)
+        # Every road piece can be driven u -> v, so a hotspot can always be
+        # reached by u and left by v.
+        ends, rest = (access.v, access.tv) if reverse else (access.u, access.tu)
+        on_road = ends >= 0
+        at = self._search(start, max_seconds, access, reverse=reverse,
+                          wanted=(ends[on_road], rest[on_road]))
         reach, _ = self._access_times(at, access, start, max_seconds, reverse,
                                       landing=np.zeros(len(access.u), bool))
         reach.seconds = reach.seconds + offset
@@ -599,45 +727,55 @@ class DriveTimeGraph:
         node, _ = self.snap(np.array([lat]), np.array([lon]), MAX_ORIGIN_SNAP_M)
         return int(node[0])
 
+    def _working_arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        """Zeroed dist and ferry arrays for one search (hold ``_lock``).
+
+        Allocated per search: np.zeros maps fresh zero pages that only become
+        resident when written, and are returned to the OS when the arrays are
+        freed, instead of whole-graph arrays held for good.
+        """
+        return np.zeros(self.n_nodes, np.float32), np.zeros(self.n_nodes, np.uint8)
+
     def _search(self, source: int, limit: float, access: HotspotAccess,
-                goal: tuple[float, float] | None = None, reverse: bool = False,
-                extra_nodes: np.ndarray | None = None) -> _AtNodes:
+                reverse: bool = False,
+                wanted: tuple[np.ndarray, np.ndarray] | None = None) -> _AtNodes:
         """One bounded search, read off at each hotspot's access nodes.
 
         ``reverse`` searches the reversed graph: times *to* ``source``.
-        ``goal`` aims the search (see ``goal_dijkstra``). ``extra_nodes`` are
-        read off too, into ``extra`` (time + 1, 0 = not reached).
+        ``wanted`` stops it early (see ``nearby_dijkstra``).
         """
-        has_road = access.u >= 0
-        has_land = access.land >= 0
-        has_sink = access.land_sink >= 0
-
-        def at(nodes, valid, arr):
-            return np.where(valid, arr[np.where(valid, nodes, 0)], 0)
-
         if reverse:
             graph = (self.rev_indptr, self.rev_indices, self.rev_weights, self.rev_edge_ferry)
         else:
             graph = (self.indptr, self.indices, self.weights, self.edge_ferry)
-        goal_lat, goal_lon = goal if goal is not None else (0.0, 0.0)
-        sec_per_m = 3.6 / GOAL_SPEED_KMH if goal is not None else 0.0
         with self._lock:
-            # Allocated per search: np.zeros maps fresh zero pages that only
-            # become resident when written, and are returned to the OS when the
-            # arrays are freed, instead of whole-graph arrays held for good.
-            dist = np.zeros(self.n_nodes, np.float32)
-            ferry = np.zeros(self.n_nodes, np.uint8)
-            goal_dijkstra(*graph, source, np.float32(limit), dist, ferry, self.node_lat,
-                          self.node_lon, goal_lat, goal_lon, sec_per_m, -1)
-            out = _AtNodes(
-                du=at(access.u, has_road, dist), fu=at(access.u, has_road, ferry),
-                dv=at(access.v, has_road, dist), fv=at(access.v, has_road, ferry),
-                dl=at(access.land, has_land, dist), fl=at(access.land, has_land, ferry),
-                ds=at(access.land_sink, has_sink, dist),
-                extra=None if extra_nodes is None else np.asarray(dist[extra_nodes]),
-            )
+            dist, ferry = self._working_arrays()
+            if wanted is None:
+                bounded_dijkstra(*graph, source, np.float32(limit), dist, ferry)
+            else:
+                nearby_dijkstra(*graph, source, np.float32(limit), dist, ferry, *wanted)
+            out = self._read_off(access, dist, ferry)
             del dist, ferry
         return out
+
+    @staticmethod
+    def _read_off(access: HotspotAccess, dist: np.ndarray, ferry: np.ndarray,
+                  extra_nodes: np.ndarray | None = None) -> _AtNodes:
+        """A finished search's values at each hotspot's access nodes, and its
+        times at ``extra_nodes`` (time + 1, 0 = not reached)."""
+        def at(nodes, arr):
+            out = np.zeros(len(nodes), arr.dtype)
+            rows = np.flatnonzero(nodes >= 0)
+            out[rows] = arr[nodes[rows]]
+            return out
+
+        return _AtNodes(
+            du=at(access.u, dist), fu=at(access.u, ferry) & 1,
+            dv=at(access.v, dist), fv=at(access.v, ferry) & 1,
+            dl=at(access.land, dist), fl=at(access.land, ferry) & 1,
+            ds=at(access.land_sink, dist),
+            extra=None if extra_nodes is None else np.asarray(dist[extra_nodes]),
+        )
 
     def _access_times(self, n: _AtNodes, access: HotspotAccess, source: int,
                       max_seconds: float, reverse: bool,

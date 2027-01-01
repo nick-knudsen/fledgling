@@ -61,6 +61,7 @@ STAY_CHUNK_MINUTES = 10
 # First stays tried for a new stop (multiples of the chunk).
 NEW_STOP_STAYS = (10, 20, 30, 40, 60, 90, 120)
 MAX_STAY_MINUTES = 180
+SHORTEST_STOP_SECONDS = STOP_OVERHEAD_SECONDS + STAY_CHUNK_MINUTES * 60.0
 # A hotspot's probabilities come from its checklists; they're taken as what an
 # hour there finds, until the database keeps checklist durations.
 REFERENCE_MINUTES = 60.0
@@ -92,6 +93,9 @@ class DriveBetween(Protocol):
 
     def prepare(self, lid: int) -> None:
         """A hotspot about to be asked about often, from and to (optional)."""
+
+    def set_nearby(self, nearby: dict[int, list[int]]) -> None:
+        """Each hotspot's others it can be asked about with (optional)."""
 
 
 @dataclass(frozen=True)
@@ -343,7 +347,7 @@ class StopFitter:
 
         best = self.fill(start, available, pairs)
         best_exp = _expected(self.miss(best))
-        first = self.detour + STOP_OVERHEAD_SECONDS + STAY_CHUNK_MINUTES * 60.0
+        first = self.detour + SHORTEST_STOP_SECONDS
         big = np.flatnonzero(available & (first > self.budget / 3)
                              & (first <= self.budget - self.used(start)))
         big_list = [int(i) for i in big[np.argsort(-solo[big], kind="stable")[:MAX_BIG_SEEDS]]]
@@ -446,6 +450,9 @@ def plan_route(
                         info["latitude"].to_numpy(np.float64),
                         info["longitude"].to_numpy(np.float64),
                         between, budget_seconds, max_stops, prepare)
+    if drive_between is not None and hasattr(drive_between, "set_nearby"):
+        drive_between.set_nearby({int(ids[r]): [int(ids[j]) for j in sorted(near)]
+                                  for r, near in enumerate(fitter.near)})
     row_of = {int(i): r for r, i in enumerate(ids)}
     plan = fitter.fit([(row_of[i], stay) for i, stay in pinned.items() if i in row_of])
 

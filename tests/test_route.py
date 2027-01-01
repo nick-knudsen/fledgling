@@ -250,13 +250,44 @@ def test_aimed_search_keeps_exact_times_inside_the_ellipse():
     sec_per_m = 3.6 / drive_time.GOAL_SPEED_KMH
     n_aimed = drive_time.goal_dijkstra(indptr, indices, weights, ferry, source, limit, aimed,
                                        np.zeros(len(coords), np.uint8), lat, lon,
-                                       lat[goal], lon[goal], sec_per_m, -1)
+                                       lat[goal], lon[goal], sec_per_m, -1, 0.0)
     h = np.array([drive_time._haversine_m(a, b, lat[goal], lon[goal]) for a, b in zip(lat, lon,
                                                                                        strict=True)])
     inside = (plain > 0) & (plain - 1 + h * sec_per_m <= limit - 0.01)
     assert inside.sum() > 50
     np.testing.assert_allclose(aimed[inside], plain[inside], rtol=1e-5)
     assert n_aimed < (plain > 0).sum()  # and it explores less
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_route_searches_find_every_place_within_the_budget(seed):
+    coords, indptr, indices, weights, ferry = _grid(30, seed)
+    lat, lon = (np.array(c) for c in zip(*coords, strict=True))
+    start = np.repeat(np.arange(len(coords)), np.diff(indptr))
+    order = np.lexsort((start, indices))  # the same edges, reversed
+    rev = (np.concatenate([[0], np.cumsum(np.bincount(indices, minlength=len(coords)))]),
+           start[order].astype(np.int32), weights[order], ferry[order])
+    source, target, budget = 8 * 30 + 6, 20 * 30 + 22, 300.0
+
+    def empty():
+        return np.zeros(len(coords), np.float32), np.zeros(len(coords), np.uint8)
+
+    (there, f1), (back, f2), (out, f3), (ret, f4) = empty(), empty(), empty(), empty()
+    far = np.float32(1e6)
+    drive_time.bounded_dijkstra(indptr, indices, weights, ferry, source, far, there, f1)
+    drive_time.bounded_dijkstra(*rev, target, far, back, f2)
+    direct = there[target] - 1
+    n_out = drive_time.goal_dijkstra(
+        indptr, indices, weights, ferry, source, far, out, f3, lat, lon, lat[target], lon[target],
+        3.6 / drive_time.GOAL_SPEED_KMH, target, budget)
+    n_ret = drive_time.return_dijkstra(*rev, target, np.float32(direct + budget), ret, f4, out)
+    within = there + back - 2 - direct <= budget - 0.01
+    assert 50 < within.sum() < len(coords) / 2
+    np.testing.assert_allclose(out[within], there[within], rtol=1e-5)
+    np.testing.assert_allclose(ret[within], back[within], rtol=1e-5)
+    both = (out > 0) & (ret > 0)  # nowhere else looks close enough
+    assert (out + ret - 2 - direct)[both & ~within].min(initial=np.inf) > budget - 0.02
+    assert within.sum() <= n_ret <= n_out < len(coords)
 
 
 def test_aimed_search_with_target_stops_with_the_exact_time():
@@ -270,7 +301,7 @@ def test_aimed_search_with_target_stops_with_the_exact_time():
     aimed = np.zeros(len(coords), np.float32)
     n = drive_time.goal_dijkstra(indptr, indices, weights, ferry, source, np.float32(1e9), aimed,
                                  np.zeros(len(coords), np.uint8), lat, lon, lat[goal], lon[goal],
-                                 3.6 / drive_time.GOAL_SPEED_KMH, goal)
+                                 3.6 / drive_time.GOAL_SPEED_KMH, goal, 0.0)
     assert aimed[goal] == pytest.approx(plain[goal], rel=1e-5)
     assert n < len(coords) / 2
 

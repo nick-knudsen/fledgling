@@ -2,7 +2,7 @@ import logging
 from dataclasses import dataclass
 from datetime import date, timedelta
 from statistics import NormalDist
-from typing import Final
+from typing import Any, Final
 
 import duckdb
 import numpy as np
@@ -156,9 +156,8 @@ def load_candidates(
     geo_filter = "1=1"
     params: list = []
     if locality_ids:
-        id_placeholders = ", ".join("?" for _ in locality_ids)
-        geo_filter = f"h.locality_id IN ({id_placeholders})"
-        params.extend(locality_ids)
+        geo_filter = "h.locality_id IN (SELECT unnest(?::BIGINT[]))"
+        params.append([int(i) for i in locality_ids])
     elif state_counties:
         pairs = " OR ".join("(h.state = ? AND h.county = ?)" for _ in state_counties)
         geo_filter = f"({pairs})"
@@ -210,6 +209,9 @@ def load_candidates(
     # hotspot_idx is assigned in geographic order and detection_counts is
     # sorted by (day_of_year, hotspot_idx), so a regional filter covers a
     # narrow hotspot_idx range and the scan skips most row groups.
+    #
+    # Only numbers come back here: names repeated on every row are slow to
+    # turn into Python strings, so they're looked up once each below.
     query = f"""
     WITH region_hotspots AS (
         SELECT h.hotspot_idx FROM hotspots h WHERE {geo_filter}
@@ -235,54 +237,51 @@ def load_candidates(
         GROUP BY hotspot_idx
     )
     SELECT
-        h.locality_id,
-        h.locality,
-        h.latitude,
-        h.longitude,
-        h.county,
-        h.state,
-        t.common_name,
+        f.hotspot_idx,
+        f.species_idx,
         f.detection_prob,
         (SELECT COUNT(*) FROM ranked) AS num_qualifying,
         (SELECT MAX(solo_gain) FROM ranked WHERE solo_rank > {int(max_hotspots)})
             AS best_excluded_gain
     FROM filtered_freq f
     JOIN ranked USING (hotspot_idx)
-    JOIN hotspots h ON f.hotspot_idx = h.hotspot_idx
-    JOIN taxa t ON f.species_idx = t.species_idx
     WHERE ranked.solo_rank <= {int(max_hotspots)}
-    ORDER BY h.locality_id, t.common_name
     """
 
-    df = con.execute(query, params).fetchdf()
+    got: dict[str, Any] = con.execute(query, params).fetchnumpy()
 
     if not target_species and life_list_names:
         con.unregister("life_list_view")
 
-    if df.empty:
+    if not len(got["hotspot_idx"]):
         empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state"]
         empty_info = pd.DataFrame(columns=empty_columns)
         return Candidates(empty_info, np.empty((0, 0)), [], 0, None)
 
-    num_qualifying = int(df["num_qualifying"].iloc[0])
-    best_excluded = df["best_excluded_gain"].iloc[0]
-    best_excluded_gain = None if pd.isna(best_excluded) else float(best_excluded)
+    num_qualifying = int(got["num_qualifying"][0])
+    best_excluded = np.ma.filled(got["best_excluded_gain"][:1].astype(np.float64), np.nan)[0]
+    best_excluded_gain = None if np.isnan(best_excluded) else float(best_excluded)
 
-    # Dense (hotspot x species) matrix. Rows come back sorted by locality_id
-    # and (locality_id, common_name) is unique, so scatter straight into numpy
-    # rather than going through pivot_table.
-    row_codes, _ = pd.factorize(df["locality_id"], sort=True)
-    col_codes, species_names = pd.factorize(df["common_name"], sort=True)
-    species_list = list(species_names)
-    prob_matrix = np.zeros((row_codes.max() + 1, len(species_list)), dtype=np.float64)
-    prob_matrix[row_codes, col_codes] = df["detection_prob"].to_numpy(dtype=np.float64)
+    hotspot_idx, row_codes = np.unique(np.asarray(got["hotspot_idx"]), return_inverse=True)
+    species_idx, col_codes = np.unique(np.asarray(got["species_idx"]), return_inverse=True)
+    hotspot_info = con.execute(
+        "SELECT hotspot_idx, locality_id, locality, latitude, longitude, county, state "
+        "FROM hotspots WHERE hotspot_idx IN (SELECT unnest(?::BIGINT[])) ORDER BY locality_id",
+        [hotspot_idx.tolist()],
+    ).fetchdf()
+    species = sorted(con.execute(
+        "SELECT common_name, species_idx FROM taxa "
+        "WHERE species_idx IN (SELECT unnest(?::BIGINT[]))", [species_idx.tolist()],
+    ).fetchall())
+    species_list = [name for name, _ in species]
 
-    hotspot_info = (
-        df[["locality_id", "locality", "latitude", "longitude", "county", "state"]]
-        .drop_duplicates(subset="locality_id")
-        .sort_values("locality_id")
-        .reset_index(drop=True)
-    )
+    # Dense (hotspot x species) matrix, rows by locality_id and columns by name.
+    row_of = np.empty(len(hotspot_idx), np.int64)
+    row_of[np.searchsorted(hotspot_idx, hotspot_info.pop("hotspot_idx"))] = np.arange(len(row_of))
+    col_of = np.empty(len(species_idx), np.int64)
+    col_of[np.searchsorted(species_idx, [i for _, i in species])] = np.arange(len(col_of))
+    prob_matrix = np.zeros((len(row_of), len(col_of)), dtype=np.float64)
+    prob_matrix[row_of[row_codes], col_of[col_codes]] = got["detection_prob"]
 
     return Candidates(hotspot_info, prob_matrix, species_list, num_qualifying, best_excluded_gain)
 

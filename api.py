@@ -616,25 +616,38 @@ class RouteDetours:
 class DriveBetweenHotspots:
     """Drive times between hotspots near each other, searched on first use.
 
-    A search out from a hotspot gives the times from it to every other; once
+    A search out from a hotspot gives the times from it to the others; once
     a hotspot is a stop, a search back to it gives the times to it as well.
-    Each search reads off its time at every hotspot in ``ids``, so pass only
-    the ones that will be asked about, not the whole region's.
+    ``set_nearby`` says which hotspots each one will be asked about with, so
+    its searches can stop when they have those. Without it they cover
+    everything in ``ids``, up to ``PAIR_SEARCH_SECONDS``.
     """
 
     def __init__(self, graph: DriveTimeGraph, ids: np.ndarray, access: HotspotAccess):
         self.graph, self.access = graph, access
         self.index = {int(i): k for k, i in enumerate(ids)}
-        self._out: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}
-        self._in: dict[int, tuple[np.ndarray, np.ndarray] | None] = {}
+        self._nearby: dict[int, list[int]] = {}
+        # Hotspot -> the others' (seconds, by ferry), out from it and back to it.
+        self._out: dict[int, dict[int, tuple[float, bool]]] = {}
+        self._in: dict[int, dict[int, tuple[float, bool]]] = {}
 
-    def _times(self, lid: int, reverse: bool) -> tuple[np.ndarray, np.ndarray] | None:
+    def set_nearby(self, nearby: dict[int, list[int]]) -> None:
+        self._nearby = nearby
+
+    def _times(self, lid: int, reverse: bool) -> dict[int, tuple[float, bool]]:
         cache = self._in if reverse else self._out
         if lid not in cache:
-            k = self.index.get(lid)
-            reach = (None if k is None else
-                     self.graph.hotspot_times(self.access, k, PAIR_SEARCH_SECONDS, reverse))
-            cache[lid] = None if reach is None else (reach.seconds, reach.by_ferry)
+            cache[lid] = {}
+            others = [i for i in self._nearby.get(lid, self.index) if i in self.index and i != lid]
+            if lid in self.index and others:
+                rows = np.array([self.index[lid]] + [self.index[i] for i in others])
+                reach = self.graph.hotspot_times(self.access.subset(rows), 0,
+                                                 PAIR_SEARCH_SECONDS, reverse)
+                if reach is not None:
+                    cache[lid] = {
+                        i: (float(s), bool(f))
+                        for i, s, f in zip(others, reach.seconds[1:], reach.by_ferry[1:],
+                                           strict=True) if np.isfinite(s)}
         return cache[lid]
 
     def prepare(self, lid: int) -> None:
@@ -643,19 +656,17 @@ class DriveBetweenHotspots:
         self._times(lid, True)
 
     def __call__(self, a: int, b: int) -> tuple[float, bool] | None:
+        if a == b:
+            return 0.0, False
         if a in self._out or b not in self._in:
-            got, k = self._times(a, False), self.index.get(b)
-        else:
-            got, k = self._times(b, True), self.index.get(a)
-        if got is None or k is None or not np.isfinite(got[0][k]):
-            return None
-        return float(got[0][k]), bool(got[1][k])
+            return self._times(a, False).get(b)
+        return self._times(b, True).get(a)
 
 
 def route_detour_hotspots(
-    origin: tuple[float, float], destination: tuple[float, float], extra_minutes: int,
+    origin: tuple[float, float], destination: tuple[float, float], extra_minutes: float,
 ) -> RouteDetours | None:
-    """Hotspots a stop at which adds at most ``extra_minutes`` to the drive.
+    """Hotspots a stop at which adds at most ``extra_minutes`` of driving.
 
     None if either end isn't near a routable road or there's no drive between
     them. Raises DriveTimeUnavailable if the region's graph isn't installed or
@@ -739,7 +750,10 @@ def run_route_plan(req: RoutePlanRequest):
                    f"(currently {_SUPPORTED_REGIONS_TEXT}).",
         )
     try:
-        found = route_detour_hotspots(origin, destination, req.extra_minutes)
+        # Every stop takes time to park and bird, so that much can't go on driving.
+        stop_minutes = 0.0 if req.pinned_stops else route_planner.SHORTEST_STOP_SECONDS / 60
+        found = route_detour_hotspots(origin, destination,
+                                      max(req.extra_minutes - stop_minutes, 1))
     except DriveTimeUnavailable:
         raise HTTPException(
             status_code=503, detail="Route planning is temporarily unavailable.",
