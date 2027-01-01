@@ -305,8 +305,9 @@ class _Side:
         found.dist[at[below]], found.ferry[at[below]] = seconds[below] + 1, ferry[below]
         return found
 
-    def work_out(self, found: Found, rows: np.ndarray | None = None) -> None:
-        """Fill in the times below the core, all of them or what ``rows`` need."""
+    def work_out(self, found: Found, limit: float, rows: np.ndarray | None = None) -> None:
+        """Fill in the times below the core, all of them or what ``rows`` need.
+        Places further than ``limit`` seconds count as not reached."""
         n_base, n_newer = len(self.base.places), len(self.newer.places)
         offset = self.n_core + n_base
         base_rows = newer_rows = np.empty(0, np.int64)
@@ -320,6 +321,7 @@ class _Side:
             if rows is None or len(wanted):
                 _work_out(wanted, layer.ip, layer.ix, layer.w, layer.f, first, found.dist,
                           found.ferry)
+        found.dist[found.dist > np.float32(limit + 1)] = 0
 
 
 class RoadShortcuts:
@@ -369,5 +371,5 @@ def compile_kernels() -> None:
                    ("f", file([], np.uint8)))}
     side = _Side(files, files["core_ids"], False, np.array([0]))
     found = side.search(0, 9.0, 1, 1.0)
-    side.work_out(found, np.array([2]))
-    side.work_out(found)
+    side.work_out(found, 9.0, np.array([2]))
+    side.work_out(found, 9.0)

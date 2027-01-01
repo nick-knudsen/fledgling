@@ -48,7 +48,7 @@ def town(tmp_path_factory):
         a, b, seconds = roads[rng.integers(len(roads))]
         part = rng.random()
         hotspots.append((k, a, b, seconds * part, seconds * (1 - part), (b, a) in two_way))
-    for k in range(5):  # passenger ferries to landings off the road network
+    for k in range(60):  # passenger ferries to landings off the road network
         pier = int(rng.integers(n))
         coords.append((lat[pier] + 0.01, lon[pier] + 0.01))
         edges.append((pier, n + k, 1500.0))
@@ -89,6 +89,21 @@ def test_drive_times_match_a_search_over_every_road(town, monkeypatch, few, minu
         reached = np.isfinite(a.seconds) & np.isfinite(b.seconds)
         for field in ("by_ferry", "via_landing", "off_road_m"):
             np.testing.assert_array_equal(getattr(a, field)[reached], getattr(b, field)[reached])
+
+
+def test_a_landing_stands_in_for_a_road_past_the_limit(town, monkeypatch):
+    graph, plain, quick = _both(town)
+    monkeypatch.setattr(graph, "landmass", None)  # every road may be on another shore
+    used = 0
+    for access in (plain, quick):
+        access.road_m[:60] = 0  # a road at the hotspot, a landing 200 m away
+    for minutes in range(10, 100, 10):
+        a = graph.reachable(44.22, -72.7, minutes * 60, plain)
+        b = graph.reachable(44.22, -72.7, minutes * 60, quick)
+        np.testing.assert_array_equal(a.via_landing, b.via_landing)
+        _same(a.seconds, b.seconds, minutes * 60)
+        used += a.via_landing.sum()
+    assert used
 
 
 @pytest.mark.parametrize("few", [0.0, 1.0])

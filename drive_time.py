@@ -587,7 +587,7 @@ class DriveTimeGraph:
         n_all, access = len(access.u), access.subset(near)
         if by is not None:
             search = by.roads.out.search(source, max_seconds)
-            by.roads.out.work_out(search, by.wanted(by.out, near))
+            by.roads.out.work_out(search, max_seconds, by.wanted(by.out, near))
             at_nodes = self._read_off(by.out.subset(near), search.dist, search.ferry)
         else:
             at_nodes = self._search(source, max_seconds, access)
@@ -717,11 +717,11 @@ class DriveTimeGraph:
         direct = out.direct_seconds
         if not np.isfinite(direct):
             return None
-        near = np.union1d(self._within(access, direct + budget_seconds, source, target),
-                          boarding.hotspot)
+        limit = direct + budget_seconds
+        near = np.union1d(self._within(access, limit, source, target), boarding.hotspot)
         side_by_side(
-            lambda: by.roads.out.work_out(out, by.wanted(by.out, near, by.boarding_out)),
-            lambda: by.roads.back.work_out(back, by.wanted(by.back, near, by.boarding_back)))
+            lambda: by.roads.out.work_out(out, limit, by.wanted(by.out, near, by.boarding_out)),
+            lambda: by.roads.back.work_out(back, limit, by.wanted(by.back, near, by.boarding_back)))
         return (direct, out.direct_by_ferry, near,
                 self._read_off(by.out.subset(near), out.dist, out.ferry, by.boarding_out),
                 self._read_off(by.back.subset(near), back.dist, back.ferry, by.boarding_back))
