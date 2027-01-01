@@ -13,14 +13,16 @@
 2. Picks hotspots with enough short, medium and long visits in one season: up to --hotspots per world
    region at random, plus the best ones for species those miss. Keeps one copy of a shared checklist.
 
-It only reads the world file and writes only to OUT_DIR. The result is OUT_DIR/world_sample.parquet; the rest is deleted
-at the end. Runs at the lowest CPU and disk priority and stops itself above 1.5 GB of memory. If it stops after the
-read, running it again carries on from there. The result is eBird data: don't publish it.
+It only reads the world file and writes only to OUT_DIR. The result is OUT_DIR/world_sample.parquet; OUT_DIR/kept.tsv.gz
+holds the sightings kept by the read and is never changed or deleted once complete; other files are deleted at the end.
+Runs at the lowest CPU and disk priority and stops itself above 1.5 GB of memory. If it stops after the read, running it
+again carries on from there. The result is eBird data: don't publish it.
 """
 import argparse
 import contextlib
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -218,56 +220,178 @@ def read_file(src: Path, out: Path, trial_bytes: int | None) -> bool:
     return True
 
 
+PARTS = 64
+SUMMARY_ROWS = 20_000_000
+
+
+@njit(nogil=True, cache=False)
+def route(text, part_of_line, line_end, years, countries):
+    """Which part each line goes to, by its hotspot, so a hotspot's rows end up together. Returns the number of lines."""
+    lines = field = field_start = 0
+    part = 0
+    for i in range(len(text)):
+        c = text[i]
+        if c != 9 and c != 10:
+            continue
+        if field == 2:  # L123456
+            number = 0
+            for j in range(field_start + 1, i):
+                number = number * 10 + text[j] - 48
+            part = (number // 100) % PARTS
+        elif field == 3:
+            countries[(text[field_start] - 65) * 26 + text[field_start + 1] - 65] += 1
+        elif field == 5:
+            d = field_start
+            years[(text[d+1] - 48) * 100 + (text[d+2] - 48) * 10 + text[d+3] - 48] += 1
+        field += 1
+        field_start = i + 1
+        if c == 10:
+            part_of_line[lines] = part
+            line_end[lines] = i + 1
+            lines += 1
+            field = 0
+    return lines
+
+
+@njit(nogil=True, cache=False)
+def gather(text, part_of_line, line_end, lines, out, starts):
+    """The lines sorted by part, in out; part p is out[starts[p]:starts[p + 1]]."""
+    starts[:] = 0
+    begin = 0
+    for k in range(lines):
+        starts[part_of_line[k] + 1] += line_end[k] - begin
+        begin = line_end[k]
+    for p in range(PARTS):
+        starts[p + 1] += starts[p]
+    at = starts[:-1].copy()
+    begin = 0
+    for k in range(lines):
+        size = line_end[k] - begin
+        p = part_of_line[k]
+        out[at[p]:at[p] + size] = text[begin:line_end[k]]
+        at[p] += size
+        begin = line_end[k]
+
+
+def split(rows: Path, parts: Path) -> None:
+    """Deal the kept rows into PARTS files by hotspot, so each can be worked through in little memory."""
+    parts.mkdir(exist_ok=True)
+    years, countries = np.zeros(1000, np.int64), np.zeros(676, np.int64)
+    total = summarized = 0
+    rest = b""
+    print("splitting the kept rows by hotspot (what each stretch of the file holds, as a check on its order):", flush=True)
+
+    def summary() -> None:
+        share = np.cumsum(years) / max(years.sum(), 1)
+        low, mid, high = (2000 + int(np.searchsorted(share, q)) for q in (.1, .5, .9))
+        top = ", ".join(f"{chr(65 + i // 26)}{chr(65 + i % 26)} {countries[i] / countries.sum():.0%}" for i in np.argsort(-countries)[:4])
+        print(f"  rows to {total / 1e6:.0f} million: years {low}-{high}, middle {mid}; {top}", flush=True)
+        years[:] = 0
+        countries[:] = 0
+
+    files = [igzip.open(parts / f"{p}.tsv.gz", "wb", compresslevel=1) for p in range(PARTS)]
+    with igzip.open(rows, "rb") as f:
+        while True:
+            block = f.read(8 << 20)
+            text = rest + block if block else rest
+            cut = text.rfind(b"\n") + 1
+            rest, text = text[cut:], text[:cut]
+            if text:
+                data = np.frombuffer(text, np.uint8)
+                part_of_line, line_end = np.empty(len(data) // 16 + 1, np.int64), np.empty(len(data) // 16 + 1, np.int64)
+                lines = route(data, part_of_line, line_end, years, countries)
+                out, starts = np.empty(len(data), np.uint8), np.empty(PARTS + 1, np.int64)
+                gather(data, part_of_line, line_end, lines, out, starts)
+                for p in range(PARTS):
+                    files[p].write(memoryview(out)[starts[p]:starts[p + 1]])
+                total += lines
+                if total - summarized >= SUMMARY_ROWS:
+                    summarized = total
+                    summary()
+            if not block:
+                break
+    for file in files:
+        file.close()
+    if total > summarized:
+        summary()
+    (parts / "complete").write_text(str(total))
+
+
+def work_through(con: duckdb.DuckDBPyConnection, part: Path, per_bin: int) -> None:
+    """One part: its hotspots that can show a curve, how often species are seen there, and the checklists to take."""
+    for table in ("raw", "lists", "good", "take", "sightings"):
+        con.execute(f"DROP TABLE IF EXISTS {table}")
+    con.execute(f"""CREATE TEMP TABLE raw AS SELECT substr(list, 2)::BIGINT AS list, TRY_CAST(substr(grp, 2) AS BIGINT) AS grp, substr(loc, 2)::BIGINT AS loc,
+            cc, sc, (month(day::DATE) % 12) // 3 AS season, TRY_CAST(mins AS DOUBLE) AS mins, name FROM
+        read_csv('{part}', delim='\t', quote='', escape='', header=false, auto_detect=false, ignore_errors=true, compression='gzip',
+        columns={{'list': 'VARCHAR', 'grp': 'VARCHAR', 'loc': 'VARCHAR', 'cc': 'VARCHAR', 'sc': 'VARCHAR', 'day': 'VARCHAR', 'mins': 'VARCHAR', 'name': 'VARCHAR'}})""")
+    # One copy of a shared checklist. Group ids are made negative so they can't match a checklist's own.
+    con.execute("""CREATE TEMP TABLE lists AS SELECT min(list) AS list, loc, cc, sc, season, arg_min(mins, list) AS mins FROM (
+            SELECT list, any_value(COALESCE(-grp, list)) AS shared, any_value(loc) AS loc, any_value(cc) AS cc, any_value(sc) AS sc,
+                any_value(season) AS season, any_value(mins) AS mins FROM raw GROUP BY list)
+        WHERE mins BETWEEN 5 AND 300 GROUP BY shared, loc, cc, sc, season""")
+    con.execute("""CREATE TEMP TABLE good AS SELECT COALESCE(a.region, b.region, 'Elsewhere') AS region, cc, loc, season, count(*) AS n
+        FROM lists l LEFT JOIN codes a ON a.code = l.sc LEFT JOIN codes b ON b.code = l.cc GROUP BY ALL
+        HAVING count(*) FILTER (mins <= 30) >= 14 AND count(*) FILTER (mins > 30 AND mins < 90) >= 14 AND count(*) FILTER (mins >= 90) >= 14""")
+    con.execute("INSERT INTO cells SELECT * FROM good")
+    con.execute("""CREATE TEMP TABLE sightings AS SELECT DISTINCT l.loc, l.season, l.list, r.name
+        FROM raw r JOIN lists l USING (list) SEMI JOIN good g ON g.loc = l.loc AND g.season = l.season""")
+    con.execute("""INSERT INTO counts SELECT g.region, g.cc, g.loc, g.season, s.name, count(*) AS k, g.n
+        FROM sightings s JOIN good g USING (loc, season) GROUP BY ALL HAVING count(*) >= 5""")
+    con.execute(f"""CREATE TEMP TABLE take AS SELECT l.loc, l.season, l.list, l.mins FROM lists l SEMI JOIN good g ON g.loc = l.loc AND g.season = l.season
+        QUALIFY row_number() OVER (PARTITION BY loc, season, CASE WHEN mins <= 30 THEN 0 WHEN mins < 90 THEN 1 ELSE 2 END ORDER BY hash(list)) <= {per_bin}""")
+    con.execute("INSERT INTO taken SELECT loc, season, list, t.mins, name FROM sightings JOIN take t USING (loc, season, list)")
+
+
 def choose(rows: Path, out_dir: Path, memory: str, hotspots: int, per_bin: int) -> None:
-    scratch = out_dir / "scratch.duckdb"
-    scratch.unlink(missing_ok=True)
+    parts, scratch = out_dir / "parts", out_dir / "scratch.duckdb"
+    if not (parts / "complete").exists():
+        split(rows, parts)
+    for left_over in (scratch, out_dir / "scratch.duckdb.wal"):
+        left_over.unlink(missing_ok=True)
+    shutil.rmtree(out_dir / "duckdb_tmp", ignore_errors=True)
     con = duckdb.connect(str(scratch))
     con.execute(f"SET memory_limit='{memory}'; SET threads=2; SET preserve_insertion_order=false")
     con.execute(f"SET temp_directory='{out_dir / 'duckdb_tmp'}'")
     con.execute("CREATE TABLE codes(code VARCHAR, region VARCHAR)")
     con.executemany("INSERT INTO codes VALUES (?, ?)", [(c, r) for r, cs in REGIONS.items() for c in cs.split()])
-    print("loading what was kept", flush=True)
-    con.execute(f"""CREATE TABLE seen AS SELECT substr(list, 2)::BIGINT AS list, name FROM
-        read_csv('{rows}', delim='\t', quote='', escape='', header=false, auto_detect=false, ignore_errors=true, compression='gzip',
-        columns={{'list': 'VARCHAR', 'grp': 'VARCHAR', 'loc': 'VARCHAR', 'cc': 'VARCHAR', 'sc': 'VARCHAR', 'day': 'VARCHAR', 'mins': 'VARCHAR', 'name': 'VARCHAR'}})""")
-    con.execute(f"""CREATE TABLE lists AS SELECT min(list) AS list, loc, cc, sc, season, arg_min(mins, list) AS mins FROM (
-        SELECT DISTINCT substr(list, 2)::BIGINT AS list, COALESCE(NULLIF(grp, ''), list) AS grp, substr(loc, 2)::BIGINT AS loc, cc, sc,
-            (month(day::DATE) % 12) // 3 AS season, TRY_CAST(mins AS DOUBLE) AS mins FROM
-        read_csv('{rows}', delim='\t', quote='', escape='', header=false, auto_detect=false, ignore_errors=true, compression='gzip',
-        columns={{'list': 'VARCHAR', 'grp': 'VARCHAR', 'loc': 'VARCHAR', 'cc': 'VARCHAR', 'sc': 'VARCHAR', 'day': 'VARCHAR', 'mins': 'VARCHAR', 'name': 'VARCHAR'}}))
-        WHERE mins BETWEEN 5 AND 300 GROUP BY grp, loc, cc, sc, season""")
-    con.execute("""CREATE TABLE cells AS SELECT COALESCE(a.region, b.region, 'Elsewhere') AS region, cc, loc, season, count(*) AS n
-        FROM lists l LEFT JOIN codes a ON a.code = l.sc LEFT JOIN codes b ON b.code = l.cc GROUP BY ALL
-        HAVING count(*) FILTER (mins <= 30) >= 14 AND count(*) FILTER (mins > 30 AND mins < 90) >= 14 AND count(*) FILTER (mins >= 90) >= 14""")
+    con.execute("CREATE TABLE cells(region VARCHAR, cc VARCHAR, loc BIGINT, season BIGINT, n BIGINT)")
+    con.execute("CREATE TABLE counts(region VARCHAR, cc VARCHAR, loc BIGINT, season BIGINT, name VARCHAR, k BIGINT, n BIGINT)")
+    con.execute("CREATE TABLE taken(loc BIGINT, season BIGINT, list BIGINT, mins DOUBLE, name VARCHAR)")
+    started = time.monotonic()
+    for p in range(PARTS):
+        work_through(con, parts / f"{p}.tsv.gz", per_bin)
+        if p % 8 == 7:
+            pace = (time.monotonic() - started) / (p + 1)
+            print(f"looked for hotspots in {p + 1} of {PARTS} parts, about {pace * (PARTS - p - 1) / 60:.0f} minutes left", flush=True)
+    for table in ("raw", "lists", "good", "take", "sightings"):
+        con.execute(f"DROP TABLE IF EXISTS {table}")
     # At random: one season per hotspot, and countries take turns within a region.
     con.execute(f"""CREATE TABLE chosen AS SELECT region, cc, loc, season, 'random' AS why FROM (
-        SELECT *, row_number() OVER (PARTITION BY region, cc ORDER BY hash(loc)) AS turn FROM cells
-        QUALIFY row_number() OVER (PARTITION BY loc ORDER BY hash(loc * 10 + season)) = 1)
+        SELECT *, row_number() OVER (PARTITION BY region, cc ORDER BY hash(loc)) AS turn FROM (
+            SELECT * FROM cells QUALIFY row_number() OVER (PARTITION BY loc ORDER BY hash(loc * 10 + season)) = 1))
         QUALIFY row_number() OVER (PARTITION BY region ORDER BY turn, hash(loc)) <= {hotspots}""")
-    print("counting species per hotspot", flush=True)
-    con.execute("""CREATE TABLE counts AS SELECT c.region, c.cc, c.loc, c.season, s.name, count(*) AS k, c.n
-        FROM cells c JOIN lists l USING (cc, loc, season) JOIN seen s USING (list) GROUP BY ALL HAVING count(*) >= 5""")
     # Species at fewer than 12 of those hotspots get up to 8 more, where they're reported most evenly.
     con.execute("""INSERT INTO chosen SELECT DISTINCT region, cc, loc, season, 'rare species' FROM (
         SELECT c.*, h.loc IS NOT NULL AS have FROM counts c LEFT JOIN chosen h USING (loc, season)
         QUALIFY count(h.loc) OVER (PARTITION BY name) < 12) WHERE NOT have
-        QUALIFY row_number() OVER (PARTITION BY name ORDER BY k / n * (1 - k / n) DESC, loc) <= 8""")
-    con.execute(f"""CREATE TABLE picked AS SELECT c.region, c.cc, c.loc, c.season, c.why, l.list, l.mins FROM lists l JOIN chosen c USING (cc, loc, season)
-        QUALIFY row_number() OVER (PARTITION BY c.loc, c.season, CASE WHEN mins <= 30 THEN 0 WHEN mins < 90 THEN 1 ELSE 2 END ORDER BY hash(list)) <= {per_bin}""")
+        QUALIFY row_number() OVER (PARTITION BY name ORDER BY k / n * (1 - k / n) DESC, loc, season) <= 8""")
     result = out_dir / "world_sample.parquet"
     # One row per species on a checklist.
-    con.execute(f"""COPY (SELECT DISTINCT region, cc, loc, season, why, p.list AS list, mins, name
-        FROM picked p JOIN seen s ON s.list = p.list ORDER BY region, loc, season, list, name)
-        TO '{result}' (FORMAT parquet, COMPRESSION zstd)""")
-    print("\nregion | hotspots | countries | checklists (random picks)")
-    for row in con.execute(f"""SELECT region, count(DISTINCT loc), count(DISTINCT cc), count(DISTINCT list) FROM '{result}' WHERE why = 'random'
-                               GROUP BY 1 ORDER BY 1""").fetchall():
+    con.execute(f"""COPY (SELECT c.region, c.cc, loc, season, c.why, t.list, t.mins, t.name FROM taken t JOIN chosen c USING (loc, season)
+        ORDER BY region, loc, season, list, name) TO '{result}' (FORMAT parquet, COMPRESSION zstd)""")
+    print("\nregion | hotspots that qualify | hotspots | countries | checklists (random picks)")
+    for row in con.execute(f"""SELECT r.region, (SELECT count(DISTINCT loc) FROM cells c WHERE c.region = r.region), r.h, r.c, r.l FROM (
+            SELECT region, count(DISTINCT loc) AS h, count(DISTINCT cc) AS c, count(DISTINCT list) AS l FROM '{result}' WHERE why = 'random'
+            GROUP BY 1) r ORDER BY 1""").fetchall():
         print("  " + " | ".join(map(str, row)))
     total = con.execute(f"SELECT count(DISTINCT list), count(DISTINCT loc), count(DISTINCT loc) FILTER (why <> 'random') FROM '{result}'").fetchall()[0]
     con.close()
     scratch.unlink()
+    shutil.rmtree(parts)
+    shutil.rmtree(out_dir / "duckdb_tmp", ignore_errors=True)
     print(f"\nDone: {result}, {result.stat().st_size / 1e6:.0f} MB, {total[0]:,} checklists at {total[1]:,} hotspots "
-          f"({total[2]:,} added for rarer species).")
+          f"({total[2]:,} added for rarer species).\n{rows} is kept in case the picks need redoing; delete it when they don't.")
 
 
 def be_polite() -> None:
@@ -294,8 +418,7 @@ def main() -> None:
     p.add_argument("source", type=Path)
     p.add_argument("out_dir", type=Path)
     p.add_argument("--trial", action="store_true", help="read only the first 2 GB, to see the pace")
-    p.add_argument("--keep", action="store_true", help="keep the intermediate file")
-    p.add_argument("--memory", default="900MB", help="for DuckDB, after the read")
+    p.add_argument("--memory", default="700MB", help="for DuckDB, after the read")
     p.add_argument("--hotspots", type=int, default=250, help="per region")
     p.add_argument("--per-bin", type=int, default=30, help="short, medium and long checklists per hotspot")
     a = p.parse_args()
@@ -309,8 +432,6 @@ def main() -> None:
     else:
         print(f"{rows} is there already: not reading the world file again")
     choose(rows, a.out_dir, a.memory, a.hotspots, a.per_bin)
-    if not a.keep:
-        rows.unlink()
 
 
 if __name__ == "__main__":
