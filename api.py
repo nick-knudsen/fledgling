@@ -93,6 +93,8 @@ class OptimizeRequest(BaseModel):
     confidence: Confidence = DEFAULT_CONFIDENCE
     # Only the last 5 or 10 years of data; None uses all years.
     recent_years: RecentYears | None = None
+    # Leave out synthetic hotspots (clusters of personal locations).
+    exclude_synthetic: bool = False
     # False skips the eBird lookups, which can be slow. Fetch each hotspot's
     # sightings from /api/hotspots/{locality_id}/recent-species instead.
     include_recent: bool = True
@@ -542,6 +544,7 @@ def run_optimization(req: OptimizeRequest):
             exclude_locality_ids=req.exclude_locality_ids,
             confidence=req.confidence,
             recent_years=req.recent_years,
+            exclude_synthetic=req.exclude_synthetic,
         )
     except RecentDataUnavailable as e:
         raise HTTPException(status_code=422, detail="Recent-years data isn't available yet.") from e
@@ -603,11 +606,13 @@ def search_hotspots(
     countries: Annotated[list[str] | None, Query()] = None,
     states: str | None = None,
     state_counties: str | None = None,
+    exclude_synthetic: bool = False,
 ):
     """Search hotspots by name for autocomplete.
 
     Repeat countries to search several (some country names contain commas). It
-    takes precedence over country. states is comma-separated.
+    takes precedence over country. states is comma-separated. exclude_synthetic
+    leaves out synthetic hotspots, as in /api/optimize.
     """
     if len(q) < 2:
         return []
@@ -640,6 +645,8 @@ def search_hotspots(
 
     con = get_cursor()
     try:
+        if exclude_synthetic and "synthetic" in table_columns(con, "hotspots"):
+            geo_filter += " AND NOT COALESCE(synthetic, false)"
         rows = con.execute(
             f"SELECT locality_id, locality, latitude, longitude, county, state "
             f"FROM hotspots WHERE locality ILIKE ? AND {geo_filter} "

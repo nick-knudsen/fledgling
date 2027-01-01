@@ -154,11 +154,13 @@ def load_candidates(
     confidence: int = DEFAULT_CONFIDENCE,
     max_hotspots: int = MAX_HOTSPOTS,
     recent_years: int | None = None,
+    exclude_synthetic: bool = False,
 ) -> Candidates:
     """Load and prepare the probability matrix from the database.
 
     recent_years (5 or 10) uses only the last that many years of data; None
-    uses all years.
+    uses all years. exclude_synthetic leaves out synthetic hotspots; on a
+    database built before they existed it changes nothing.
 
     Registers life_list_names as a temporary view to avoid storing user data.
 
@@ -207,6 +209,11 @@ def load_candidates(
         geo_filter += f" AND h.locality_id NOT IN ({exclude_placeholders})"
         params.extend(exclude_locality_ids)
 
+    synthetic_col = ("h.synthetic" if "synthetic" in table_columns(con, "hotspots")
+                     else "false")
+    if exclude_synthetic:
+        geo_filter += f" AND NOT COALESCE({synthetic_col}, false)"
+
     # Species are stored as integer ids (see taxa table); filters translate
     # names to ids up front so the big scan never touches strings.
     if target_species:
@@ -232,8 +239,6 @@ def load_candidates(
     detection_prob = wilson_lower_bound_sql(f"r.{k_col}", f"r.{n_col}",
                                             confidence_to_z(confidence))
     window_filter = f"AND r.{k_col} > 0"
-    synthetic_col = ("h.synthetic" if "synthetic" in table_columns(con, "hotspots")
-                     else "false")
 
     # Species first: only (hotspot, species) pairs with a detection of a
     # wanted species in the window are kept, so the limit below never spends a
@@ -389,6 +394,7 @@ def optimize_hotspots(
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
     recent_years: int | None = None,
+    exclude_synthetic: bool = False,
 ) -> OptimizationResult:
     """Main entry point for the hotspot optimizer.
 
@@ -423,6 +429,7 @@ def optimize_hotspots(
                 locality_ids=locality_ids, target_species=target_species,
                 exclude_locality_ids=exclude_locality_ids, confidence=confidence,
                 max_hotspots=max_hotspots, recent_years=recent_years,
+                exclude_synthetic=exclude_synthetic,
             )
             if cands.prob_matrix.size == 0:
                 break
