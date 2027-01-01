@@ -49,3 +49,6 @@ fm = lambda r: f"  {r[0][:30]:30} b {r[1]:.2f} +-{r[2]:.2f}  halves {r[3]:.2f}/{
 rows.sort(key=lambda r: r[1]); print("LOWEST (first minutes matter most)"); print("\n".join(map(fm, rows[:20]))); print("HIGHEST (time keeps paying)"); print("\n".join(map(fm, rows[-20:])))
 print("MOST REPORTED"); print("\n".join(map(fm, sorted(rows, key=lambda r: -r[5])[:20])))
 print("by detections per species: " + "; ".join(f"{a}-{z}: mean b {B[(w>=a)&(w<z)].mean():.2f} (n {((w>=a)&(w<z)).sum()})" for a, z in ((300,1000),(1000,3000),(3000,10000),(10000,10**9)) if ((w>=a)&(w<z)).any()))
+import csv
+with open("species_b.csv", "w", newline="", encoding="utf-8") as f:
+    csv.writer(f).writerows([("species", "b", "se", "half0", "half1", "detections"), *[r[:6] for r in rows]])
