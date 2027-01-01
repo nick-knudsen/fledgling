@@ -1,8 +1,8 @@
 From 24d3aa4b15757e7428f43e9e6a7ca3735b081de1 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Fri, 1 Jan 2027 20:40:33 +0000
-Subject: [PATCH] Faster road searches: time slots instead of a heap, compiled
- in the image
+Subject: [PATCH 1/2] Faster road searches: time slots instead of a heap,
+ compiled in the image
 
 Searches only read times at hotspots that could be in range, and the
 region's hotspots are picked in the database.
@@ -664,6 +664,216 @@ index c26d6ce..b3535d2 100644
 +    # Anything compiled now would hold up the first search after a deploy.
 +    assert [set(k.signatures) - known for k, known in zip(kernels, before, strict=True)] == [
 +        set(), set()]
+-- 
+2.43.0
+
+
+From c3832d5b1390f39df35fdfcac6f441dd2ca0982a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 20:44:13 +0000
+Subject: [PATCH 2/2] Place hotspots on roads as the server starts, and trim
+ the other steps
+
+Snapping points only visits each ring's border cells, so the 3 seconds it
+took for hotspots newer than the graph is nearly gone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CgHo9dC953txie7PCzKBWn
+---
+ api.py               | 67 +++++++++++++++++++++++++++++---------------
+ drive_time.py        | 15 +++++-----
+ hotspot_optimizer.py | 17 +++++------
+ 3 files changed, 61 insertions(+), 38 deletions(-)
+
+diff --git a/api.py b/api.py
+index 0c7b341..cb6e78e 100644
+--- a/api.py
++++ b/api.py
+@@ -7,7 +7,9 @@ import os
+ import re
+ import threading
+ import tomllib
++from collections.abc import AsyncIterator, Iterator
+ from concurrent.futures import ThreadPoolExecutor
++from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+ from datetime import date
+ from pathlib import Path
+@@ -22,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
+ from pydantic import BaseModel, Field
+ 
+ import route_planner
+-from drive_time import DriveTimeGraph, HotspotAccess, get_graph
++from drive_time import DriveTimeGraph, HotspotAccess, Reach, RouteReach, get_graph
+ from hotspot_optimizer import (
+     DEFAULT_CONFIDENCE,
+     date_range_to_days_of_year,
+@@ -43,7 +45,14 @@ EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
+ with open(BASE_DIR / "pyproject.toml", "rb") as f:
+     VERSION: str = tomllib.load(f)["project"]["version"]
+ 
+-app = FastAPI(title="Fledgling", version=VERSION)
++
++@asynccontextmanager
++async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
++    threading.Thread(target=_prepare_drive_times, daemon=True).start()
++    yield
++
++
++app = FastAPI(title="Fledgling", version=VERSION, lifespan=_lifespan)
+ 
+ # Must match hotspot_optimizer.CONFIDENCE_LEVELS (asserted in tests).
+ Confidence = Literal[90, 75, 60]
+@@ -408,6 +417,18 @@ def _get_hotspot_positions(
+     return cached
+ 
+ 
++def _prepare_drive_times() -> None:
++    """Open the road graphs and place their hotspots as the server starts, so
++    the first search after a restart doesn't wait for it."""
++    installed = [r for r in (WORLD_REGION, *DRIVE_REGIONS)
++                 if (r.graph_dir / "meta.json").exists()]
++    for region in installed[:1] if WORLD_REGION in installed else installed:
++        try:
++            _get_hotspot_positions(region)
++        except Exception:  # the search itself reports what's wrong
++            logger.exception("Couldn't prepare drive times for %s", region.name)
++
++
+ # Off-road distances shorter than this aren't worth showing (most hotspots are
+ # a few hundred metres from their road point - a park's centroid, a trailhead).
+ MIN_OFF_ROAD_KM_SHOWN = 1.0
+@@ -443,16 +464,22 @@ def drive_time_filter_hotspots(
+     if reach is None:
+         return {}
+     found = np.flatnonzero(np.isfinite(reach.seconds))
+-    out = {}
+-    for i in found:
+-        km = float(reach.off_road_m[i]) / 1000
+-        out[int(ids[i])] = DriveInfo(
+-            minutes=max(1, round(float(reach.seconds[i]) / 60)),
++    return dict(zip(ids[found].tolist(), _drive_infos(reach.seconds, reach, found), strict=True))
++
++
++def _drive_infos(seconds: np.ndarray, reach: Reach | RouteReach,
++                 rows: np.ndarray) -> Iterator[DriveInfo]:
++    """How each of these hotspots is reached, ``seconds`` from the start."""
++    for s, m, ferry, landing in zip(seconds[rows].tolist(), reach.off_road_m[rows].tolist(),
++                                    reach.by_ferry[rows].tolist(),
++                                    reach.via_landing[rows].tolist(), strict=True):
++        km = m / 1000
++        yield DriveInfo(
++            minutes=max(1, round(s / 60)),
+             off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
+-            by_ferry=bool(reach.by_ferry[i]),
+-            from_landing=bool(reach.via_landing[i]),
++            by_ferry=ferry,
++            from_landing=landing,
+         )
+-    return out
+ 
+ 
+ def _drive_fields(info: DriveInfo | None) -> dict:
+@@ -684,22 +711,16 @@ def route_detour_hotspots(
+     reach = graph.route_detours(*origin, *destination, extra_minutes * 60, access)
+     if reach is None:
+         return None
+-    out = {}
+     near = np.flatnonzero(np.isfinite(reach.detour_seconds))
+-    for i in near:
+-        km = float(reach.off_road_m[i]) / 1000
+-        info = DriveInfo(
+-            minutes=max(1, round(float(reach.from_origin_seconds[i]) / 60)),
+-            off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
+-            by_ferry=bool(reach.by_ferry[i]),
+-            from_landing=bool(reach.via_landing[i]),
+-        )
++    out = {}
++    for lid, there, back, info in zip(
++        ids[near].tolist(), reach.from_origin_seconds[near].tolist(),
++        reach.to_destination_seconds[near].tolist(),
++        _drive_infos(reach.from_origin_seconds, reach, near), strict=True,
++    ):
+         # A stop's own ferry flag is for a ferry the direct drive doesn't
+         # already cross (that one gets the trip's ferry note).
+-        cand = RouteCandidate(float(reach.from_origin_seconds[i]),
+-                              float(reach.to_destination_seconds[i]),
+-                              info.by_ferry and not reach.direct_by_ferry)
+-        out[int(ids[i])] = (cand, info)
++        out[lid] = (RouteCandidate(there, back, info.by_ferry and not reach.direct_by_ferry), info)
+     return RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
+                         DriveBetweenHotspots(graph, ids[near], access.subset(near)))
+ 
+diff --git a/drive_time.py b/drive_time.py
+index a9dc8d5..b41a245 100644
+--- a/drive_time.py
++++ b/drive_time.py
+@@ -349,11 +349,12 @@ def _snap_points(lats, lons, node_lat, node_lon, snap_nodes, cell_start,
+             for r in range(r0 - ring, r0 + ring + 1):
+                 if r < 0 or r >= n_rows:
+                     continue
+-                for c in range(c0 - ring, c0 + ring + 1):
++                # Only the new ring's border: whole rows at the top and bottom,
++                # the two end cells of those between.
++                step = 1 if abs(r - r0) == ring else 2 * ring
++                for c in range(c0 - ring, c0 + ring + 1, step):
+                     if c < 0 or c >= n_cols:
+                         continue
+-                    if max(abs(r - r0), abs(c - c0)) != ring:
+-                        continue  # only the new ring's border cells
+                     cell = r * n_cols + c
+                     for k in range(cell_start[cell], cell_start[cell + 1]):
+                         node = snap_nodes[k]
+@@ -362,10 +363,10 @@ def _snap_points(lats, lons, node_lat, node_lon, snap_nodes, cell_start,
+                             best_d, best = d, node
+             # A node found within `ring` cells is at most (ring+1) cells away;
+             # anything in later rings is at least `ring` cells away. Stop once
+-            # the best is closer than the next ring could possibly be.
+-            if best >= 0 and best_d <= ring * cell_deg * 111_000.0 * math.cos(
+-                math.radians(min(abs(lat) + cell_deg * (ring + 1), 89.0))
+-            ):
++            # the best, or the limit, is closer than the next ring could be.
++            next_m = ring * cell_deg * 111_000.0 * math.cos(
++                math.radians(min(abs(lat) + cell_deg * (ring + 1), 89.0)))
++            if best_d <= next_m or max_m < next_m:
+                 break
+         if best >= 0 and best_d <= max_m:
+             out_node[p] = best
+diff --git a/hotspot_optimizer.py b/hotspot_optimizer.py
+index 4d8d7a0..1d789f7 100644
+--- a/hotspot_optimizer.py
++++ b/hotspot_optimizer.py
+@@ -262,8 +262,9 @@ def load_candidates(
+     best_excluded = np.ma.filled(got["best_excluded_gain"][:1].astype(np.float64), np.nan)[0]
+     best_excluded_gain = None if np.isnan(best_excluded) else float(best_excluded)
+ 
+-    hotspot_idx, row_codes = np.unique(np.asarray(got["hotspot_idx"]), return_inverse=True)
+-    species_idx, col_codes = np.unique(np.asarray(got["species_idx"]), return_inverse=True)
++    got_hotspots, got_species = np.asarray(got["hotspot_idx"]), np.asarray(got["species_idx"])
++    hotspot_idx = np.flatnonzero(np.bincount(got_hotspots))
++    species_idx = np.flatnonzero(np.bincount(got_species))
+     hotspot_info = con.execute(
+         "SELECT hotspot_idx, locality_id, locality, latitude, longitude, county, state "
+         "FROM hotspots WHERE hotspot_idx IN (SELECT unnest(?::BIGINT[])) ORDER BY locality_id",
+@@ -276,12 +277,12 @@ def load_candidates(
+     species_list = [name for name, _ in species]
+ 
+     # Dense (hotspot x species) matrix, rows by locality_id and columns by name.
+-    row_of = np.empty(len(hotspot_idx), np.int64)
+-    row_of[np.searchsorted(hotspot_idx, hotspot_info.pop("hotspot_idx"))] = np.arange(len(row_of))
+-    col_of = np.empty(len(species_idx), np.int64)
+-    col_of[np.searchsorted(species_idx, [i for _, i in species])] = np.arange(len(col_of))
+-    prob_matrix = np.zeros((len(row_of), len(col_of)), dtype=np.float64)
+-    prob_matrix[row_of[row_codes], col_of[col_codes]] = got["detection_prob"]
++    row_of = np.zeros(int(hotspot_idx[-1]) + 1, np.int64)
++    row_of[hotspot_info.pop("hotspot_idx").to_numpy()] = np.arange(len(hotspot_idx))
++    col_of = np.zeros(int(species_idx[-1]) + 1, np.int64)
++    col_of[[i for _, i in species]] = np.arange(len(species))
++    prob_matrix = np.zeros((len(hotspot_idx), len(species)), dtype=np.float64)
++    prob_matrix[row_of[got_hotspots], col_of[got_species]] = got["detection_prob"]
+ 
+     return Candidates(hotspot_info, prob_matrix, species_list, num_qualifying, best_excluded_gain)
+ 
 -- 
 2.43.0
 
