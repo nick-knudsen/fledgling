@@ -42,6 +42,8 @@ Entries from before 1.0.0 are grouped by date only.
   Checklists shared with others don't count towards that half; `--no-solo-observer-share` counts them.
 - Busy homes (200 or more checklists, nearly all of them one observer's stationary counts) are left out of real and
   synthetic hotspots. `--home-checklists 0` turns that off.
+- The pipeline processes small regions (most counties and countries) four at a time, sharing the same memory limit;
+  `--parallel-regions 1` turns it off.
 - Each country's pass no longer copies place and species names onto every sighting it reads. Vermont, county by county,
   went from about 34 s to 25 s; every table is unchanged.
 - Each country's pass counts species by number instead of by name, and puts the names back at the end. Vermont's pass

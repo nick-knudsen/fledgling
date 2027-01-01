@@ -6,6 +6,7 @@ rolling 7-day window that wraps across the year boundary; and, for the region
 tables, eBird's 48 bar chart weeks over every complete checklist.
 """
 
+import logging
 import random
 import shutil
 import subprocess
@@ -326,6 +327,49 @@ def test_pipeline_matches_reference(pipeline_env, max_rows):
         "relOct-2026"
     )
     con.close()
+
+
+def test_small_regions_side_by_side(pipeline_env, monkeypatch):
+    paths, world, rows = pipeline_env
+    regions = ep.split_world_file(world, "1GB")
+    ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
+    calls, process_region = [], ep.process_region
+
+    def fail_ca_on_a_share(code, path, memory_limit, options=None):
+        calls.append((code, memory_limit, "threads" in options))
+        if code == "CA" and "threads" in options:
+            return None
+        return process_region(code, path, memory_limit, options)
+
+    monkeypatch.setattr(ep, "process_region", fail_ca_on_a_share)
+    totals, failed = ep.process_regions(regions, "1GB", 10_000_000,
+                                        options={"latest_year": LATEST_YEAR,
+                                                 "exclude_exotic": ("X",)}, parallel=2)
+    assert failed == []
+    # Each got half the memory; the one that failed was tried again with all of it.
+    assert sorted(calls[:2]) == [("CA", "0.5GB", True), ("US", "0.5GB", True)]
+    assert calls[2:] == [("CA", "1GB", False)]
+    assert ep.get_processed_regions(paths["COMBINED_STAGING"]) == {"US", "CA"}
+    assert not any(path.exists() for _, path, _ in regions)
+    assert not list(paths["TEMP_DIR"].glob("spill_*"))
+
+    fdp.finalize_database(paths["COMBINED_STAGING"], paths["COMBINED_NEW"], "1GB",
+                          str(paths["TEMP_DIR"]))
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    actual = {(loc, w, doy, sp): (k, n)
+              for loc, w, doy, sp, k, n in con.execute(LONG_DETECTION_COUNTS).fetchall()}
+    stored = con.execute("SELECT COUNT(*) FROM hotspots").fetchone()
+    con.close()
+    assert actual == _reference_counts(rows)
+    assert stored == (totals["hotspots"],)
+
+
+def test_log_lines_name_a_region_running_beside_others():
+    record = logging.LogRecord("x", logging.INFO, "", 0, "  Filtering vagrants...", None, None)
+    formatter = ep.RegionFormatter("%(levelname)s %(message)s")
+    assert formatter.format(record) == "INFO   Filtering vagrants..."
+    record.threadName = "region US-VT-007"
+    assert formatter.format(record) == "INFO   [US-VT-007]  Filtering vagrants..."
 
 
 @pytest.mark.parametrize("max_rows", [10_000_000, 1], ids=["whole-country", "subdivided"])
