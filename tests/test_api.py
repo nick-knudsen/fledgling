@@ -831,7 +831,7 @@ def test_synthetic_hotspots_look_up_sightings_nearby(monkeypatch, sample_db_path
     urls = _record_ebird_calls(monkeypatch, sample_db_path)
     assert api.fetch_recent_species(-5001) == {"Blue Jay"}
     assert urls == ["https://api.ebird.org/v2/data/obs/geo/recent"
-                    "?lat=44.123456&lng=-72.654321&dist=0.5&back=30"]
+                    "?lat=44.123456&lng=-72.654321&dist=1&back=30"]
 
 
 def test_real_hotspots_look_up_their_own_sightings(monkeypatch, sample_db_path):

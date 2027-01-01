@@ -2183,7 +2183,7 @@ function showRecentSightings(localityId) {
 // Unofficial hotspots aren't on eBird, so theirs are all sightings nearby
 // (NEARBY_KM in api.py).
 function recentPlace(h) {
-    return h.synthetic ? "within 500 m" : "here";
+    return h.synthetic ? "within 1 km" : "here";
 }
 
 function recentNote(h) {
@@ -2225,7 +2225,7 @@ function speciesRows(h, species) {
 
 function speciesTable(h) {
     const total = h.target_species.length;
-    const recentHeading = `Reported${h.synthetic ? " within 500&nbsp;m" : ""} in the last 30 days?`;
+    const recentHeading = `Reported${h.synthetic ? " within 1&nbsp;km" : ""} in the last 30 days?`;
     return `
         <div class="recent-note">${recentNote(h)}</div>
         <table>

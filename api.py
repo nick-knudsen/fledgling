@@ -103,7 +103,7 @@ class OptimizeRequest(BaseModel):
 EBIRD_TIMEOUT_SECONDS = 30
 
 # How far around a synthetic hotspot to look for recent sightings.
-NEARBY_KM = 0.5
+NEARBY_KM = 1
 
 # The recent-species endpoint's eBird requests run in their own threads. In the
 # pool FastAPI runs the other endpoints in, a hanging eBird could use up every
