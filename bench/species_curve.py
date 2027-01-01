@@ -52,3 +52,5 @@ print("by detections per species: " + "; ".join(f"{a}-{z}: mean b {B[(w>=a)&(w<z
 import csv
 with open("species_b.csv", "w", newline="", encoding="utf-8") as f:
     csv.writer(f).writerows([("species", "b", "se", "half0", "half1", "detections"), *[r[:6] for r in rows]])
+keep = [s for s in LL if N[s] >= 30]
+np.savez("species_ll.npz", bs=BS, names=np.array(keep, str), ll=np.array([LL[s] for s in keep]), n=np.array([N[s] for s in keep]))
