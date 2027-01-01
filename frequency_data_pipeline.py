@@ -62,7 +62,7 @@ _EBD_FILTER = """
 """
 
 
-def ebd_source_sql(path: str | Path, trimmed: str | None = None) -> str:
+def ebd_source_sql(path: str | Path, columns: str | None = None) -> str:
     """SELECT over a raw EBD TSV (plain or .gz) yielding filtered, normalized rows.
 
     Everything is read as VARCHAR and cast explicitly: the sniffer only samples
@@ -70,17 +70,17 @@ def ebd_source_sql(path: str | Path, trimmed: str | None = None) -> str:
     would otherwise fail hours in. Rows with the wrong number of fields are
     skipped, as the old line-by-line splitter did.
 
-    trimmed: a read_csv call to use instead of the file, over EBD_COLUMNS with the
-    ids already reduced to their numbers (see open_ebd).
+    columns: a table to read instead of the file, with EBD_COLUMNS and the ids
+    already reduced to their numbers (see open_ebd).
     """
-    if trimmed:
-        source = trimmed
+    if columns:
+        source = columns
     else:
         source = (f"read_csv('{path}', delim='\\t', quote='', escape='', header=true, "
                   "all_varchar=true, ignore_errors=true)")
 
     def number(column: str) -> str:
-        digits = column if trimmed else f"REGEXP_EXTRACT({column}, '(\\d+)$')"
+        digits = column if columns else f"REGEXP_EXTRACT({column}, '(\\d+)$')"
         return f"TRY_CAST({digits} AS BIGINT)"
 
     return f"""
@@ -121,23 +121,27 @@ EBD_COLUMNS = {
 
 
 @contextlib.contextmanager
-def open_ebd(path: "str | Path | GzFile") -> Iterator[str]:
-    """ebd_source_sql(path), to be read once inside the `with` block. A .gz is
-    unpacked by world_reader, about a quarter faster than by DuckDB, where that
-    can run: it needs isal (the pipeline group) and named pipes (not Windows). A
-    GzFile, such as one inside a tar, can only be read that way."""
+def open_ebd(con, path: "str | Path | GzFile") -> Iterator[str]:
+    """ebd_source_sql(path), for con to read once inside the `with` block. A .gz is
+    read by world_reader, in about two thirds of the time DuckDB takes, if isal (in
+    the pipeline group) is installed. A GzFile, such as one inside a tar, can only
+    be read that way."""
     in_tar = not isinstance(path, str | Path)
     if in_tar or str(path).endswith(".gz"):
         try:
-            from world_reader import gz_file, trimmed_columns
+            from world_reader import gz_file, open_columns
         except ImportError as e:
             if in_tar:
                 raise
             log.warning(f"  Reading the .gz with DuckDB alone, which is slower: {e}")
         else:
             gz = gz_file(path) if isinstance(path, str | Path) else path
-            with trimmed_columns(gz, EBD_COLUMNS) as trimmed:
-                yield ebd_source_sql(str(gz), trimmed)
+            with open_columns(gz, EBD_COLUMNS) as columns:
+                con.register("_ebd_columns", columns)
+                try:
+                    yield ebd_source_sql(str(gz), "_ebd_columns")
+                finally:
+                    con.unregister("_ebd_columns")
             return
     yield ebd_source_sql(str(path))
 
