@@ -27,7 +27,9 @@ handy for local development):
 
 import logging
 import os
+import shutil
 import sys
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -37,6 +39,10 @@ import regions as regions_stage
 from hotspot_optimizer import window_count_columns
 
 log = logging.getLogger("ebird_pipeline")
+
+# Held while the staging database is open: regions run side by side in threads,
+# and DuckDB refuses to open one file twice in a process.
+STAGING_LOCK = threading.Lock()
 
 ROLLING_HALF_WINDOW = 3  # days either side of the target day: a 7-day window
 DAYS_IN_YEAR = 366  # DAYOFYEAR() ranges 1..366; the window wraps modulo this
@@ -250,7 +256,7 @@ REGION_LEVELS = (
 
 def run_pipeline(region_code, input_path, combined_db_path,
                  memory_limit="2GB", temp_dir="data/tmp", latest_year=None,
-                 synthetic_members_path=None, exclude_exotic=()):
+                 synthetic_members_path=None, exclude_exotic=(), threads=None):
     """Process one region's observations and append them to the staging DB.
 
     Intermediate tables live in an in-memory scratch DuckDB, which spills to
@@ -260,7 +266,8 @@ def run_pipeline(region_code, input_path, combined_db_path,
     right for a single-region build). synthetic_members_path is a Parquet file
     from synthetic_hotspots.py mapping personal locations to hotspots.
     exclude_exotic lists eBird exotic codes whose observations are dropped
-    (X escapee, P provisional, N naturalized).
+    (X escapee, P provisional, N naturalized). threads limits DuckDB's (default:
+    one per core).
 
     Returns {"hotspots": int, "wilson_rows": int} on success.
     """
@@ -273,16 +280,23 @@ def run_pipeline(region_code, input_path, combined_db_path,
     # In memory rather than a file: a 10M-row piece ran in 3.4 s instead of
     # 5.2 s, peaking at 1.9 GB on a 2 GB limit (1.5 GB with a file).
     con = dk.connect()
-    configure(con, memory_limit, temp_dir)
+    # Its own folder: DuckDBs running side by side would overwrite each other's
+    # spill files, which have the same names.
+    spill_dir = os.path.join(temp_dir, f"spill_{region_code}")
+    configure(con, memory_limit, spill_dir)
+    if threads:
+        con.execute(f"SET threads = {int(threads)}")
 
     try:
         members_sql = (f"SELECT * FROM read_parquet('{synthetic_members_path}')"
                        if synthetic_members_path else None)
         build_region_tables(con, _source_sql(input_path), latest_year, members_sql,
                             exclude_exotic)
-        stats = _insert_into_combined(con, combined_db_path)
+        with STAGING_LOCK:
+            stats = _insert_into_combined(con, combined_db_path)
     finally:
         con.close()
+        shutil.rmtree(spill_dir, ignore_errors=True)
 
     return stats
 

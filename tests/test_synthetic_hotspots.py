@@ -309,10 +309,10 @@ def test_collecting_in_pieces_gives_the_same_locations():
 
 
 def test_share_of_a_memory_limit():
-    assert syn._share_of("2GB", 0.5) == "1GB"
-    assert syn._share_of("1.5 GiB", 0.2) == "0.3GiB"
+    assert syn.share_of("2GB", 0.5) == "1GB"
+    assert syn.share_of("1.5 GiB", 0.2) == "0.3GiB"
     with pytest.raises(ValueError, match="80%"):
-        syn._share_of("80%", 0.5)
+        syn.share_of("80%", 0.5)
 
 
 def test_a_guide_on_every_shared_checklist_does_not_drop_a_lodge():
