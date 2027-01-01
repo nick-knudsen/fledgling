@@ -18,7 +18,7 @@ What a plan costs, out of a total extra-time budget B (decisions of Dec 31):
 - The time spent birding. Stays aren't fixed: detection odds grow with time,
   fastest at first, so a hotspot whose checklists find a species with
   probability p finds it in t minutes with 1 - (1 - p) ** effort(t), where
-  effort(t) = (t / 60) ** 0.6 (``REFERENCE_MINUTES``, ``EFFORT_EXPONENT``).
+  effort(t) = (t / 60) ** 0.525 (``REFERENCE_MINUTES``, ``EFFORT_EXPONENT``).
   The optimizer hands out stay time in ``STAY_CHUNK_MINUTES`` chunks to
   whichever stop gains most.
 
@@ -65,9 +65,10 @@ MAX_STAY_MINUTES = 180
 # hour there finds, until the database keeps checklist durations.
 REFERENCE_MINUTES = 60.0
 # How finding birds slows during a visit: 1 would make every minute as good as
-# the first. 0.6 fits species against checklist length best on 145,890 complete
-# Vermont checklists of 5 to 300 minutes.
-EFFORT_EXPONENT = 0.6
+# the first. 0.525 fits species against checklist length best on complete
+# checklists from 5,431 hotspots around the world (2015 on). Curves per region,
+# family or species fit a little better but hardly change the recommended stops.
+EFFORT_EXPONENT = 0.525
 # Hotspots this close (straight line) are priced by the drive between them.
 PAIR_RADIUS_M = 12_000.0
 # The best hotspots by expected targets that may be paired up as one step.

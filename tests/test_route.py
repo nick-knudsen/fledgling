@@ -301,7 +301,7 @@ def test_detection_odds_grow_with_time_spent():
     f = _fitter([[0.6]], [10], [50], 60)
     assert REFERENCE_MINUTES == 60
     plan = route_planner._Plan([0], {0: 30})
-    assert 1 - f.miss(plan)[0] == pytest.approx(1 - 0.4 ** (0.5 ** 0.6))
+    assert 1 - f.miss(plan)[0] == pytest.approx(1 - 0.4 ** (0.5 ** 0.525))
 
 
 def test_two_equal_stops_beat_one_long_stay():
