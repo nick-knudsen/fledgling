@@ -45,13 +45,35 @@ def test_normalize_name(name, key):
     assert syn.normalize_name(name) == key
 
 
-def test_agreed_name_needs_enough_observers():
+def test_name_needs_enough_observers():
     names = ["Gore Rd", "Gore Road", "gore rd", "My yard", "Spot"]
     observers = [[1], [2], [3], [4], [5]]
-    assert syn.agreed_name(names, observers, 5, CONFIG) == "Gore Rd"
-    assert syn.agreed_name(names[:2] + names[3:], observers[:4], 4, CONFIG) is None  # 2 agree
-    # 3 agree, but not 40% of 10 observers.
-    assert syn.agreed_name(names, observers, 10, CONFIG) is None
+    assert syn.name_votes(names, observers) == ("Gore Rd", 3)
+    assert syn.name_is_agreed(3, 5, CONFIG)
+    assert not syn.name_is_agreed(2, 4, CONFIG)  # only 2 agree
+    assert not syn.name_is_agreed(3, 10, CONFIG)  # 3 agree, but not 40% of the observers
+
+
+def test_tiles_come_back_from_the_workers_in_order():
+    def tile(first_id, n):
+        lat, lon = _points((44.05, -73.10), n, seed=first_id)
+        ids = np.arange(first_id, first_id + n)
+        observers = [np.arange(i % 4, dtype=np.int64) for i in range(n)]  # some have none
+        return pd.DataFrame({
+            "locality_id": ids, "latitude": lat, "longitude": lon, "locality": "Gore Rd",
+            "tile": str(first_id), "country": "c", "state": "s", "county": "c",
+            "observers": observers, "observer_checklists": [o + 1 for o in observers],
+            "observer_solo_checklists": observers, "checklists": 5, "stationary_share": 0.0})
+
+    none = pd.DataFrame({"locality_id": [], "latitude": [], "longitude": [], "locality": []})
+    config = syn.SyntheticConfig(min_cluster_size=3, workers=2)
+    jobs = [(tile(first_id, n), none, config) for first_id, n in ((1, 5), (100, 40), (900, 12))]
+    with syn.worker_pool(config) as pool:
+        apart = syn._process_tiles(jobs, pool)
+    here = syn._process_tiles(jobs, None)
+    assert [[(s, ids.tolist()) for s, ids in clusters] for _, clusters in apart] == [
+        [(s, ids.tolist()) for s, ids in clusters] for _, clusters in here]
+    assert [clusters[0][0]["tile"] for _, clusters in here] == ["1", "100", "900"]
 
 
 def _points(center, n, spread_deg=0.0004, seed=0):

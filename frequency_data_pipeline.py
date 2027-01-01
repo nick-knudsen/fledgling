@@ -2,11 +2,11 @@
 
 Two stages:
 
-1. run_pipeline() processes one region's observations into a *staging*
-   database: a `hotspots` table and a `region_counts` table of rolling 7-day
-   detection counts (k = checklists detecting the species, n = checklists)
-   keyed by (locality_id, day_of_year, common_name), and `region_names`: the
-   name and parent of every country, state and county in the data.
+1. run_pipeline() processes one region's observations into *staging*: a
+   database with a `hotspots` table and `region_names` (the name and parent of
+   every country, state and county in the data), and beside it a Parquet file of
+   rolling 7-day detection counts (k = checklists detecting the species, n =
+   checklists) keyed by (locality_id, day_of_year, common_name).
 2. finalize_database() rewrites the accumulated staging data into the compact
    serving layout the app queries: integer surrogate keys for hotspots
    (assigned in geographic order) and species, sorted by
@@ -26,6 +26,7 @@ import os
 import shutil
 import sys
 import threading
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -120,17 +121,7 @@ STAGING_SCHEMA = """
         total_checklists BIGINT,
         synthetic BOOLEAN
     );
-    CREATE TABLE IF NOT EXISTS {prefix}region_counts (
-        locality_id BIGINT,
-        day_of_year USMALLINT,
-        common_name VARCHAR,
-        k UINTEGER,
-        n UINTEGER,
-        k_10y UINTEGER,
-        n_10y UINTEGER,
-        k_5y UINTEGER,
-        n_5y UINTEGER
-    );
+    CREATE TABLE IF NOT EXISTS {prefix}count_files (file VARCHAR);
     CREATE TABLE IF NOT EXISTS {prefix}region_names (
         region_code VARCHAR,
         level VARCHAR,
@@ -138,6 +129,22 @@ STAGING_SCHEMA = """
         parent_code VARCHAR
     );
 """
+
+
+def staged_counts_dir(staging_db_path) -> Path:
+    """Where the regions' region_counts go, one Parquet file each; the staging
+    database's count_files lists the finished ones. In the staging database
+    itself, every region took longer to add than the last: a small one went from
+    0.3 s to 1.1 s over the December 2026 world build (948M rows)."""
+    path = Path(staging_db_path)
+    return path.with_name(path.stem + "_counts")
+
+
+def remove_staging(staging_db_path) -> None:
+    """Delete a staging database and its count files."""
+    Path(staging_db_path).unlink(missing_ok=True)
+    shutil.rmtree(staged_counts_dir(staging_db_path), ignore_errors=True)
+
 
 # Columns the observation source must have. A world split written before the
 # region tables existed lacks these (it only held hotspot rows).
@@ -205,7 +212,7 @@ REGION_LEVELS = (
 
 def run_pipeline(region_code, input_path, combined_db_path,
                  memory_limit="2GB", temp_dir="data/tmp", latest_year=None,
-                 synthetic_members_path=None, exclude_exotic=(), threads=None):
+                 synthetic_members_path=None, exclude_exotic=(), threads=None, where=None):
     """Process one region's observations and append them to the staging DB.
 
     Intermediate tables live in an in-memory scratch DuckDB, which spills to
@@ -216,7 +223,8 @@ def run_pipeline(region_code, input_path, combined_db_path,
     from synthetic_hotspots.py mapping personal locations to hotspots.
     exclude_exotic lists eBird exotic codes whose observations are dropped
     (X escapee, P provisional, N naturalized). threads limits DuckDB's (default:
-    one per core).
+    one per core). where is a SQL condition picking the rows of input_path that
+    belong to the region (default: all).
 
     Returns {"hotspots": int, "wilson_rows": int} on success.
     """
@@ -239,10 +247,11 @@ def run_pipeline(region_code, input_path, combined_db_path,
     try:
         members_sql = (f"SELECT * FROM read_parquet('{synthetic_members_path}')"
                        if synthetic_members_path else None)
-        build_region_tables(con, _source_sql(input_path), latest_year, members_sql,
-                            exclude_exotic)
-        with STAGING_LOCK:
-            stats = _insert_into_combined(con, combined_db_path)
+        source = _source_sql(input_path)
+        if where:
+            source = f"SELECT * FROM ({source}) WHERE {where}"
+        build_region_tables(con, source, latest_year, members_sql, exclude_exotic)
+        stats = _insert_into_combined(con, combined_db_path, region_code)
     finally:
         con.close()
         shutil.rmtree(spill_dir, ignore_errors=True)
@@ -554,24 +563,50 @@ def count_rows(con, table: str) -> int:
     return row[0]
 
 
-def _insert_into_combined(con, combined_db_path):
-    """ATTACH the staging DB and append this region's tables to it."""
+def _insert_into_combined(con, combined_db_path, region_code):
+    """Write this region's counts to a file of their own (staged_counts_dir) and
+    append its other tables to the staging DB."""
     log.info(f"  Inserting into {combined_db_path}...")
-    con.execute(f"ATTACH '{combined_db_path}' AS combined")
-    con.execute(STAGING_SCHEMA.format(prefix="combined."))
+    counts_dir = staged_counts_dir(combined_db_path)
+    counts_dir.mkdir(parents=True, exist_ok=True)
+    # A name of its own each time, so a rerun never replaces a listed file.
+    file = f"{region_code}-{uuid.uuid4().hex}.parquet"
+    con.execute(f"COPY region_counts TO '{counts_dir / file}' (FORMAT parquet, COMPRESSION zstd)")
 
-    # One transaction, so a crash can't leave some of a region's tables in
-    # staging without the region being recorded as processed.
-    con.execute("BEGIN TRANSACTION")
-    for table in ("hotspots", "region_counts", "region_names"):
-        con.execute(f"INSERT INTO combined.{table} BY NAME SELECT * FROM {table}")
-    con.execute("COMMIT")
-    stats = {
+    with STAGING_LOCK:
+        con.execute(f"ATTACH '{combined_db_path}' AS combined")
+        con.execute(STAGING_SCHEMA.format(prefix="combined."))
+        # One transaction, so a crash can't leave only some of a region's tables
+        # in staging. A file it didn't get to list is ignored.
+        con.execute("BEGIN TRANSACTION")
+        for table in ("hotspots", "region_names"):
+            con.execute(f"INSERT INTO combined.{table} BY NAME SELECT * FROM {table}")
+        con.execute("INSERT INTO combined.count_files VALUES (?)", [file])
+        con.execute("COMMIT")
+        con.execute("DETACH combined")
+    return {
         "hotspots": count_rows(con, "hotspots"),
         "wilson_rows": count_rows(con, "region_counts"),
     }
-    con.execute("DETACH combined")
-    return stats
+
+
+def staged_counts_sql(con, staging_db_path) -> str:
+    """A SELECT of every region's counts, for a con with the staging DB attached
+    as stg."""
+    tables = {r[0] for r in con.execute(
+        "SELECT table_name FROM duckdb_tables() WHERE database_name = 'stg'").fetchall()}
+    files = [str(staged_counts_dir(staging_db_path) / f) for (f,) in con.execute(
+        "SELECT file FROM stg.count_files ORDER BY file").fetchall()
+    ] if "count_files" in tables else []
+    parts = []
+    if files:
+        listed = ", ".join("'" + f.replace("'", "''") + "'" for f in files)
+        parts.append(f"SELECT * FROM read_parquet([{listed}], hive_partitioning = false)")
+    if "region_counts" in tables:  # from before the counts had files of their own
+        parts.append("SELECT * FROM stg.region_counts")
+    if not parts:
+        raise RuntimeError(f"{staging_db_path} has no processed regions")
+    return " UNION ALL BY NAME ".join(parts)
 
 
 def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
@@ -590,6 +625,8 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
     try:
         configure(con, memory_limit, temp_dir)
         con.execute(f"ATTACH '{staging_db_path}' AS stg (READ_ONLY)")
+        con.execute("CREATE TEMP VIEW staged_counts AS "
+                    + staged_counts_sql(con, staging_db_path))
 
         log.info("  Assigning hotspot and species ids...")
         # Geographic order: a country/state/county filter then selects a
@@ -606,7 +643,7 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         CREATE TABLE taxa AS
         SELECT (ROW_NUMBER() OVER (ORDER BY common_name))::USMALLINT AS species_idx,
             common_name
-        FROM (SELECT DISTINCT common_name FROM stg.region_counts);
+        FROM (SELECT DISTINCT common_name FROM staged_counts);
         """)
 
         assign_missing_counties(con)
@@ -617,13 +654,13 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         CREATE TABLE detection_counts AS
         SELECT r.day_of_year, h.hotspot_idx, t.species_idx,
             r.* EXCLUDE (locality_id, day_of_year, common_name)
-        FROM stg.region_counts r
+        FROM staged_counts r
         JOIN hotspots h USING (locality_id)
         JOIN taxa t USING (common_name)
         ORDER BY r.day_of_year, h.hotspot_idx, t.species_idx;
         """)
 
-        staged = count_rows(con, "stg.region_counts")
+        staged = count_rows(con, "staged_counts")
         written = count_rows(con, "detection_counts")
         if staged != written:
             raise RuntimeError(
@@ -652,7 +689,7 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         info.update(dataset_info or {})
         con.executemany("INSERT INTO dataset_info VALUES (?, ?)", list(info.items()))
 
-        con.execute("DETACH stg")
+        con.execute("DROP VIEW staged_counts; DETACH stg")
         stats = {
             "hotspots": count_rows(con, "hotspots"),
             "taxa": count_rows(con, "taxa"),
@@ -680,7 +717,7 @@ if __name__ == "__main__":
     staging_db = out_db.with_name(out_db.stem + "_staging.duckdb")
     region_code = input_path.name.split(".")[0]
 
-    staging_db.unlink(missing_ok=True)
+    remove_staging(staging_db)
     stg = dk.connect(str(staging_db))
     stg.execute(STAGING_SCHEMA.format(prefix=""))
     stg.execute("""CREATE TABLE processed_regions (
@@ -695,5 +732,5 @@ if __name__ == "__main__":
                 [region_code, stats["hotspots"], stats["wilson_rows"]])
     stg.close()
     finalize_database(staging_db, out_db)
-    staging_db.unlink()
+    remove_staging(staging_db)
     print(f"\nDone: {out_db}. Run fetch_taxonomy.py to add the species table.")

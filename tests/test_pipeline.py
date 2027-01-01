@@ -318,7 +318,7 @@ def test_pipeline_matches_reference(pipeline_env, max_rows):
 
     regions = {r[0] for r in con.execute("SELECT region_code FROM processed_regions").fetchall()}
     if max_rows == 1:
-        # Split by state, then county: every leaf is a county.
+        # By state, then in batches of counties: here one county each.
         assert regions == {"US-VT-007", "US-VT-001", "US-NH-009", "CA-ON-TO"}
     else:
         assert regions == {"US", "CA"}
@@ -553,6 +553,8 @@ def test_swap_keeps_old_db(pipeline_env, tmp_path, separate_live_dir):
     (live_dir / "combined.duckdb").write_text("old")
     paths["COMBINED_NEW"].write_text("new")
     paths["COMBINED_STAGING"].write_text("staging")
+    counts_dir = fdp.staged_counts_dir(paths["COMBINED_STAGING"])
+    counts_dir.mkdir()
 
     ep.swap_databases(live_dir if separate_live_dir else None)
 
@@ -560,6 +562,7 @@ def test_swap_keeps_old_db(pipeline_env, tmp_path, separate_live_dir):
     assert (live_dir / "combined_old.duckdb").read_text() == "old"
     assert not paths["COMBINED_NEW"].exists()
     assert not paths["COMBINED_STAGING"].exists()
+    assert not counts_dir.exists()
 
 
 def test_split_resumes_after_crash_in_second_pass(pipeline_env, monkeypatch):
@@ -646,23 +649,124 @@ def test_split_writes_large_countries_by_state(pipeline_env, monkeypatch):
     assert "_bucket" not in [c[0] for c in cols] and "country_code" in [c[0] for c in cols]
 
 
-def test_presplit_country_is_not_split_by_state_again(pipeline_env, monkeypatch):
+def _counts_in(paths):
+    """Finalize, then {(locality, window, day, species): (k, n)}."""
+    fdp.finalize_database(paths["COMBINED_STAGING"], paths["COMBINED_NEW"], "1GB",
+                          str(paths["TEMP_DIR"]))
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    try:
+        return {(loc, w, doy, sp): (k, n)
+                for loc, w, doy, sp, k, n in con.execute(LONG_DETECTION_COUNTS).fetchall()}
+    finally:
+        con.close()
+
+
+def test_large_regions_are_not_rewritten(pipeline_env, monkeypatch):
     paths, world, _ = pipeline_env
     regions = ep.split_world_file(world, "1GB")
     ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
-    columns = []
-    real_partition = ep.partition_to_parquet
-
-    def recording_partition(con, source_sql, column, *args, **kwargs):
-        columns.append(column)
-        return real_partition(con, source_sql, column, *args, **kwargs)
-
-    monkeypatch.setattr(ep, "partition_to_parquet", recording_partition)
+    monkeypatch.setattr(ep, "_copy_partitioned", None)  # any rewrite would fail
     _, failed = ep.process_regions(regions, "1GB", 1, options={"latest_year": LATEST_YEAR})
     assert failed == []
-    # US and CA were written by state in the split: only counties are split here.
-    assert columns and set(columns) == {"county_code"}
     assert not list(paths["SPLIT_DIR"].glob("country_code=*"))  # each processed, then deleted
+
+
+def _county_rows(tmp_path, rows):
+    """A region's Parquet file with n rows for each (state, county, n)."""
+    path = tmp_path / "country_code=XA"
+    path.mkdir()
+    selects = [f"SELECT {s} AS state_code, {c} AS county_code FROM range({n})" for s, c, n in rows]
+    duckdb.execute(f"COPY ({' UNION ALL '.join(selects)}) TO '{path / 'a.parquet'}' "
+                   "(FORMAT parquet)")
+    return path
+
+
+def test_county_batches(tmp_path):
+    path = _county_rows(tmp_path, [
+        ("'XA-A'", "'XA-A-1'", 5), ("'XA-A'", "'XA-A-2'", 4), ("'XA-A'", "'XA-A-3'", 3),
+        ("'XA-B'", "'XA-B-1'", 20),  # too big on its own
+        ("'XA-A'", "NULL", 2), ("'XA-C'", "''", 1), ("NULL", "NULL", 1)])
+    con = duckdb.connect()
+    batches = ep.county_batches(con, path, "XA", 8)
+    assert {b.codes for b in batches} == {
+        ("XA-B-1",), ("XA-A-1",), ("XA-A-2", "XA-A-3"),
+        ("XA-A-unknown", "XA-C-unknown", "XA-unknown")}
+    # Together the batches hold every row once, and each the rows it says.
+    for b in [*batches, *batches[-1].halves()]:
+        assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{path}/*.parquet') "
+                           f"WHERE {b.where()}").fetchone() == (sum(b.rows),)
+    assert sum(sum(b.rows) for b in batches) == 36
+    # A resumed run leaves out what it has, whole states too.
+    left = ep.county_batches(con, path, "XA", 100, {"XA-A", "XA-B-1", "XA-unknown"})
+    assert [b.codes for b in left] == [("XA-C-unknown",)]
+
+
+def test_resume_partway_through_a_large_region(pipeline_env, monkeypatch):
+    """Counties done before a crash aren't done again, even with a higher
+    --max-region-rows, and a count file the crash left unlisted is ignored."""
+    paths, world, rows = pipeline_env
+    regions = ep.split_world_file(world, "1GB")
+    ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
+    options = {"latest_year": LATEST_YEAR, "exclude_exotic": ("X",)}
+    process_region = ep.process_region
+    done: list[str] = []
+
+    def crash_on_third(code, *args):
+        if len(done) == 2:
+            raise KeyboardInterrupt
+        done.append(code)
+        return process_region(code, *args)
+
+    monkeypatch.setattr(ep, "process_region", crash_on_third)
+    with pytest.raises(KeyboardInterrupt):
+        ep.process_regions(regions, "1GB", 1, options=options, parallel=1)
+    monkeypatch.setattr(ep, "process_region", process_region)
+    counts_dir = fdp.staged_counts_dir(paths["COMBINED_STAGING"])
+    shutil.copy(next(counts_dir.glob("*.parquet")), counts_dir / "cut-off.parquet")
+
+    ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
+    assert not (counts_dir / "cut-off.parquet").exists()
+    con = duckdb.connect()
+    left = ep.list_partitions(con, paths["SPLIT_DIR"], "country_code")
+    _, failed = ep.process_regions(left, "1GB", 10_000_000, options=options)
+    assert failed == []
+    assert ep.get_processed_regions(paths["COMBINED_STAGING"]) >= set(done)
+    assert _counts_in(paths) == _reference_counts(rows)
+
+
+def test_failed_batch_is_tried_in_halves(pipeline_env, monkeypatch):
+    paths, world, rows = pipeline_env
+    monkeypatch.setattr(ep, "LARGE_COUNTRIES", ())  # one file for the US, its counties together
+    regions = [r for r in ep.split_world_file(world, "1GB") if r[0] == "US"]
+    ep.init_staging_db(paths["COMBINED_STAGING"], "relOct-2026")
+    process_region, sizes = ep.process_region, []
+
+    def fail_when_several(code, path, memory_limit, options):
+        sizes.append(options["where"].count("US-"))
+        return None if sizes[-1] > 1 else process_region(code, path, memory_limit, options)
+
+    monkeypatch.setattr(ep, "process_region", fail_when_several)
+    _, failed = ep.process_in_batches(
+        "US", regions[0][1], "1GB", 10_000_000,
+        {"latest_year": LATEST_YEAR, "exclude_exotic": ("X",)}, set())
+    assert failed == []
+    assert sizes == [3, 1, 2, 1, 1]
+    assert _counts_in(paths) == _reference_counts([r for r in rows if r["COUNTRY CODE"] == "US"])
+
+
+def test_finalize_reads_counts_staged_in_the_database(pipeline_env):
+    """A staging DB from before regions' counts went to files of their own."""
+    paths, world, rows = pipeline_env
+    _run(paths, world, 10_000_000)
+    staging = paths["COMBINED_STAGING"]
+    counts_dir = fdp.staged_counts_dir(staging)
+    con = duckdb.connect(str(staging))
+    con.execute("CREATE TABLE region_counts AS "
+                f"SELECT * FROM read_parquet('{counts_dir}/*.parquet')")
+    con.execute("DROP TABLE count_files")
+    con.close()
+    shutil.rmtree(counts_dir)
+    assert _counts_in(paths) == _reference_counts(rows)
 
 
 def test_hotspots_without_a_county_get_the_nearest_ones():
