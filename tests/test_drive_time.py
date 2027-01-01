@@ -596,3 +596,12 @@ def test_implausibly_slow_ferry_duration_is_capped(tmp_path):
     crossing = _km(b, c) / build_drive_graph.FERRY_MIN_KMH * 3600
     assert reach.seconds[0] == pytest.approx(drive + crossing + build_drive_graph.FERRY_WAIT_S,
                                              rel=0.01)
+
+
+def test_impossible_posted_limits_are_ignored():
+    posted = np.array([0.0, 100.0, 3540.0], np.float32)  # none, fine, a typo
+    cls = np.full(3, build_drive_graph.CLASS_ID["motorway"])
+    none, fine, typo = build_drive_graph.piece_speeds(
+        cls, posted, np.zeros(3, np.float32), build_drive_graph.default_model())
+    assert typo == none
+    assert 60 < fine <= 100

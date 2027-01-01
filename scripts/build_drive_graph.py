@@ -83,6 +83,9 @@ MAX_HOTSPOT_SNAP_M = 20_000.0
 SNAP_CELL_DEG = 0.05
 EARTH_RADIUS_M = 6_371_000.0
 BATCH_WAYS = 200_000
+# A posted limit above this (100 mph is 161) is a typo in the map, and the
+# road gets its class's default speed. Texas had a few links near 3,000 km/h.
+MAX_POSTED_KMH = 165.0
 
 
 def parse_maxspeed(v: str | None) -> float | None:
@@ -173,7 +176,7 @@ def _model_tables(model: dict, countries: list[str] | None = None
 
 def _speed(cls: int, maxspeed: float, cap: float, tables, group: int = 0) -> float:
     default, factor = tables[0], tables[1]
-    v = maxspeed * factor[group, cls] if maxspeed > 0 else default[group, cls]
+    v = maxspeed * factor[group, cls] if 0 < maxspeed <= MAX_POSTED_KMH else default[group, cls]
     if cls == CLASS_ID["service_slow"]:
         v *= 0.5
     if cap > 0:
@@ -183,7 +186,8 @@ def _speed(cls: int, maxspeed: float, cap: float, tables, group: int = 0) -> flo
 
 def _speeds(cls, maxspeed, cap, tables, group) -> np.ndarray:
     default, factor = tables[0], tables[1]
-    v = np.where(maxspeed > 0, maxspeed * factor[group, cls], default[group, cls])
+    v = np.where((maxspeed > 0) & (maxspeed <= MAX_POSTED_KMH), maxspeed * factor[group, cls],
+                 default[group, cls])
     v = np.where(cls == CLASS_ID["service_slow"], v * 0.5, v)
     v = np.where(cap > 0, np.minimum(v, cap), v)
     return np.maximum(v, 1.0)
