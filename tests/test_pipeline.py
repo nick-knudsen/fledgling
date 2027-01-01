@@ -753,6 +753,35 @@ def test_failed_batch_is_tried_in_halves(pipeline_env, monkeypatch):
     assert _counts_in(paths) == _reference_counts([r for r in rows if r["COUNTRY CODE"] == "US"])
 
 
+def test_hotspot_in_two_regions_is_listed_once(pipeline_env):
+    """eBird gives a few locations two counties or countries, so two regions stage
+    them. The one with the most counts is kept."""
+    paths, world, rows = pipeline_env
+    stray = [dict(r) for r in rows if r["COUNTRY CODE"] == "US" and r["LOCALITY TYPE"] == "H"]
+    place = stray[0]["LOCALITY ID"]
+    canada = next(r for r in rows if r["COUNTRY CODE"] == "CA")
+    days = sorted({r["OBSERVATION DATE"][5:] for r in stray if r["LOCALITY ID"] == place})[:1]
+    extra = []
+    for year in (2023, 2024, 2025):  # three years, or the vagrant rule drops it
+        extra.append({**canada, "LOCALITY ID": place, "LOCALITY TYPE": "H",
+                      "OBSERVATION DATE": f"{year}-{days[0]}", "GROUP IDENTIFIER": "",
+                      "COMMON NAME": stray[0]["COMMON NAME"], "CATEGORY": "species",
+                      "OBSERVATION COUNT": "1", "ALL SPECIES REPORTED": "1", "EXOTIC CODE": "",
+                      "PROTOCOL NAME": "Traveling", "SAMPLING EVENT IDENTIFIER": f"S9{year}"})
+    _write_ebd(world, rows + extra)
+    _run(paths, world, 10_000_000)
+
+    con = duckdb.connect(str(paths["COMBINED_STAGING"]), read_only=True)
+    assert con.execute("SELECT COUNT(*) - COUNT(DISTINCT locality_id) FROM hotspots"
+                       ).fetchone() == (1,)
+    con.close()
+    assert _counts_in(paths) == _reference_counts(rows)
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    assert con.execute("SELECT country FROM hotspots WHERE locality_id = ?",
+                       [int(place[1:])]).fetchall() == [("United States",)]
+    con.close()
+
+
 def test_finalize_reads_counts_staged_in_the_database(pipeline_env):
     """A staging DB from before regions' counts went to files of their own."""
     paths, world, rows = pipeline_env
