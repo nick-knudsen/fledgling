@@ -2175,7 +2175,6 @@ function showRecentSightings(localityId) {
     const shown = resultsMode === "explore" ? lastResultsData?.hotspots : itinerary;
     const h = shown?.find(h => h.locality_id === localityId);
     if (!card || !h) return;
-    card.querySelector(".recent-note").textContent = recentNote(h);
     const tbody = card.querySelector("tbody");
     tbody.innerHTML = speciesRows(h, h.target_species.slice(0, tbody.rows.length));
 }
@@ -2184,15 +2183,6 @@ function showRecentSightings(localityId) {
 // (NEARBY_KM in api.py).
 function recentPlace(h) {
     return h.synthetic ? "within 1 km" : "here";
-}
-
-function recentNote(h) {
-    if (h.target_species.length === 0) return "";
-    if (h.recently_birded === false) return `No eBird checklists ${recentPlace(h)} in the last 30 days.`;
-    if (h.recently_birded !== null) return "";
-    return loadingRecent.has(h.locality_id)
-        ? "Loading recent sightings from eBird..."
-        : "Couldn't load recent sightings from eBird.";
 }
 
 // Whether a species was reported in the last 30 days. A cross would be
@@ -2227,7 +2217,6 @@ function speciesTable(h) {
     const total = h.target_species.length;
     const recentHeading = `Reported${h.synthetic ? " within 1&nbsp;km" : ""} in the last 30 days?`;
     return `
-        <div class="recent-note">${recentNote(h)}</div>
         <table>
             <thead><tr><th>Species</th><th>Detection Probability</th><th>${recentHeading}</th></tr></thead>
             <tbody>${speciesRows(h, h.target_species.slice(0, SPECIES_SHOWN))}</tbody>
