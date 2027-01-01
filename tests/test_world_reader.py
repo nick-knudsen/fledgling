@@ -163,7 +163,7 @@ def test_build_from_a_tar(tmp_path, text, monkeypatch, has_isal):
         monkeypatch.setitem(sys.modules, "world_reader", None)
     monkeypatch.setattr(sys, "argv", [
         "ebird_pipeline.py", "--release", "relOct-2026", "--data-dir", str(tmp_path),
-        "--dry-run", "--no-synthetic"])
+        "--dry-run", "--no-synthetic", "--no-effort"])
     ep.main()
     assert archive.exists() == has_isal
     assert (raw / f"{NAME}.txt.gz").exists() != has_isal
