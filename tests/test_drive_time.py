@@ -4,6 +4,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import numpy as np
@@ -629,7 +630,7 @@ def test_kernels_compiled_ahead_fit_a_built_graph(tmp_path, older):
         cells = np.load(tmp_path / "g" / "snap_cell_start.npy")
         np.save(tmp_path / "g" / "snap_cell_start.npy", cells.astype(np.int64))
     g = drive_time.DriveTimeGraph(tmp_path / "g")
-    kernels = (drive_time._road_search, drive_time._snap_points)
+    kernels: list[Any] = [drive_time._road_search, drive_time._snap_points]
     before = [set(k.signatures) for k in kernels]
     access = g.hotspot_positions(np.array([1, 2]), np.array([b[0]] * 2), np.array([b[1]] * 2))
     assert g.reachable(*a, 3600, access) is not None
