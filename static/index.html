@@ -154,6 +154,36 @@
                 <div class="form-hint">Lower settings give more credit to hotspots with few checklists.</div>
             </div>
 
+            <details class="advanced-settings" id="advanced-settings">
+                <summary>Advanced Settings<span class="advanced-settings-badge" id="advanced-settings-badge" hidden></span></summary>
+                <div class="form-group">
+                    <label for="recent-years-select">Years of Data</label>
+                    <select id="recent-years-select">
+                        <option value="">All years</option>
+                        <option value="10">Last 10 years</option>
+                        <option value="5">Last 5 years</option>
+                    </select>
+                    <div class="form-hint">Recent years reflect current conditions, but leave fewer checklists to go on.</div>
+                </div>
+                <div class="form-group">
+                    <label for="results-count-select">Number of Results</label>
+                    <select id="results-count-select">
+                        <option value="5">5</option>
+                        <option value="10" selected>10</option>
+                        <option value="20">20</option>
+                        <option value="50">50</option>
+                    </select>
+                    <div class="form-hint">How many hotspots each search shows, and how many more "Load more" adds.</div>
+                </div>
+                <div>
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="exclude-synthetic-checkbox" />
+                        Exclude unofficial hotspots
+                    </label>
+                    <div class="form-hint">Leaves out spots that aren't eBird hotspots, where several birders logged their own locations.</div>
+                </div>
+            </details>
+
             <button class="primary" id="optimize-btn" disabled>Find Hotspots</button>
 
             <div style="display: flex; align-items: center; justify-content: space-between; margin-top: auto;">
@@ -210,7 +240,7 @@
         <div class="help-dialog" style="max-width: 480px; text-align: left;">
             <p style="font-size: 1.1rem; font-weight: 600; text-align: center; margin-bottom: 0.75rem;">How It Works</p>
             <p style="margin-bottom: 0.5rem;">fledgling uses <strong>greedy submodular optimization</strong> to pick the set of hotspots that maximizes your expected target species.</p>
-            <p style="margin-bottom: 0.5rem;">For each hotspot it estimates a <strong>detection probability</strong> for every species - the chance you'd observe it on a single "average effort" visit during your date window. These probabilities are a Wilson score lower bound based on observation frequency on a rolling 7-day window centered on your selected dates across all years of historic data. This estimator is conservative and robust to small sample sizes.</p>
+            <p style="margin-bottom: 0.5rem;">For each hotspot it estimates a <strong>detection probability</strong> for every species - the chance you'd observe it on a single "average effort" visit during your date window. These probabilities are a Wilson score lower bound based on observation frequency on a rolling 7-day window centered on your selected dates across all years of historic data, or only the last 5 or 10 if you choose that in Advanced Settings. This estimator is conservative and robust to small sample sizes.</p>
             <p style="margin-bottom: 0.5rem;">The <strong>Confidence</strong> setting picks how conservative that lower bound is. At 90% a hotspot with only a handful of checklists is heavily discounted; at 60% sparse data is taken closer to face value, which can surface lightly-birded hotspots at the cost of noisier estimates. Hotspots with lots of checklists barely change.</p>
             <p style="margin-bottom: 0.5rem;">This assumes detection probabilities are independent across hotspots and species, and that past observation frequency predicts future detection probability, both reasonable approximations, but not always true.</p>
             <p style="margin-bottom: 0.5rem;">The optimizer works greedily: it first picks the hotspot with the highest expected target species count. Then, for each remaining hotspot, it updates the <strong>marginal gain</strong>, which is the additional species you'd expect <em>after accounting for what you'd likely already see</em> at the hotspots chosen so far.</p>

@@ -12,6 +12,8 @@ Entries from before 1.0.0 are grouped by date only.
 ### Added
 - Search results can include unofficial spots: places where several birders log their own
   locations, which aren't eBird hotspots. They're tagged "Unofficial".
+- Advanced Settings in the search panel: use only the last 5 or 10 years of data, choose how many hotspots a search
+  shows, and leave out unofficial hotspots.
 
 ### Changed
 - Only complete checklists of the Traveling, Stationary, pelagic and nocturnal flight call protocols count, in every
@@ -25,6 +27,8 @@ Entries from before 1.0.0 are grouped by date only.
   behind them.
 
 ### Internal
+- `/api/optimize` and `/api/search-hotspots` take an optional `exclude_synthetic`, which leaves out synthetic hotspots.
+  It changes nothing on a database built before them.
 - Each country's pass counts each checklist once per hotspot and day of year, with the latest year it has there,
   then sums those into the window columns, instead of copying every sighting once per window first. It rolls the
   seven-day counts only onto days that have checklists, reads only hotspot rows and the personal locations synthetic

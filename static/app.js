@@ -358,6 +358,7 @@ function applySidebarFromTrip(trip) {
 
     // Confidence (trips saved before this setting existed used 90%)
     setConfidence(body.confidence || DEFAULT_CONFIDENCE);
+    setDataSettings(body);
 
     // File status hint for uploaded life list
     if (trip.searchParams.lifelistSource === "upload" && trip.lifeList?.length > 0) {
@@ -1584,7 +1585,6 @@ function parseCSVLine(line) {
 // Run optimization
 let lastRequestBody = null;
 let excludedLocalityIds = [];
-const RESULTS_PER_LOAD = 10;
 let newlyLoadedIds = new Set(); // hotspots added by the latest "load more"
 
 document.getElementById("optimize-btn").addEventListener("click", async () => {
@@ -1592,7 +1592,7 @@ document.getElementById("optimize-btn").addEventListener("click", async () => {
     await runOptimization();
 });
 
-async function runOptimization(k = RESULTS_PER_LOAD) {
+async function runOptimization(k = getResultsCount()) {
     const btnLabel = activeTripId ? "Re-optimize Trip" : "Find Hotspots";
     resultsMode = "explore";
     const btn = document.getElementById("optimize-btn");
@@ -1611,6 +1611,7 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
         end_date: getDateValue("end"),
         k,
         confidence: getConfidence(),
+        ...getDataSettings(),
         include_recent: false,
     };
     // A trip's life list is fixed, but its scope isn't restored to the sidebar
@@ -1723,13 +1724,14 @@ async function loadMoreResults() {
 
     const results = lastResultsData;
     const offset = nextResultsOffset(results);
+    const k = getResultsCount();
     let more;
     try {
         // Repeat the original search, not whatever the sidebar says now
         const resp = await fetch("/api/optimize", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...lastRequestBody, k: RESULTS_PER_LOAD, offset, include_recent: false }),
+            body: JSON.stringify({ ...lastRequestBody, k, offset, include_recent: false }),
         });
         if (!resp.ok) throw new Error(`Server error (${resp.status})`);
         more = await resp.json();
@@ -1747,7 +1749,7 @@ async function loadMoreResults() {
     newlyLoadedIds = new Set(added.map(h => h.locality_id));
     startRecentSightings(added);
     results.hotspots.push(...added);
-    results.next_offset = offset + RESULTS_PER_LOAD;
+    results.next_offset = offset + k;
     results.has_more = more.has_more;
     results.total_expected_lifers = more.total_expected_lifers;
     results.species_combined_probs = more.species_combined_probs;
@@ -2383,7 +2385,7 @@ function renderExploreView() {
             const localityId = parseInt(btn.dataset.localityId);
             excludedLocalityIds.push(localityId);
             // Bring back as many results as were loaded
-            runOptimization(Math.max(RESULTS_PER_LOAD, nextResultsOffset(data)));
+            runOptimization(Math.max(getResultsCount(), nextResultsOffset(data)));
         });
     });
 
@@ -2416,6 +2418,7 @@ function getGeoFilterParams() {
 async function fetchHotspotSuggestions(query) {
     const params = getGeoFilterParams();
     params.set("q", query);
+    if (getDataSettings().exclude_synthetic) params.set("exclude_synthetic", "true");
     try {
         const resp = await fetch(`/api/search-hotspots?${params.toString()}`);
         const results = await resp.json();
@@ -2469,6 +2472,8 @@ async function selectHotspotFromSearch(summary) {
         confidence: getConfidence(),
         include_recent: false,
     };
+    const recentYears = getDataSettings().recent_years;
+    if (recentYears) body.recent_years = recentYears;
 
     if (targetMode === "search" && selectedSpeciesList.length > 0) {
         body.target_species = selectedSpeciesList.map(sp => sp.comName);
@@ -2897,6 +2902,62 @@ try {
 } catch { /* storage unavailable: keep the default */ }
 document.getElementById("confidence-select").addEventListener("change", () => {
     try { localStorage.setItem(CONFIDENCE_STORAGE_KEY, String(getConfidence())); } catch { /* ignore */ }
+});
+
+// Advanced settings. Remembered per browser like confidence. Years of data and
+// the unofficial hotspots filter are part of the search, so trips and links
+// carry them; the number of results is only a display preference.
+const DEFAULT_RESULTS_COUNT = 10;
+const ADVANCED_STORAGE_KEY = "advanced-settings";
+const recentYearsSelect = document.getElementById("recent-years-select");
+const resultsCountSelect = document.getElementById("results-count-select");
+const excludeSyntheticCheckbox = document.getElementById("exclude-synthetic-checkbox");
+
+function getResultsCount() {
+    return parseInt(resultsCountSelect.value) || DEFAULT_RESULTS_COUNT;
+}
+
+function setResultsCount(value) {
+    resultsCountSelect.value = String(value ?? DEFAULT_RESULTS_COUNT);
+    if (!resultsCountSelect.value) resultsCountSelect.value = String(DEFAULT_RESULTS_COUNT); // unknown value
+}
+
+// The search request's fields, leaving out any at its default
+function getDataSettings() {
+    const settings = {};
+    const years = parseInt(recentYearsSelect.value);
+    if (years) settings.recent_years = years;
+    if (excludeSyntheticCheckbox.checked) settings.exclude_synthetic = true;
+    return settings;
+}
+
+function setDataSettings({ recent_years, exclude_synthetic }) {
+    recentYearsSelect.value = String(recent_years ?? "");
+    if (recentYearsSelect.selectedIndex < 0) recentYearsSelect.value = ""; // unknown value
+    excludeSyntheticCheckbox.checked = exclude_synthetic === true;
+    updateAdvancedBadge();
+}
+
+// Says how many settings are off their defaults, so a folded panel doesn't
+// hide why results changed
+function updateAdvancedBadge() {
+    const changed = Object.keys(getDataSettings()).length + (getResultsCount() !== DEFAULT_RESULTS_COUNT ? 1 : 0);
+    const badge = document.getElementById("advanced-settings-badge");
+    badge.hidden = changed === 0;
+    badge.textContent = `${changed} changed`;
+}
+
+try {
+    const saved = JSON.parse(localStorage.getItem(ADVANCED_STORAGE_KEY)) || {};
+    setResultsCount(saved.results_count);
+    setDataSettings(saved);
+} catch { /* storage unavailable: keep the defaults */ }
+document.getElementById("advanced-settings").addEventListener("change", () => {
+    updateAdvancedBadge();
+    try {
+        localStorage.setItem(ADVANCED_STORAGE_KEY,
+            JSON.stringify({ ...getDataSettings(), results_count: getResultsCount() }));
+    } catch { /* ignore */ }
 });
 
 // Data citation: the EBD release comes from the database the server is using,
@@ -3742,6 +3803,8 @@ let unfoldSidebar = () => {};
 //   lat, lon, minutes, from   driving-time search; from is the place's label
 //   start, end   MM-DD
 //   confidence   detection confidence level
+//   years     5 or 10 for only the last that many years. Absent: all years.
+//   unofficial   "exclude" to leave out unofficial (synthetic) hotspots
 //
 // Hotspots removed from results, species marked as seen and "load more" stay
 // out of the link: they're one person's edits, not the search.
@@ -3772,6 +3835,8 @@ function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, lo
     params.set("start", body.start_date.slice(5));
     params.set("end", body.end_date.slice(5));
     params.set("confidence", body.confidence);
+    if (body.recent_years) params.set("years", body.recent_years);
+    if (body.exclude_synthetic) params.set("unofficial", "exclude");
     // URLSearchParams escapes characters a query string allows as they are
     return params.toString().replace(/%3A/gi, ":").replace(/%2C/gi, ",");
 }
@@ -3923,6 +3988,11 @@ function applyLinkParams(params) {
     if (end) setDateSelects("end", end);
     // Applies to this search only; the visitor's saved setting stays as it was
     if (params.has("confidence")) setConfidence(params.get("confidence"));
+    // Absent means the default, not the visitor's own setting
+    setDataSettings({
+        recent_years: params.get("years"),
+        exclude_synthetic: params.get("unofficial") === "exclude",
+    });
 
     updateOptimizeBtn();
     if (targetMode === "lifelist" && lifelistSource === "upload") {
