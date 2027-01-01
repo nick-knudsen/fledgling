@@ -17,6 +17,7 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Changed
 - The Confidence setting is now in Advanced Settings.
+- "View on Google Maps" opens the hotspot's exact coordinates instead of searching for its name.
 - Only complete checklists of the Traveling, Stationary, pelagic and nocturnal flight call protocols count, in every
   table and in synthetic hotspot clustering. Complete Incidental, Historical, Area and project-protocol checklists are
   dropped.

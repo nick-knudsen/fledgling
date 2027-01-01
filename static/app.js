@@ -2245,6 +2245,14 @@ function wireSeeAllButtons(container, hotspots) {
     });
 }
 
+// Synthetic hotspots have no page on eBird. The map link drops a pin on the
+// exact coordinates; searching by name could open another place.
+function hotspotLinks(h) {
+    const ebird = h.synthetic ? "" :
+        `<a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot; `;
+    return `${ebird}<a href="https://www.google.com/maps/search/?api=1&amp;query=${h.latitude},${h.longitude}" target="_blank" rel="noopener">View on Google Maps</a>`;
+}
+
 function renderExploreView() {
     const data = lastResultsData;
     if (!data) return;
@@ -2287,7 +2295,7 @@ function renderExploreView() {
             <div class="hotspot-card" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
                     <span class="rank">${i + 1}</span>
-                    <span class="name">${h.locality}${h.synthetic ? '<span class="unofficial-tag" title="Not an eBird hotspot: a spot where several birders logged their own locations">Unofficial</span>' : ""}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
+                    <span class="name">${h.locality}${h.synthetic ? '<span class="unofficial-tag" title="Not an eBird hotspot: a spot created by clustering personal locations">Unofficial</span>' : ""}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.target_species.reduce((sum, sp) => sum + sp.probability, 0).toFixed(2)} ${noun}</span>
                         <span class="gain-marginal">+${marginalGain.toFixed(2)} marginal</span>
@@ -2300,8 +2308,7 @@ function renderExploreView() {
                     <div class="hotspot-meta">
                         ${h.county || regionName(h.state) || ""} &middot;
                         ${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)} &middot;
-                        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
-                        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a> &middot;
+                        ${hotspotLinks(h)} &middot;
                         <a href="#" class="exclude-btn" data-locality-id="${h.locality_id}">Exclude &amp; Recalculate</a>
                     </div>
                     ${speciesTable(h)}
@@ -2613,8 +2620,7 @@ function renderPlanView() {
                     <div class="hotspot-meta">
                         ${h.county || regionName(h.state) || ""} &middot;
                         ${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)} &middot;
-                        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
-                        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a>
+                        ${hotspotLinks(h)}
                     </div>
                     ${speciesTable(h)}
                 </div>
