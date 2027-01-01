@@ -139,6 +139,15 @@ def test_route_detours_cost_the_side_trip_and_respect_one_ways(route_graph):
         _secs(0, 1, 100) + _secs(1, 2, 100) + SPUR, rel=1e-4)
 
 
+def test_route_detours_cover_drives_of_several_days(tmp_path):
+    edges = [(a, b, 15 * 3600.0) for i in range(4) for a, b in ((i, i + 1), (i + 1, i))]
+    g = write_graph(tmp_path / "g", COORDS, edges, HOTSPOTS[:1])
+    access = g.hotspot_positions(np.array([201]), np.zeros(1), np.zeros(1))
+    reach = g.route_detours(*COORDS[0], *COORDS[4], 3600, access)
+    assert reach is not None
+    assert reach.direct_seconds == pytest.approx(60 * 3600, rel=1e-5)
+
+
 def test_route_detours_leave_out_stops_over_the_budget(route_graph):
     reach = route_graph.route_detours(*COORDS[0], *COORDS[4], SPUR, _access(route_graph))
     assert reach is not None

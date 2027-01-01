@@ -42,8 +42,9 @@ LANDING_FALLBACK_M = 5_000.0
 # the fastest edge in the graph (motorways at a posted 130 km/h come out at
 # ~126), or a few routes through faster edges could be missed.
 GOAL_SPEED_KMH = 150.0
-# Longest origin -> destination drive along-route search looks for.
-MAX_ROUTE_SECONDS = 48 * 3600.0
+# Longest origin -> destination drive along-route search looks for. Seattle to
+# Miami is 49 hours; this leaves room for Alaska and Central America.
+MAX_ROUTE_SECONDS = 120 * 3600.0
 
 
 @dataclass
