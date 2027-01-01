@@ -620,9 +620,8 @@ def county_batches(con, path, region_code, max_rows, already_done=()):
     county is one on its own), leaving out those in already_done. Rows without a
     county are grouped by state instead, as "<state>-unknown".
 
-    Each batch reads the region's files and skips the other counties' rows.
-    Vermont took 18 s this way; writing it out by county first took 20 s before
-    any processing."""
+    Each batch reads the region's files and skips the other counties' rows, which
+    takes far less time than writing the region out by county first."""
     rows = con.execute(f"""
         SELECT NULLIF(county_code, '') AS county, NULLIF(state_code, '') AS state, COUNT(*)
         FROM read_parquet('{path}/**/*.parquet') GROUP BY ALL ORDER BY 1, 2

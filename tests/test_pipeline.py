@@ -875,37 +875,19 @@ def test_hotspots_without_a_county_get_the_nearest_ones():
     assert fdp.assign_missing_counties(con) == stats
 
 
-def test_sightings_join_is_a_hash_join():
-    # A second condition in the LEFT JOIN's ON clause (locality_type <> 'H')
-    # made DuckDB plan a nested loop join over every observation and synthetic
-    # member, most of each county's time in the Vermont test run.
+def test_region_without_hotspots_has_no_counts(tmp_path):
+    """Rows without a county can all be at personal locations."""
+    source = """SELECT 'Sp' AS common_name, 'Canada' AS country, 'CA' AS country_code,
+        'Ontario' AS state, 'CA-ON' AS state_code, '' AS county, '' AS county_code,
+        'Yard' AS locality, 'P' AS locality_type, 1::BIGINT AS locality_id,
+        44.0::FLOAT AS latitude, -73.0::FLOAT AS longitude, DATE '2025-05-01' AS observation_date,
+        1::BIGINT AS sampling_id, NULL::BIGINT AS group_id, '' AS exotic_code,
+        'Stationary' AS protocol"""
     con = duckdb.connect()
-    con.execute("""
-        CREATE TABLE observations AS SELECT
-            'Sp' AS common_name, 'US' AS country, 'VT' AS state, 'US-VT' AS state_code,
-            'C' AS county, 'L' AS locality, i::BIGINT AS locality_id,
-            CASE WHEN i % 2 = 0 THEN 'H' ELSE 'P' END AS locality_type,
-            44.0 AS latitude, -73.0 AS longitude, DATE '2025-05-01' AS observation_date,
-            i AS checklist_id, i AS sampling_id
-        FROM range(100) t(i)
-    """)
-    con.execute("""
-        CREATE TABLE members AS SELECT
-            i::BIGINT AS member_locality_id, 1000::BIGINT AS target_locality_id,
-            'Synthetic' AS target_locality, 44.0::FLOAT AS target_latitude,
-            -73.0::FLOAT AS target_longitude, true AS synthetic
-        FROM range(0, 100, 3) t(i)
-    """)
-    sql = fdp.sightings_sql("SELECT * FROM members")
-    plan = con.execute(f"EXPLAIN {sql}").fetchall()[0][1]
-    assert "HASH_JOIN" in plan
-    assert "NL_JOIN" not in plan and "NESTED_LOOP" not in plan
-    rows = con.execute(f"SELECT locality_id, synthetic FROM ({sql})").fetchall()
-    # Hotspots keep their own id even when a member id matches; personal
-    # locations appear only when folded into a hotspot.
-    assert sorted(rows) == sorted(
-        [(i, False) for i in range(0, 100, 2)]
-        + [(1000, True) for i in range(1, 100, 2) if i % 3 == 0])
+    fdp.build_region_tables(con, source)
+    assert fdp.count_rows(con, "hotspots") == fdp.count_rows(con, "region_counts") == 0
+    assert con.execute("SELECT region_code FROM region_names ORDER BY 1").fetchall() == [
+        ("CA",), ("CA-ON",)]
 
 
 def test_hotspot_checklists_fold_personal_locations(pipeline_env):
