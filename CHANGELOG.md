@@ -10,23 +10,13 @@ Entries from before 1.0.0 are grouped by date only.
 ## Unreleased
 
 ### Added
-- Search results can include unofficial spots: places where several birders log their own
-  locations, which aren't eBird hotspots. They're tagged "Unofficial".
-- Unofficial hotspots show which species were reported within 1 km in the last 30 days.
+- Search results can include unofficial spots: places with many clustered personal locations. They're tagged "Unofficial".
 - Advanced Settings in the search panel: use only the last 5 or 10 years of data, choose how many hotspots a search
   shows, and leave out unofficial hotspots.
 
 ### Changed
 - The Confidence setting is now in Advanced Settings.
 - "View on Google Maps" opens the hotspot's exact coordinates instead of searching for its name.
-- Only complete Traveling, Stationary, pelagic and nocturnal flight call checklists count.
-- Hotspots now include checklists birders logged at their own locations nearby (within 1 km), so they have more data
-  behind them.
-- "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
-  the coordinates. Links made earlier that say "Current location" open with the coordinates too.
-- On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
-  folding it while the search runs.
-- Hotspot cards no longer show a line about recent eBird sightings. The table's column already shows it.
 
 ### Internal
 - `/api/optimize` and `/api/hotspot-details` take an optional `recent_years` (5 or 10), and return 422 for it on a
