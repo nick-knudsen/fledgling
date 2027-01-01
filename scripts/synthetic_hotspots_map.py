@@ -1,32 +1,32 @@
-"""Draw a sweep's synthetic hotspots on one interactive map.
+"""Draw a state's synthetic hotspots on one interactive map.
 
-Reads the clusters scripts/synthetic_hotspots_sweep.py saved for a setting, decides
-each one's outcome the way the pipeline would, and writes a single HTML file to pan
-and zoom: real hotspots, synthetic ones coloured by outcome (kept, dropped), and a
-shape around each one's member locations. Real hotspots get a shape around
-themselves and the personal locations that joined them before clustering. Open the
-file in a browser; Leaflet and the OpenStreetMap background load from the web.
+Finds the clusters with the pipeline's own functions and settings, decides each
+one's outcome the way the pipeline would, and writes a single HTML file to pan and
+zoom: real hotspots, synthetic ones coloured by outcome (kept, dropped), and a shape
+around each one's member locations. Real hotspots get a shape around themselves and
+the personal locations that joined them. It also logs how many clusters have each
+outcome, and how many of the kept ones have a name.
 
     uv run --group pipeline python scripts/synthetic_hotspots_map.py \\
-        ~/fledgling-runs/US-VT/eda/observations.parquet --out ~/fledgling-runs/US-VT/sweep \\
-        --setting 10,0.25,1.5 --min-observers 10 --html map.html
+        ebd_US-VT_relNov-2026.txt --out data/eda/US-VT
 
-To map what the pipeline built rather than a sweep, give the folder its synthetic
-hotspots stage wrote and leave out the settings. The clusters are then found again
-from the observations, into --out, as the stage doesn't save dropped clusters'
-locations; the script stops if they differ from what the pipeline saved:
+- --set min_observers=15 (repeatable) tries another value of any setting in
+  synthetic_hotspots.SyntheticConfig, without changing the pipeline's.
+- --build DIR/synthetic checks that a pipeline run put every location where the
+  map does, and stops if not.
 
-        ... observations.parquet --out MAP_FOLDER --pipeline BUILD/synthetic --html map.html
-
-Popups name a place only when several observers used the name and it doesn't look
-like a person's or a street address. The file does hold the coordinates of personal
-locations, so don't publish it. Changes no pipeline default.
+The first run saves the columns it needs as observations.parquet in --out, and later
+ones read that instead. Open map.html in a browser; Leaflet and the OpenStreetMap
+background load from the web. The file holds the coordinates of personal locations,
+so don't publish it.
 """
 
 import argparse
 import json
 import logging
 import sys
+from collections import Counter
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import duckdb
@@ -34,25 +34,61 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from synthetic_hotspots_checks import joined_locations, species_years, surviving  # noqa: E402
-from synthetic_hotspots_sweep import parse_setting, save_clusters  # noqa: E402
-
 import frequency_data_pipeline as fdp  # noqa: E402
 import synthetic_hotspots as syn  # noqa: E402
 
 TEMPLATE = Path(__file__).with_name("synthetic_hotspots_map.html")
 
 
-def cluster_names(members: pd.DataFrame) -> dict[int, str]:
-    """Each cluster's name by the pipeline's rule, for the clusters that have one."""
-    config = syn.SyntheticConfig()
-    names = {}
-    for _, group in members.groupby("cluster_id"):
-        name, observers = syn.name_votes(group["locality"], group["observers"])
-        if name is not None and syn.name_is_agreed(observers, config):
-            names[int(group["cluster_id"].iloc[0])] = name
-    return names
+def to_parquet(ebd_path: Path, out: Path) -> Path:
+    """Convert the EBD file to Parquet once, with the pipeline's filters and columns."""
+    parquet = out / "observations.parquet"
+    if not parquet.exists() or parquet.stat().st_mtime < ebd_path.stat().st_mtime:
+        logging.info(f"Converting {ebd_path.name} to Parquet (once)...")
+        duckdb.connect().execute(f"COPY ({fdp.ebd_source_sql(ebd_path)}) TO '{parquet}' "
+                                 "(FORMAT parquet, COMPRESSION zstd)")
+    return parquet
+
+
+def parse_setting(text: str) -> tuple[str, object]:
+    """"min_observers=15" as the name and value of a SyntheticConfig field."""
+    name, _, value = text.partition("=")
+    default = asdict(syn.SyntheticConfig()).get(name)
+    if default is None:
+        raise argparse.ArgumentTypeError(f"no such setting: {name!r}")
+    try:
+        if isinstance(default, bool):
+            return name, {"true": True, "false": False}[value.lower()]
+        return name, type(default)(value)
+    except (KeyError, ValueError):
+        raise argparse.ArgumentTypeError(f"can't read {text!r}") from None
+
+
+def surviving(con: duckdb.DuckDBPyConnection) -> set[int]:
+    """The hotspots, real ones and clusters, that the vagrant filter leaves: those
+    with a species seen in more than two different years."""
+    return {r[0] for r in con.execute("""
+        SELECT DISTINCT target FROM (
+            SELECT target, common_name FROM (
+                SELECT locality_id AS target, common_name, year FROM species_years
+                WHERE locality_type = 'H'
+                UNION ALL
+                SELECT w.target, s.common_name, s.year
+                FROM species_years s JOIN went_to w ON s.locality_id = w.member_locality_id
+                WHERE s.locality_type = 'P')
+            GROUP BY target, common_name HAVING COUNT(DISTINCT year) > 2)""").fetchall()}
+
+
+def check_build(con: duckdb.DuckDBPyConnection, build: Path) -> None:
+    """Raise ValueError unless a pipeline run's members.parquet agrees with went_to."""
+    saved = ("(SELECT member_locality_id, target_locality_id FROM "
+             f"read_parquet('{build}/members.parquet'))")
+    differ = con.execute(f"""
+        SELECT (SELECT COUNT(*) FROM (FROM went_to EXCEPT ALL FROM {saved}))
+             + (SELECT COUNT(*) FROM (FROM {saved} EXCEPT ALL FROM went_to))""").fetchall()[0][0]
+    if differ:
+        raise ValueError(f"{differ} locations map differently from {build}: was it built from "
+                         "these observations with the current code and these settings?")
 
 
 def convex_hull(points: np.ndarray) -> list[list[float]]:
@@ -73,21 +109,6 @@ def convex_hull(points: np.ndarray) -> list[list[float]]:
     return [list(p) for p in half(pts) + half(pts[::-1])]
 
 
-def outcomes(con: duckdb.DuckDBPyConnection, clusters: pd.DataFrame, members: pd.DataFrame,
-             joined: pd.DataFrame, config: syn.SyntheticConfig) -> tuple[pd.DataFrame, set[int]]:
-    """Clusters with an outcome column, and the hotspots, real ones and
-    clusters, that reach the database."""
-    clusters = clusters.assign(outcome=[syn.decide(c, config)
-                                        for c in clusters.to_dict("records")])
-    kept = clusters.loc[clusters["outcome"] == "keep", "locality_id"]
-    folded = members.merge(pd.DataFrame({"cluster_id": kept, "target": kept}), on="cluster_id")
-    left = surviving(con, pd.concat([folded[["member_locality_id", "target"]],
-                                     joined[["member_locality_id", "target"]]]))
-    filtered = (clusters["outcome"] == "keep") & ~clusters["locality_id"].isin(left)
-    clusters.loc[filtered, "outcome"] = "vagrant_filter"
-    return clusters, left
-
-
 def pin_shape(pins: np.ndarray, lat: float, lon: float) -> dict:
     """A shape around pins, and each one's offset from (lat, lon) in 1e-4 degrees,
     which keeps the file small."""
@@ -95,142 +116,102 @@ def pin_shape(pins: np.ndarray, lat: float, lon: float) -> dict:
             "pins": np.rint((pins - [lat, lon]) * 1e4).astype(int).tolist()}
 
 
-def map_data(con: duckdb.DuckDBPyConnection, out: Path, setting: str,
-             config: syn.SyntheticConfig) -> dict:
-    clusters = con.execute(f"SELECT * FROM read_parquet('{out}/clusters_{setting}.parquet')").df()
-    members = con.execute(f"""SELECT m.*, l.latitude, l.longitude, l.locality, l.observers
-        FROM read_parquet('{out}/members_{setting}.parquet') m
-        JOIN read_parquet('{out}/locations.parquet') l
-        ON l.locality_id = m.member_locality_id""").df()
-    hotspots = con.execute(f"SELECT * FROM read_parquet('{out}/hotspots.parquet')").df()
-    joined = joined_locations(con, out, setting)
-    clusters, left = outcomes(con, clusters, members[["cluster_id", "member_locality_id"]],
-                              joined, config)
-    names = cluster_names(members)
-    con.register("_m", members[["cluster_id", "member_locality_id"]])
-    species = dict(con.execute("""SELECT cluster_id, COUNT(DISTINCT common_name)
-        FROM species_years JOIN _m ON locality_id = member_locality_id
-        WHERE locality_type = 'P' GROUP BY 1""").fetchall())
-    real_species = dict(con.execute("""SELECT locality_id, COUNT(DISTINCT common_name)
-        FROM species_years WHERE locality_type = 'H' GROUP BY 1""").fetchall())
+def map_data(observations: Path, config: syn.SyntheticConfig, build: Path | None = None) -> dict:
+    """What the map draws: every real hotspot and every cluster, with its outcome."""
+    con = duckdb.connect()
+    con.execute("SET memory_limit = '4GB'")
+    source = f"SELECT * FROM read_parquet('{observations}') WHERE true {fdp.protocol_filter()}"
+    syn.collect_personal(con, source)
+    hotspots = con.execute(f"SELECT * FROM ({syn.hotspot_locations_sql(source)}) "
+                           "ORDER BY locality_id").df()
+    clusters, _, _ = syn.find_clusters(con, config, hotspots)
+    clusters = syn.nearest_hotspots(clusters, hotspots)
+    clusters["outcome"] = [syn.decide(c, config) for c in clusters.to_dict("records")]
 
-    con.register("_joined", joined)
-    at = con.execute(f"""SELECT j.target, l.latitude, l.longitude, l.checklists
-        FROM _joined j JOIN read_parquet('{out}/locations.parquet') l
-        ON l.locality_id = j.member_locality_id""").df()
-    joined_pins = {t: (np.unique(g[["latitude", "longitude"]].to_numpy(np.float64).round(4),
-                                 axis=0), len(g), int(g["checklists"].sum()))
-                   for t, g in at.groupby("target")}
+    # Where each personal location went: a kept cluster or a real hotspot.
+    con.register("_clusters", clusters[["locality_id", "outcome"]])
+    con.execute("""CREATE TABLE went_to AS
+        SELECT member_locality_id, cluster_id AS target FROM cluster_members
+        JOIN _clusters ON locality_id = cluster_id WHERE outcome = 'keep'
+        UNION ALL SELECT member_locality_id, hotspot_id FROM joined_locations""")
+    if build:
+        check_build(con, build)
+    con.execute(f"""CREATE TABLE species_years AS SELECT DISTINCT locality_type, locality_id,
+        common_name, YEAR(observation_date) AS year FROM ({source})
+        WHERE true {fdp.exotic_filter(("X",))}""")
+    in_db = surviving(con)
+    clusters.loc[(clusters["outcome"] == "keep") & ~clusters["locality_id"].isin(in_db),
+                 "outcome"] = "vagrant_filter"
+
+    def pins_of(table: str, target: str) -> dict:
+        pins = con.execute(f"""SELECT {target} AS target, latitude, longitude, checklists
+            FROM {table} JOIN personal ON locality_id = member_locality_id""").df()
+        return {target: group for target, group in pins.groupby("target")}
+
+    def spots(pins: pd.DataFrame) -> np.ndarray:
+        return np.unique(pins[["latitude", "longitude"]].to_numpy(np.float64).round(4), axis=0)
+
+    joined = pins_of("joined_locations", "hotspot_id")
+    members = pins_of("cluster_members", "cluster_id")
+    none = pd.DataFrame({"latitude": [], "longitude": [], "checklists": []})
+    species = dict(con.execute("""
+        SELECT locality_id, COUNT(DISTINCT common_name) FROM species_years
+        WHERE locality_type = 'H' GROUP BY 1 UNION ALL
+        SELECT cluster_id, COUNT(DISTINCT common_name) FROM species_years
+        JOIN cluster_members ON locality_id = member_locality_id
+        WHERE locality_type = 'P' GROUP BY 1""").fetchall())
+    con.close()
+
     real = []
     for h in hotspots.to_dict("records"):
-        pts, n, checklists = joined_pins.get(h["locality_id"], (np.empty((0, 2)), 0, 0))
+        pins = joined.get(h["locality_id"], none)
         lat, lon = round(h["latitude"], 5), round(h["longitude"], 5)
         real.append({"name": h["locality"], "at": [lat, lon],
-                     "species": real_species.get(h["locality_id"], 0),
-                     "in_db": h["locality_id"] in left, "joined": n,
-                     "joined_checklists": checklists, **pin_shape(pts, lat, lon)})
+                     "species": species.get(h["locality_id"], 0),
+                     "in_db": h["locality_id"] in in_db, "joined": len(pins),
+                     "joined_checklists": int(pins["checklists"].sum()),
+                     **pin_shape(spots(pins), lat, lon)})
     index = {int(i): n for n, i in enumerate(hotspots["locality_id"])}
-    pins = {cid: np.unique(g[["latitude", "longitude"]].to_numpy(np.float64).round(4), axis=0)
-            for cid, g in members.groupby("cluster_id")}
     synthetic = []
     for c in clusters.to_dict("records"):
-        near = None if pd.isna(c["nearest_hotspot_id"]) else index.get(int(c["nearest_hotspot_id"]))
+        lat, lon = round(c["latitude"], 5), round(c["longitude"], 5)
+        alone = pd.isna(c["nearest_hotspot_id"])
         synthetic.append({
-            "name": names.get(int(c["locality_id"])), "at": [round(c["latitude"], 5),
-                                                         round(c["longitude"], 5)],
-            "outcome": c["outcome"], "near": near,
-            "km": None if pd.isna(c["nearest_km"]) else round(c["nearest_km"], 2),
+            "name": None if pd.isna(c["typed_name"]) else c["typed_name"],
+            "at": [lat, lon], "outcome": c["outcome"],
+            "near": None if alone else index[int(c["nearest_hotspot_id"])],
+            "km": None if alone else round(c["nearest_km"], 2),
             "observers": int(c["n_observers"]), "checklists": int(c["n_checklists"]),
             "species": species.get(c["locality_id"], 0), "radius": round(c["radius_km"], 2),
-            **pin_shape(pins[c["locality_id"]], round(c["latitude"], 5),
-                        round(c["longitude"], 5))})
-    return {"real": real, "synthetic": synthetic, "config": {
-        "min_cluster_size": config.min_cluster_size,
-        "epsilon_km": config.cluster_selection_epsilon_km, "max_radius_km": config.max_radius_km,
-        "min_observers": config.min_observers, "overlap_rule": config.overlap_rule,
-        "overlap_km": config.overlap_km,
-        "hotspot_km": config.hotspot_km, "hotspot_name_km": config.hotspot_name_km,
-        "hotspot_density_pins": config.hotspot_density_pins, "cleanup_km": config.cleanup_km,
-        "max_observer_share": config.max_observer_share,
-        "solo_observer_share": config.solo_observer_share,
-        "home_checklists": config.home_checklists,
-        "home_observer_share": config.home_observer_share,
-        "home_stationary_share": config.home_stationary_share}}
-
-
-def rebuild(observations: Path, out: Path, built: Path, setting: str,
-            config: syn.SyntheticConfig) -> None:
-    """Write to out the files a sweep would, but from the pipeline's source.
-    Raises ValueError unless they agree with the members.parquet in built."""
-    out.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect()
-    source = f"SELECT * FROM read_parquet('{observations}') WHERE true {fdp.protocol_filter()}"
-    for name, query in (("locations", syn.personal_locations_sql(source)),
-                        ("hotspots", syn.hotspot_locations_sql(source))):
-        con.execute(f"COPY ({query}) TO '{out}/{name}.parquet'")
-    save_clusters(out, setting, config.workers, config.min_observers)
-    name, _ = parse_setting(setting)
-    clusters = con.execute(f"SELECT * FROM read_parquet('{out}/clusters_{name}.parquet')").df()
-    kept = pd.DataFrame({"cluster_id": [c["locality_id"] for c in clusters.to_dict("records")
-                                        if syn.drop_reason(c, config) is None]}, dtype="int64")
-    con.register("_kept", kept)
-    differ = con.execute(f"""
-        WITH mapped AS (
-            SELECT member_locality_id, cluster_id AS target
-            FROM read_parquet('{out}/members_{name}.parquet') SEMI JOIN _kept USING (cluster_id)
-            UNION ALL
-            SELECT member_locality_id, hotspot_id FROM read_parquet('{out}/joined_{name}.parquet')
-        ), saved AS (
-            SELECT member_locality_id, target_locality_id AS target
-            FROM read_parquet('{built}/members.parquet'))
-        SELECT (SELECT COUNT(*) FROM (FROM mapped EXCEPT ALL FROM saved))
-             + (SELECT COUNT(*) FROM (FROM saved EXCEPT ALL FROM mapped))""").fetchall()[0][0]
-    con.close()
-    if differ:
-        raise ValueError(f"{differ} locations map differently from {built}: was it built from "
-                         "these observations with the current code and defaults?")
+            **pin_shape(spots(members[c["locality_id"]]), lat, lon)})
+    return {"real": real, "synthetic": synthetic, "config": asdict(config)}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("observations", type=Path,
-                        help="A state's EBD file, or the observations.parquet the state EDA made")
-    parser.add_argument("--out", type=Path, required=True, help="The sweep's --out")
-    parser.add_argument("--setting", default="10,0.25,1.5",
-                        metavar="SIZE,EPS,RADIUS[,KM,NAME_KM[,PINS[,CLEANUP_KM]]]",
-                        help="A setting the sweep saved with --clusters (default %(default)s)")
-    parser.add_argument("--pipeline", type=Path, metavar="DIR",
-                        help="Map the synthetic hotspots the pipeline saved here, with its "
-                             "default settings, instead of a sweep's")
-    parser.add_argument("--min-observers", type=int, default=10)
-    parser.add_argument("--overlap-rule", choices=syn.OVERLAP_RULES, default="keep")
-    parser.add_argument("--overlap-km", type=float, default=1.0)
-    parser.add_argument("--html", type=Path, help="Where to write the map (default: in --out)")
+                        help="A state's EBD file (.txt or .txt.gz), or the observations.parquet "
+                             "an earlier run made from it")
+    parser.add_argument("--out", type=Path, required=True, help="Folder for map.html")
+    parser.add_argument("--set", type=parse_setting, action="append", default=[],
+                        metavar="NAME=VALUE", help="Change a SyntheticConfig setting (repeatable)")
+    parser.add_argument("--build", type=Path, metavar="DIR",
+                        help="Check against the synthetic/ folder of a pipeline run")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stdout)
 
-    if args.pipeline:
-        d = syn.SyntheticConfig()
-        args.setting = ",".join(f"{v:g}" for v in (
-            d.min_cluster_size, d.cluster_selection_epsilon_km, d.max_radius_km, d.hotspot_km,
-            d.hotspot_name_km, d.hotspot_density_pins, d.cleanup_km))
-        args.min_observers, args.overlap_rule = d.min_observers, d.overlap_rule
-    setting, kwargs = parse_setting(args.setting)
-    config = syn.SyntheticConfig(
-        **kwargs, min_observers=args.min_observers,
-        overlap_rule=args.overlap_rule, overlap_km=args.overlap_km)
-    if args.pipeline:
-        rebuild(args.observations, args.out, args.pipeline, args.setting, config)
-    if not (args.out / f"clusters_{setting}.parquet").exists():
-        parser.error(f"no clusters_{setting}.parquet in {args.out}: run "
-                     f"synthetic_hotspots_sweep.py with --reuse --clusters {args.setting}")
-    data = map_data(species_years(args.observations, args.out), args.out, setting, config)
-    html = args.html or args.out / f"map_{setting}_{args.min_observers}_{args.overlap_rule}.html"
+    args.out.mkdir(parents=True, exist_ok=True)
+    observations = (args.observations if args.observations.suffix == ".parquet"
+                    else to_parquet(args.observations, args.out))
+    data = map_data(observations, replace(syn.SyntheticConfig(), **dict(args.set)), args.build)
+    html = args.out / "map.html"
     payload = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
     html.write_text(TEMPLATE.read_text(encoding="utf-8").replace("/*DATA*/null", payload),
                     encoding="utf-8")
-    counts = pd.Series([s["outcome"] for s in data["synthetic"]]).value_counts().to_dict()
-    logging.info(f"Wrote {html}: {len(data['real'])} real hotspots, synthetic {counts}")
+    outcomes = Counter(s["outcome"] for s in data["synthetic"])
+    named = sum(s["outcome"] == "keep" and s["name"] is not None for s in data["synthetic"])
+    logging.info(f"Clusters by outcome: {dict(outcomes)}; {named} of the kept ones have a name")
+    logging.info(f"Wrote {html}, with {len(data['real'])} real hotspots")
 
 
 if __name__ == "__main__":

@@ -2,8 +2,7 @@
 
 The pipeline's SQL is checked against a brute-force Python reference of the
 same rules: filters, group-checklist collapsing, vagrant removal, and the
-rolling 7-day window that wraps across the year boundary; and, for the region
-tables, eBird's 48 bar chart weeks over every complete checklist.
+rolling 7-day window that wraps across the year boundary.
 """
 
 import logging
@@ -825,3 +824,43 @@ def test_rerun_after_clearing_staging_splits_again(tmp_path):
     assert second.returncode == 0, second.stderr
     assert "split again" in second.stderr
     assert (run / "combined_new.duckdb").exists()
+
+
+PATH_NAMES = ["DATA_DIR", "RAW_DIR", "SPLIT_DIR", "SPLIT_DONE_MARKER", "TEMP_DIR",
+              "COMBINED_STAGING", "COMBINED_NEW", "COMBINED_LIVE", "COMBINED_OLD", "FAILED_LOG",
+              "SUBNATIONAL1_CSV", "SYNTHETIC_DIR", "SYNTHETIC_DONE_MARKER", "PIPELINE_LOG"]
+
+
+def test_set_data_dir_moves_every_path(monkeypatch, tmp_path):
+    for name in PATH_NAMES:
+        monkeypatch.setattr(ep, name, getattr(ep, name))
+    ep.set_data_dir(tmp_path / "US-VT")
+    for name in PATH_NAMES:
+        if name != "SUBNATIONAL1_CSV":
+            assert str(getattr(ep, name)).startswith(str(tmp_path / "US-VT")), name
+    assert Path("data") / "subnational1.csv" == ep.SUBNATIONAL1_CSV  # kept: none in the run dir
+
+
+def test_missing_state_file_messages(monkeypatch, tmp_path, caplog):
+    for name in PATH_NAMES:
+        monkeypatch.setattr(ep, name, getattr(ep, name))
+    ep.set_data_dir(tmp_path / "US-VT")
+    ep.RAW_DIR.mkdir(parents=True)
+    link = ep.RAW_DIR / "ebd_relNov-2026.txt"
+    link.symlink_to(tmp_path / "no-such-dir" / "ebd_US-VT_relNov-2026.txt")
+    assert ep.find_world_file("relNov-2026") is None
+    assert ep.broken_links("relNov-2026") == {
+        link: str(tmp_path / "no-such-dir" / "ebd_US-VT_relNov-2026.txt")}
+    with caplog.at_level("ERROR"):
+        ep.log_download_instructions("relNov-2026", ep.RAW_DIR / "ebd_relNov-2026.tar")
+    assert "which doesn't exist" in caplog.text
+    assert "world tar" not in caplog.text  # a test run, not the world build
+
+
+def test_sampling_file_is_refused(tmp_path):
+    sampling = tmp_path / "ebd_US-VT_smp_relNov-2026_sampling.txt"
+    sampling.write_text("GLOBAL UNIQUE IDENTIFIER\tSAMPLING EVENT IDENTIFIER\tLOCALITY\n")
+    assert "sampling event file" in (ep.observation_file_problem(sampling) or "")
+    observations = tmp_path / "ebd_US-VT_smp_relNov-2026.txt"  # a download with sampling
+    observations.write_text("GLOBAL UNIQUE IDENTIFIER\tCOMMON NAME\tOBSERVATION COUNT\n")
+    assert ep.observation_file_problem(observations) is None

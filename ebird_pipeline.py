@@ -431,7 +431,7 @@ def build_synthetic_stage(config, geocode_url, memory_limit):
 
 def check_split_columns(con, regions):
     """Stop with instructions if a completed split predates a column the
-    pipeline needs (a split from before the region tables held hotspot rows
+    pipeline needs (a split from before synthetic hotspots held hotspot rows
     only, so it can't be patched up)."""
     if not regions:
         return

@@ -1,5 +1,5 @@
 """The regions tables: eBird's countries, states and counties, plus our own
-major regions (Lower 48, ABA Area, ...) and frequency rows for the major ones.
+major regions (Lower 48, ABA Area, ...).
 
 Major regions sit above countries but don't nest them: Lower 48 is part of
 one country, the ABA Area spans three, and a state can be in both. So they

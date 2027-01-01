@@ -28,7 +28,7 @@ Output, in out_dir:
   target_latitude, target_longitude, synthetic) - which personal locations
   frequency_data_pipeline folds into which hotspot
 - clusters.parquet: one row per cluster found, with the numbers behind every
-  decision (for EDA and for checking a build)
+  decision (for checking a build)
 
 A synthetic hotspot's locality_id is minus the smallest personal locality_id
 in it, so it is negative (never an eBird id) and mostly stable between builds.
@@ -442,42 +442,6 @@ def name_is_agreed(top_observers: int, config: SyntheticConfig) -> bool:
     return top_observers >= config.name_min_observers
 
 
-def naming_summary(clusters: pd.DataFrame, config: SyntheticConfig) -> dict[str, pd.DataFrame]:
-    """How the clusters that become synthetic hotspots get their names: from
-    the typed names of their personal locations, or from the geocoder
-    (Nominatim) because those don't agree. Also how a stricter rule, such as
-    also asking for a share of the cluster's observers, would change
-    the split, and examples of each. Needs the top_name and top_name_observers
-    columns; calls no geocoder."""
-    kept = clusters[clusters["action"] == "keep"] if "action" in clusters else clusters
-    top = kept["top_name_observers"].fillna(0).astype(int)
-    total = kept["n_observers"].astype(int)
-    agreed = np.array([name_is_agreed(t, config) for t in top], dtype=bool)
-    kept = kept.assign(agreed=agreed, top_share=(top / total).round(2))
-    split = pd.DataFrame([
-        {"named by": "typed names agree", "clusters": int(kept["agreed"].sum())},
-        {"named by": "needs Nominatim: no typed name", "clusters":
-            int((~kept["agreed"] & kept["top_name"].isna()).sum())},
-        {"named by": "needs Nominatim: typed names disagree", "clusters":
-            int((~kept["agreed"] & kept["top_name"].notna()).sum())},
-    ])
-    grid = []
-    for min_obs in (2, 3, 4, 5):
-        row: dict[str, object] = {"min observers": min_obs}
-        for share in (0.0, 0.2, 0.3, 0.4):
-            row[f"share {share}"] = int(((top >= min_obs) & (top >= share * total)).sum())
-        grid.append(row)
-    show = ["locality_id", "county", "n_observers", "n_checklists", "top_name",
-            "top_name_observers", "top_share"]
-    busiest = kept.sort_values("n_checklists", ascending=False)
-    return {
-        "split": split,
-        "rule_grid": pd.DataFrame(grid),
-        "agreed_examples": busiest[busiest["agreed"]][show].head(10),
-        "nominatim_examples": busiest[~busiest["agreed"]][show].head(10),
-    }
-
-
 def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
     """Numbers and name for one cluster's member locations."""
     weights = members["checklists"].to_numpy(dtype=np.float64)
@@ -507,8 +471,8 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
         "top_observer_checklists": int(np.bincount(who, weights=each).max(initial=0)),
         "radius_km": float(np.quantile(dist, 0.9)),
         "typed_name": top_name if agreed else None,
-        # The best candidate even when it falls short of the rule, so the EDA
-        # can show how many clusters a looser rule would name.
+        # The best candidate even when it falls short of the rule, so
+        # clusters.parquet shows what a looser rule would name.
         "top_name": top_name,
         "top_name_observers": top_name_observers,
     }

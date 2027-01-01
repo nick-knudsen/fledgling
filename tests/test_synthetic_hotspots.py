@@ -155,32 +155,6 @@ def test_nearest_hotspot_stays_in_the_tile():
     assert out["nearest_km"].round(2).tolist() == [0.11, 55.6]
 
 
-def test_naming_summary_splits_typed_and_nominatim():
-    clusters = pd.DataFrame({
-        "locality_id": [-1, -2, -3, -4], "county": ["A"] * 4, "action": ["keep"] * 3 + ["discard"],
-        "n_observers": [6, 10, 5, 8], "n_checklists": [40, 30, 20, 10],
-        "top_name": ["Gore Rd", "Pond", None, "Elsewhere"],
-        "top_name_observers": [4, 2, 0, 8],
-    })
-    out = syn.naming_summary(clusters, _config())
-    split = dict(zip(out["split"]["named by"], out["split"]["clusters"], strict=True))
-    # Gore Rd: 4 agree. Pond: only 2 do. -3 has no typed name. -4 is discarded.
-    assert split == {"typed names agree": 1, "needs Nominatim: no typed name": 1,
-                     "needs Nominatim: typed names disagree": 1}
-    grid = out["rule_grid"].set_index("min observers")
-    assert grid.loc[2, "share 0.0"] == 2  # a lower minimum names Pond too
-    assert grid.loc[2, "share 0.4"] == 1  # unless 40% have to agree
-    assert list(out["nominatim_examples"]["locality_id"]) == [-2, -3]
-
-
-def test_naming_summary_with_nothing_kept():
-    clusters = pd.DataFrame({
-        "locality_id": [-1], "county": ["A"], "action": ["too_few_observers"], "n_observers": [2],
-        "n_checklists": [4], "top_name": ["Gore Rd"], "top_name_observers": [2]})
-    out = syn.naming_summary(clusters, _config())
-    assert out["split"]["clusters"].tolist() == [0, 0, 0] and out["agreed_examples"].empty
-
-
 def test_close_groups_merge_without_hdbscan_epsilon():
     # Six tight groups about 130 m apart, all within the 250 m epsilon: one
     # cluster. HDBSCAN's own cluster_selection_epsilon crashed on this with

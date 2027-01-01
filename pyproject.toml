@@ -29,9 +29,6 @@ dev = [
     "pytest>=9.1.1",
     "ruff>=0.16.3",
 ]
-eda = [
-    "marimo>=0.10",
-]
 graph-build = [
     "osmium>=4.3,<5",
     "scipy>=1.18,<1.19",
@@ -55,10 +52,6 @@ select = [
     "B",   # bugbear (common bug-shaped patterns)
     "SIM", # simplify
 ]
-
-[tool.ruff.lint.per-file-ignores]
-# A Marimo cell shows its last expression, which looks unused to bugbear.
-"notebooks/*" = ["B018"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

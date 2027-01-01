@@ -200,19 +200,18 @@ def remove_staging(staging_db_path) -> None:
     shutil.rmtree(staged_counts_dir(staging_db_path), ignore_errors=True)
 
 
-# Columns the observation source must have. A world split written before the
-# region tables existed lacks these (it only held hotspot rows).
+# Columns the observation source must have. A world split written before
+# synthetic hotspots existed lacks these (it only held hotspot rows).
 REQUIRED_SOURCE_COLUMNS = (
     "locality_type", "observer_id", "exotic_code", "protocol",
 )
 
-# Every count table is built for all years (window_years = 0) and for the last
-# 10 and last 5 years, so the app can offer "recent data only" without summing
-# per-period rows on every query. detection_counts keeps one row per hotspot, day and species,
-# with a (k, n) pair of columns per window (see window_count_columns), which
-# stores the shared keys once. A window
-# covers the latest year in the data (the EBD release's year) and the years
-# before it: with data through 2026, the 5-year window is 2022-2026.
+# Counts are built for all years and for the last 10 and last 5 years, so the app
+# can offer "recent data only" without summing per-period rows on every query.
+# detection_counts keeps one row per hotspot, day and species, with a (k, n) pair
+# of columns per window (see window_count_columns). A window covers the latest
+# year in the data (the EBD release's year) and the years before it: with data
+# through 2026, the 5-year window is 2022-2026.
 RECENT_WINDOWS = (10, 5)
 ALL_YEARS = 0
 

@@ -61,7 +61,7 @@ uv run python ebird_pipeline.py --hotspots-only [db]    # redo counties and regi
 ```
 
 The world build needs the `pipeline` dependency group (scikit-learn, for synthetic hotspots):
-`uv sync --group pipeline`. Its stages, flags and the state-file EDA script are described in
+`uv sync --group pipeline`. Its stages, flags and the synthetic hotspot map are described in
 [`docs/pipeline-stages.md`](docs/pipeline-stages.md).
 
 Download the world tar yourself before the world build. Log into eBird in a browser, start
