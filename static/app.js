@@ -2225,7 +2225,7 @@ function speciesRows(h, species) {
 
 function speciesTable(h) {
     const total = h.target_species.length;
-    const recentHeading = h.synthetic ? "Seen within 500&nbsp;m in the last 30 days?" : "Observed in Last 30 Days?";
+    const recentHeading = `Reported${h.synthetic ? " within 500&nbsp;m" : ""} in the last 30 days?`;
     return `
         <div class="recent-note">${recentNote(h)}</div>
         <table>

@@ -12,7 +12,7 @@ Entries from before 1.0.0 are grouped by date only.
 ### Added
 - Search results can include unofficial spots: places where several birders log their own
   locations, which aren't eBird hotspots. They're tagged "Unofficial".
-- Unofficial hotspots show which species were seen within 500 m in the last 30 days.
+- Unofficial hotspots show which species were reported within 500 m in the last 30 days.
 - Advanced Settings in the search panel: use only the last 5 or 10 years of data, choose how many hotspots a search
   shows, and leave out unofficial hotspots.
 
