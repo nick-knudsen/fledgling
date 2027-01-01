@@ -31,6 +31,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import duckdb as dk
 import numpy as np
@@ -39,6 +40,9 @@ import pandas as pd
 import regions as regions_stage
 from hotspot_optimizer import window_count_columns
 from rolling_counts import rolling_counts
+
+if TYPE_CHECKING:
+    from world_reader import GzFile
 
 log = logging.getLogger("ebird_pipeline")
 
@@ -117,20 +121,25 @@ EBD_COLUMNS = {
 
 
 @contextlib.contextmanager
-def open_ebd(path: str | Path) -> Iterator[str]:
+def open_ebd(path: "str | Path | GzFile") -> Iterator[str]:
     """ebd_source_sql(path), to be read once inside the `with` block. A .gz is
     unpacked by world_reader, about a quarter faster than by DuckDB, where that
-    can run: it needs isal (the pipeline group) and named pipes (not Windows)."""
-    if str(path).endswith(".gz"):
+    can run: it needs isal (the pipeline group) and named pipes (not Windows). A
+    GzFile, such as one inside a tar, can only be read that way."""
+    in_tar = not isinstance(path, str | Path)
+    if in_tar or str(path).endswith(".gz"):
         try:
-            from world_reader import trimmed_columns
+            from world_reader import gz_file, trimmed_columns
         except ImportError as e:
+            if in_tar:
+                raise
             log.warning(f"  Reading the .gz with DuckDB alone, which is slower: {e}")
         else:
-            with trimmed_columns(path, EBD_COLUMNS) as trimmed:
-                yield ebd_source_sql(path, trimmed)
+            gz = gz_file(path) if isinstance(path, str | Path) else path
+            with trimmed_columns(gz, EBD_COLUMNS) as trimmed:
+                yield ebd_source_sql(str(gz), trimmed)
             return
-    yield ebd_source_sql(path)
+    yield ebd_source_sql(str(path))
 
 
 def _source_sql(input_path: str | Path) -> str:

@@ -79,17 +79,17 @@ If that saves an HTML login page instead of the tar, add `--header='Cookie: ...'
 `Cookie` header your browser sends to `download.ebird.org`. That header is your logged-in
 session: don't share it.
 
-The world build extracts the tar (then deletes it), splits the observations by country into
-pre-filtered Parquet (reading the `.gz` directly), processes each region into
+The world build reads the observations straight from the tar, without extracting it, and splits
+them by country into pre-filtered Parquet, then processes each region into
 `data/combined_staging.duckdb`, then writes the serving database and fetches the current
 taxonomy into it. Every stage resumes: re-run the same command after a failure.
 `ebird_pipeline.py --help` lists the other flags.
 
 #### Rebuilding on the VPS
 
-The VPS root disk is too small for a world build. At its peak (during extraction, while the
-tar and the extracted `.txt.gz` both exist) the build needs about 2× the tar size, so attach
-a volume of roughly 2.2× the tar plus 50 GB. Run the pipeline from a separate worktree so
+The VPS root disk is too small for a world build. Attach a volume of roughly 1.2× the tar plus
+50 GB. (Without the `pipeline` dependency group the tar is extracted first, which needs about
+2.2× the tar plus 50 GB, and takes longer.) Run the pipeline from a separate worktree so
 CD's `git pull` in `/opt/fledgling` isn't affected, with its `data/` on the volume:
 
 ```bash
