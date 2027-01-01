@@ -117,12 +117,18 @@ class _Boarding:
     boat_s: np.ndarray
 
 
+def _xyz(lat, lon) -> np.ndarray:
+    """Points in metres from the Earth's centre, for straight-line distances."""
+    lat, lon = np.radians(lat), np.radians(lon)
+    return 6_371_000.0 * np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon),
+                                   np.sin(lat)])
+
+
 @dataclass
 class _Places:
     """One point per hotspot, and how far its other access nodes are from it."""
 
-    lat: np.ndarray
-    lon: np.ndarray
+    xyz: np.ndarray  # metres from the Earth's centre, (3, n); nan if there's no way there
     spread_m: np.ndarray
 
 
@@ -166,7 +172,7 @@ def _chord_m(lat, lon, goal_lat, goal_lon, goal_cos):
 
 # Width of the time slots the searches sort places into. Smaller slots expand
 # fewer places twice; larger ones leave fewer empty.
-SLOT_SECONDS = 8.0
+SLOT_SECONDS = 16.0
 _NO_NODES = np.empty(0, np.int32)
 _NO_FLOATS = np.empty(0, np.float32)
 _NO_PLACES = np.empty(0, np.float32)
@@ -405,12 +411,17 @@ class DriveTimeGraph:
         def load(name: str) -> np.ndarray:
             return np.asarray(np.load(d / f"{name}.npy", mmap_mode="r"))
 
+        def no_ferries(n: int) -> np.ndarray:
+            flags = np.zeros(n, np.uint8)
+            flags.flags.writeable = False  # like a loaded file, see compile_kernels
+            return flags
+
         self.indptr = load("indptr")
         self.indices = load("indices")
         self.weights = load("weights")
         # 1 per ferry edge; older graphs have no flags (zeros cost nothing until read).
         self.edge_ferry = (load("edge_ferry") if (d / "edge_ferry.npy").exists()
-                           else np.zeros(len(self.indices), np.uint8))
+                           else no_ferries(len(self.indices)))
         # Landmass of each node: connected by road, not by ferry (newer graphs).
         self.landmass = load("landmass") if (d / "landmass.npy").exists() else None
         # Reversed graph (every edge flipped), for times *to* a point: along-route
@@ -422,7 +433,7 @@ class DriveTimeGraph:
             self.rev_indices = load("rev_indices")
             self.rev_weights = load("rev_weights")
             self.rev_edge_ferry = (load("rev_edge_ferry") if (d / "rev_edge_ferry.npy").exists()
-                                   else np.zeros(len(self.rev_indices), np.uint8))
+                                   else no_ferries(len(self.rev_indices)))
         self.node_lat = load("node_lat")
         self.node_lon = load("node_lon")
         self.snap_nodes = load("snap_nodes")
@@ -720,13 +731,20 @@ class DriveTimeGraph:
                 has = np.flatnonzero(row >= 0)
                 spread[has] = np.maximum(spread[has], _metres(
                     self.node_lat[row[has]], self.node_lon[row[has]], lat[has], lon[has]))
-            spread[main < 0] = -np.inf  # no way there at all
-            p = access.places = _Places(lat, lon, spread)
-        ends = (source, source if target is None else target)
-        far = sum(_metres(p.lat, p.lon, float(self.node_lat[x]), float(self.node_lon[x]))
-                  for x in ends)
-        most = limit * GOAL_SPEED_KMH / 3.6 * (2 if target is None else 1)
-        return np.flatnonzero(far <= most + 2 * p.spread_m + 1.0)
+            xyz = _xyz(lat, lon)
+            xyz[:, main < 0] = np.nan
+            p = access.places = _Places(xyz, spread)
+
+        def squared(node: int) -> np.ndarray:
+            x, y, z = _xyz(float(self.node_lat[node]), float(self.node_lon[node]))
+            return (p.xyz[0] - x) ** 2 + (p.xyz[1] - y) ** 2 + (p.xyz[2] - z) ** 2
+
+        # A metre of slack for rounding.
+        most = limit * GOAL_SPEED_KMH / 3.6 + 1.0
+        if target is None:
+            return np.flatnonzero(squared(source) <= (most + p.spread_m) ** 2)
+        far = np.sqrt(squared(source)) + np.sqrt(squared(target))
+        return np.flatnonzero(far <= most + 2 * p.spread_m)
 
     def _working_arrays(self) -> tuple[np.ndarray, np.ndarray]:
         """Zeroed dist and ferry arrays for one search (hold ``_lock``).
@@ -874,5 +892,6 @@ def compile_kernels() -> None:
              file([1, 1, 1, 1], np.float32), file([0, 0, 0, 0], np.uint8))
     bounded_dijkstra(*graph, 0, np.float32(9), np.zeros(3, np.float32), np.zeros(3, np.uint8))
     at = file([0, 0, 0], np.float32)
-    _snap_points(np.zeros(1), np.zeros(1), at, at, file([0, 1, 2], np.int32),
-                 file([0, 3], np.int32), 0.0, 0.0, 0.01, 1, 1, 100.0, 1)
+    for cells in (np.int32, np.int64):  # which one depends on the graph
+        _snap_points(np.zeros(1), np.zeros(1), at, at, file([0, 1, 2], np.int32),
+                     file([0, 3], cells), 0.0, 0.0, 0.01, 1, 1, 100.0, 1)

@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import csv
 import hashlib
 import json
@@ -10,7 +11,7 @@ import tomllib
 from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal, cast
@@ -651,6 +652,9 @@ class DriveBetweenHotspots:
     ``set_nearby`` says which hotspots each one will be asked about with, so
     its searches can stop when they have those. Without it they cover
     everything in ``ids``, up to ``PAIR_SEARCH_SECONDS``.
+
+    One of these serves one request. ``again`` makes one for a later request
+    about the same hotspots, which shares the times found so far.
     """
 
     def __init__(self, graph: DriveTimeGraph, ids: np.ndarray, access: HotspotAccess):
@@ -660,6 +664,14 @@ class DriveBetweenHotspots:
         # Hotspot -> the others' (seconds, by ferry), out from it and back to it.
         self._out: dict[int, dict[int, tuple[float, bool]]] = {}
         self._in: dict[int, dict[int, tuple[float, bool]]] = {}
+        # (hotspot, back to it?) -> the same for every other one searched for,
+        # None if it's too far. Entries are replaced, never changed.
+        self._found: dict[tuple[int, bool], dict[int, tuple[float, bool] | None]] = {}
+
+    def again(self) -> "DriveBetweenHotspots":
+        other = copy.copy(self)
+        other._nearby, other._out, other._in = {}, {}, {}
+        return other
 
     def set_nearby(self, nearby: dict[int, list[int]]) -> None:
         self._nearby = nearby
@@ -667,17 +679,18 @@ class DriveBetweenHotspots:
     def _times(self, lid: int, reverse: bool) -> dict[int, tuple[float, bool]]:
         cache = self._in if reverse else self._out
         if lid not in cache:
-            cache[lid] = {}
             others = [i for i in self._nearby.get(lid, self.index) if i in self.index and i != lid]
-            if lid in self.index and others:
+            found = self._found.get((lid, reverse), {})
+            if lid in self.index and not all(i in found for i in others):
                 rows = np.array([self.index[lid]] + [self.index[i] for i in others])
                 reach = self.graph.hotspot_times(self.access.subset(rows), 0,
                                                  PAIR_SEARCH_SECONDS, reverse)
-                if reach is not None:
-                    cache[lid] = {
-                        i: (float(s), bool(f))
-                        for i, s, f in zip(others, reach.seconds[1:], reach.by_ferry[1:],
-                                           strict=True) if np.isfinite(s)}
+                found = dict.fromkeys(others) if reach is None else {
+                    i: (float(s), bool(f)) if np.isfinite(s) else None
+                    for i, s, f in zip(others, reach.seconds[1:], reach.by_ferry[1:],
+                                       strict=True)}
+                self._found[lid, reverse] = {**self._found.get((lid, reverse), {}), **found}
+            cache[lid] = {i: t for i in others if (t := found.get(i)) is not None}
         return cache[lid]
 
     def prepare(self, lid: int) -> None:
@@ -691,6 +704,55 @@ class DriveBetweenHotspots:
         if a in self._out or b not in self._in:
             return self._times(a, False).get(b)
         return self._times(b, True).get(a)
+
+
+class RouteMemory:
+    """The last few routes' hotspots, so that leaving one out and planning
+    again doesn't repeat the road search.
+
+    This holds where people are driving from and to, so it stays in this
+    process's memory: never on disk, in the database or in the logs. Each
+    route is deleted ``seconds`` after its search, whether or not another
+    request comes in. The oldest go sooner if there are more than
+    ``max_hotspots`` in all (roughly 1 KB each).
+    """
+
+    def __init__(self, seconds: float = 300, max_hotspots: int = 100_000):
+        self.seconds, self.max_hotspots = seconds, max_hotspots
+        self._lock = threading.Lock()
+        self._routes: dict[tuple, tuple[RouteDetours, threading.Timer]] = {}
+
+    def get(self, key: tuple) -> RouteDetours | None:
+        with self._lock:
+            kept = self._routes.get(key)
+        if kept is None:
+            return None
+        found = kept[0]
+        return replace(found, drive_between=found.drive_between and found.drive_between.again())
+
+    def put(self, key: tuple, found: RouteDetours) -> None:
+        if len(found.hotspots) > self.max_hotspots:
+            return
+        timer = threading.Timer(self.seconds, self._expire, (key, found))
+        timer.daemon = True
+        with self._lock:
+            self._drop(key)
+            self._routes[key] = (found, timer)
+            while sum(len(f.hotspots) for f, _ in self._routes.values()) > self.max_hotspots:
+                self._drop(next(iter(self._routes)))
+        timer.start()
+
+    def _expire(self, key: tuple, found: RouteDetours) -> None:
+        with self._lock:
+            if key in self._routes and self._routes[key][0] is found:
+                self._drop(key)
+
+    def _drop(self, key: tuple) -> None:
+        if key in self._routes:
+            self._routes.pop(key)[1].cancel()
+
+
+_route_memory = RouteMemory()
 
 
 def route_detour_hotspots(
@@ -708,6 +770,9 @@ def route_detour_hotspots(
     graph, ids, access = _get_hotspot_positions(region)
     if not graph.has_reverse:
         raise DriveTimeUnavailable(region.name)
+    key = (origin, destination, extra_minutes)
+    if (known := _route_memory.get(key)) is not None:
+        return known
     reach = graph.route_detours(*origin, *destination, extra_minutes * 60, access)
     if reach is None:
         return None
@@ -721,8 +786,10 @@ def route_detour_hotspots(
         # A stop's own ferry flag is for a ferry the direct drive doesn't
         # already cross (that one gets the trip's ferry note).
         out[lid] = (RouteCandidate(there, back, info.by_ferry and not reach.direct_by_ferry), info)
-    return RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
-                        DriveBetweenHotspots(graph, ids[near], access.subset(near)))
+    found = RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
+                         DriveBetweenHotspots(graph, ids[near], access.subset(near)))
+    _route_memory.put(key, found)
+    return found
 
 
 def _species_fields(species) -> list[dict]:
@@ -762,7 +829,8 @@ def run_route_plan(req: RoutePlanRequest):
     parking and birding. To swap stops or change a stay, send the stops to
     keep as pinned_stops (with the stay, if the user set one) and the ones to
     drop as exclude_locality_ids; the rest of the plan is fitted around them.
-    No user data is stored on the server.
+    Nothing is written to the server's disk. The route and the hotspots near it
+    stay in memory for five minutes, so that changing the plan is quick.
     """
     origin = (req.origin_lat, req.origin_lon)
     destination = (req.destination_lat, req.destination_lon)
