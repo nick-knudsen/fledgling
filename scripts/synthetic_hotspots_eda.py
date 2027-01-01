@@ -96,6 +96,27 @@ def table(df: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
+def sampling_file_for(ebd_path: Path) -> Path | None:
+    """The sampling event file eBird ships beside a state's observations file
+    (ebd_US-VT_smp_relNov-2026.txt -> ebd_US-VT_smp_relNov-2026_sampling.txt)."""
+    stem = ebd_path.name.split(".txt")[0]
+    for suffix in (".txt", ".txt.gz"):
+        path = ebd_path.with_name(f"{stem}_sampling{suffix}")
+        if path.exists():
+            return path
+    return None
+
+
+def effort_rows(sampling_path: Path) -> int:
+    """Rows hotspot_checklists would get from the sampling event file (hotspots
+    only here: the EDA doesn't fold personal locations in)."""
+    con = duckdb.connect()
+    effort_sql = fdp.hotspot_checklists_sql(fdp.sampling_source_sql(sampling_path))
+    row = con.execute(f"SELECT COUNT(*) FROM ({effort_sql})").fetchone()
+    con.close()
+    return row[0] if row else 0
+
+
 def measure_windows(source_sql: str, latest_year: int | None) -> pd.DataFrame:
     """Build this state's hotspot counts like the pipeline does (without synthetic
     hotspots) and count the rows each window has. The windows are columns on the
@@ -162,6 +183,9 @@ def main() -> None:
     parser.add_argument("--max-radius-km", type=float,
                         default=syn.SyntheticConfig.max_radius_km)
     parser.add_argument("--workers", type=int, default=syn.SyntheticConfig.workers)
+    parser.add_argument("--sampling", type=Path,
+                        help="Sampling event file, for the hotspot_checklists count (default: "
+                             "the ..._sampling.txt beside ebd_file, if there is one)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stdout)
 
@@ -252,6 +276,11 @@ def main() -> None:
               "hotspots. Each window is a pair of columns on the same rows, so the recent "
               "windows make rows wider and add none:", "",
               table(measure_windows(source, args.latest_year)), ""]
+    sampling = args.sampling or sampling_file_for(args.ebd_file)
+    if sampling:
+        lines += [f"hotspot_checklists from {sampling.name}, incomplete checklists included "
+                  "(hotspots only, without synthetic hotspots): "
+                  f"{effort_rows(sampling):,} rows", ""]
 
     if args.ebd_file.suffix != ".parquet":
         columns = header_columns(args.ebd_file)

@@ -156,6 +156,184 @@ def _source_sql(input_path: str | Path) -> str:
     return ebd_source_sql(p)
 
 
+# The sampling event file's columns sampling_source_sql uses, and whether only
+# the number it ends with is.
+SAMPLING_COLUMNS = {
+    "LOCALITY TYPE": False, "LOCALITY ID": True, "OBSERVATION DATE": False,
+    "SAMPLING EVENT IDENTIFIER": True, "GROUP IDENTIFIER": True, "PROTOCOL NAME": False,
+    "TIME OBSERVATIONS STARTED": False, "DURATION MINUTES": False,
+    "EFFORT DISTANCE KM": False, "NUMBER OBSERVERS": False, "ALL SPECIES REPORTED": False,
+}
+
+
+def sampling_source_sql(path: str | Path, columns: str | None = None) -> str:
+    """SELECT over eBird's sampling event file (one row per checklist, plain or
+    .gz): the checklist columns hotspot_checklists needs, complete or not, of
+    the KEPT_PROTOCOLS only. Read like the EBD: all VARCHAR, cast explicitly.
+
+    columns: a table to read instead of the file, with SAMPLING_COLUMNS and the
+    ids already reduced to their numbers (see open_sampling)."""
+    if columns:
+        source = columns
+    else:
+        source = (f"read_csv('{path}', delim='\\t', quote='', escape='', header=true, "
+                  "all_varchar=true, ignore_errors=true)")
+
+    def number(column: str) -> str:
+        digits = column if columns else f"REGEXP_EXTRACT({column}, '(\\d+)$')"
+        return f"TRY_CAST({digits} AS BIGINT)"
+
+    return f"""
+    SELECT
+        "LOCALITY TYPE" AS locality_type,
+        {number('"LOCALITY ID"')} AS locality_id,
+        TRY_CAST("OBSERVATION DATE" AS DATE) AS observation_date,
+        {number('"SAMPLING EVENT IDENTIFIER"')} AS sampling_id,
+        {number('"GROUP IDENTIFIER"')} AS group_id,
+        NULLIF("PROTOCOL NAME", '') AS protocol,
+        TRY_CAST("TIME OBSERVATIONS STARTED" AS TIME) AS start_time,
+        TRY_CAST("DURATION MINUTES" AS FLOAT) AS duration_minutes,
+        TRY_CAST("EFFORT DISTANCE KM" AS FLOAT) AS distance_km,
+        TRY_CAST("NUMBER OBSERVERS" AS FLOAT) AS number_observers,
+        COALESCE(TRY_CAST("ALL SPECIES REPORTED" AS BOOLEAN), false) AS complete
+    FROM {source}
+    WHERE true {protocol_filter('"PROTOCOL NAME"')}
+    """
+
+
+@contextlib.contextmanager
+def open_sampling(con, path: "str | Path | GzFile") -> Iterator[str]:
+    """sampling_source_sql(path), for con to read once inside the `with` block.
+    Like open_ebd: a .gz, or one inside the sampling event tar (a GzFile), is read
+    by world_reader where isal is installed."""
+    in_tar = not isinstance(path, str | Path)
+    if in_tar or str(path).endswith(".gz"):
+        try:
+            from world_reader import gz_file, open_columns
+        except ImportError as e:
+            if in_tar:
+                raise
+            log.warning(f"  Reading the .gz with DuckDB alone, which is slower: {e}")
+        else:
+            gz = gz_file(path) if isinstance(path, str | Path) else path
+            with open_columns(gz, SAMPLING_COLUMNS) as columns:
+                con.register("_sampling_columns", columns)
+                try:
+                    yield sampling_source_sql(str(gz), "_sampling_columns")
+                finally:
+                    con.unregister("_sampling_columns")
+            return
+    yield sampling_source_sql(str(path))
+
+
+def sampling_file_name(path: "str | Path | GzFile") -> str:
+    """The sampling event file's own name, also for one read inside its tar (a
+    GzFile's name is "<file> in <tar>"), so the effort stage is recorded as done
+    for the same file however it was read."""
+    if isinstance(path, str | Path):
+        return Path(path).name
+    return path.name.split(" in ", 1)[0]
+
+
+def hotspot_checklists_sql(sampling_sql: str, synthetic_members_sql: str | None = None) -> str:
+    """One row per hotspot checklist with its effort (start time, duration,
+    distance, protocol, party size, complete or not), for the hotspot insight
+    histograms, from the sampling event file rather than the observations, so
+    incomplete checklists are in (Nick, Dec 30). Raw rows rather than binned
+    counts, so the bins can be chosen later without rebuilding.
+
+    Personal-location checklists count where the synthetic hotspot stage folded
+    their location into a hotspot. A group checklist counts once, with its first
+    member's effort. Stationary checklists leave distance blank in eBird; they
+    count as 0 km, so the distance histograms include them (Nick, Dec 29)."""
+    return f"""
+    WITH located AS (
+        SELECT
+            CASE WHEN s.locality_type = 'H' THEN s.locality_id
+                 ELSE m.target_locality_id END AS locality_id,
+            CASE WHEN s.group_id IS NOT NULL THEN -s.group_id ELSE s.sampling_id END
+                AS checklist_id,
+            s.*
+        FROM ({sampling_sql}) s
+        LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
+            ON (CASE WHEN s.locality_type <> 'H' THEN s.locality_id END)
+                = m.member_locality_id
+        WHERE s.observation_date IS NOT NULL AND s.sampling_id IS NOT NULL
+    ),
+    effort AS (
+        SELECT locality_id, checklist_id,
+            ARG_MIN({{
+                'observation_date': observation_date, 'start_time': start_time,
+                'duration_minutes': duration_minutes, 'distance_km': distance_km,
+                'protocol': protocol, 'number_observers': number_observers,
+                'complete': complete
+            }}, sampling_id) AS e
+        FROM located
+        WHERE locality_id IS NOT NULL
+        GROUP BY locality_id, checklist_id
+    )
+    SELECT
+        locality_id,
+        e.observation_date AS observation_date,
+        (HOUR(e.start_time) * 60 + MINUTE(e.start_time))::USMALLINT AS start_minute,
+        LEAST(e.duration_minutes, 65535)::USMALLINT AS duration_minutes,
+        (CASE WHEN e.protocol = 'Stationary' THEN COALESCE(e.distance_km, 0)
+              ELSE e.distance_km END)::FLOAT AS distance_km,
+        e.protocol AS protocol,
+        LEAST(e.number_observers, 255)::UTINYINT AS number_observers,
+        e.complete AS complete
+    FROM effort
+    """
+
+
+def build_effort_stage(staging_db_path: str | Path, sampling_path: "str | Path | GzFile",
+                       synthetic_members_path: str | Path | None = None,
+                       memory_limit: str = "2GB", temp_dir: str = "data/tmp") -> int:
+    """(Re)fill staging's hotspot_checklists from the sampling event file. It reads
+    no observations, so it runs once for the whole build, after the regions.
+    Returns the number of rows."""
+    name = sampling_file_name(sampling_path)
+    log.info(f"Hotspot checklist effort from {name}...")
+    os.makedirs(temp_dir, exist_ok=True)
+    con = dk.connect(str(staging_db_path))
+    try:
+        configure(con, memory_limit, temp_dir)
+        members_sql = (f"SELECT * FROM read_parquet('{synthetic_members_path}')"
+                       if synthetic_members_path else None)
+        # Replaced whole, so a staging DB from before the complete column still works.
+        con.execute("BEGIN TRANSACTION")
+        # Committed only after the `with` ends: a failed read is raised there.
+        with open_sampling(con, sampling_path) as sampling_sql:
+            con.execute(f"CREATE OR REPLACE TABLE hotspot_checklists AS "
+                        f"{hotspot_checklists_sql(sampling_sql, members_sql)}")
+        rows = count_rows(con, "hotspot_checklists")
+        # Marks the stage done, so a re-run after a failed finalize skips it.
+        con.execute("CREATE OR REPLACE TABLE effort_stage AS "
+                    "SELECT ? AS sampling_file, ? AS rows, current_timestamp AS built_at",
+                    [name, rows])
+        con.execute("COMMIT")
+    finally:
+        con.close()
+    log.info(f"  {rows:,} hotspot checklists, incomplete ones included")
+    return rows
+
+
+def effort_stage_done(staging_db_path: str | Path, sampling_path: "str | Path | GzFile") -> bool:
+    """Whether staging's hotspot_checklists was already built from this sampling file."""
+    if not os.path.exists(staging_db_path):
+        return False
+    con = dk.connect(str(staging_db_path), read_only=True)
+    try:
+        tables = {r[0] for r in con.execute(
+            "SELECT table_name FROM information_schema.tables").fetchall()}
+        if "effort_stage" not in tables:
+            return False
+        row = con.execute("SELECT sampling_file FROM effort_stage").fetchone()
+        return row is not None and row[0] == sampling_file_name(sampling_path)
+    finally:
+        con.close()
+
+
 def configure(con, memory_limit: str, temp_dir: str) -> None:
     con.execute(f"SET temp_directory = '{temp_dir}';")
     con.execute(f"SET memory_limit = '{memory_limit}';")
@@ -176,6 +354,16 @@ STAGING_SCHEMA = """
         synthetic BOOLEAN
     );
     CREATE TABLE IF NOT EXISTS {prefix}count_files (file VARCHAR);
+    CREATE TABLE IF NOT EXISTS {prefix}hotspot_checklists (
+        locality_id BIGINT,
+        observation_date DATE,
+        start_minute USMALLINT,
+        duration_minutes USMALLINT,
+        distance_km FLOAT,
+        protocol VARCHAR,
+        number_observers UTINYINT,
+        complete BOOLEAN
+    );
     CREATE TABLE IF NOT EXISTS {prefix}region_names (
         region_code VARCHAR,
         level VARCHAR,
@@ -634,6 +822,14 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         JOIN hotspots h USING (locality_id)
         JOIN taxa t USING (common_name)
         ORDER BY r.day_of_year, h.hotspot_idx, t.species_idx;
+        """)
+
+        con.execute("""--sql
+        CREATE TABLE hotspot_checklists AS
+        SELECT h.hotspot_idx, c.* EXCLUDE (locality_id)
+        FROM stg.hotspot_checklists c
+        JOIN hotspots h USING (locality_id)
+        ORDER BY h.hotspot_idx, c.observation_date;
         """)
 
         staged = count_rows(con, "staged_counts")

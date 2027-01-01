@@ -19,7 +19,7 @@ Entries from before 1.0.0 are grouped by date only.
 - The Confidence setting is now in Advanced Settings.
 - Only complete checklists of the Traveling, Stationary, pelagic and nocturnal flight call protocols count, in every
   table and in synthetic hotspot clustering. Complete Incidental, Historical, Area and project-protocol checklists are
-  dropped.
+  dropped. The hotspot effort table (`hotspot_checklists`) counts incomplete checklists of those protocols too.
 - "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
   the coordinates. Links made earlier that say "Current location" open with the coordinates too.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
@@ -28,6 +28,10 @@ Entries from before 1.0.0 are grouped by date only.
   behind them.
 
 ### Internal
+- `hotspot_checklists` is its own pipeline stage, built from eBird's sampling event file instead of each region's
+  observations, with a `complete` column. The world build needs the Sampling Event Data download beside the EBD and
+  stops early with download steps when it's missing; `--no-effort` skips the stage. Its tar is read without
+  extracting it, like the world file's.
 - `/api/optimize` and `/api/search-hotspots` take an optional `exclude_synthetic`, which leaves out synthetic hotspots.
   It changes nothing on a database built before them.
 - Each country's pass counts each checklist once per hotspot and day of year, with the latest year it has there,
@@ -101,6 +105,8 @@ Entries from before 1.0.0 are grouped by date only.
 - Synthetic hotspots: a pipeline stage clusters personal-location checklists (HDBSCAN, per county) into hotspots with
   their own counts; `--overlap-rule discard` drops those near a real hotspot. `hotspots.synthetic` and the
   API's `synthetic` field mark them. Adds scikit-learn in a new `pipeline` dependency group.
+- `hotspot_checklists` keeps each hotspot checklist's date and effort for future insight histograms. Stationary
+  checklists count as 0 km.
 - Escapee observations (eBird exotic code X) are dropped by default; `--exclude-exotic X,P` also drops provisional
   ones. The split now keeps the exotic code.
 - A `regions` table built from the eBird data and `subnational1.csv` (which `/api/region-names` now reads);

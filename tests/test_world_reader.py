@@ -205,7 +205,7 @@ def test_build_from_a_tar(tmp_path, text, monkeypatch, has_isal):
         monkeypatch.setitem(sys.modules, "world_reader", None)
     monkeypatch.setattr(sys, "argv", [
         "ebird_pipeline.py", "--release", "relOct-2026", "--data-dir", str(tmp_path),
-        "--dry-run", "--no-synthetic"])
+        "--dry-run", "--no-synthetic", "--no-effort"])
     ep.main()
     assert archive.exists() == has_isal
     assert (raw / f"{NAME}.txt.gz").exists() != has_isal
@@ -213,3 +213,51 @@ def test_build_from_a_tar(tmp_path, text, monkeypatch, has_isal):
     plain = tmp_path / "ebd.txt.gz"
     plain.write_bytes(gzip.compress(text))
     assert rows.fetchone() == (len(_rows(fdp.ebd_source_sql(plain))),)
+
+
+def _sampling_text(rng, n=5_000):
+    columns = ["LAST EDITED DATE", *fdp.SAMPLING_COLUMNS, "TRIP COMMENTS", ""]
+    lines = []
+    for i in range(n):
+        values = dict.fromkeys(columns, "")
+        values |= {
+            "LOCALITY TYPE": rng.choice("HHP"), "LOCALITY ID": f"L{i % 40}",
+            "OBSERVATION DATE": rng.choice(["2024-05-01", "2019-12-31", "", "bad"]),
+            "SAMPLING EVENT IDENTIFIER": f"S{i}", "GROUP IDENTIFIER": rng.choice(["", f"G{i % 9}"]),
+            "PROTOCOL NAME": rng.choice(["Stationary", "Traveling", "Incidental"]),
+            "TIME OBSERVATIONS STARTED": rng.choice(["07:15:00", "", "25:00:00"]),
+            "DURATION MINUTES": rng.choice(["30", "", "x"]),
+            "EFFORT DISTANCE KM": rng.choice(["1.5", ""]),
+            "NUMBER OBSERVERS": rng.choice(["1", "3", "400", ""]),
+            "ALL SPECIES REPORTED": rng.choice("01"),
+            "TRIP COMMENTS": "y" * rng.choice([0, 3000]),
+        }
+        lines.append("\t".join(values.values()))
+    return ("\t".join(columns) + "\n" + "\n".join(lines) + "\n").encode()
+
+
+def test_effort_stage_reads_the_sampling_tar(tmp_path):
+    """hotspot_checklists comes out the same read straight from the sampling
+    event tar as from the extracted file, and counts as built for that file."""
+    text = _sampling_text(random.Random(2))
+    plain = tmp_path / "ebd_sampling_relOct-2026.txt"
+    plain.write_bytes(text)
+    gz = tmp_path / "ebd_sampling_relOct-2026.txt.gz"
+    gz.write_bytes(gzip.compress(text))
+    archive = tmp_path / "ebd_sampling_relOct-2026.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(gz, f"ebd_sampling_relOct-2026/{gz.name}")
+    in_tar = gz_in_tar(archive, gz.name)
+    assert in_tar is not None
+
+    tables = {}
+    for name, source in (("plain", plain), ("tar", in_tar)):
+        staging = tmp_path / f"{name}.duckdb"
+        ep.init_staging_db(staging, "relOct-2026")
+        fdp.build_effort_stage(staging, source, None, "1GB", str(tmp_path / "tmp"))
+        tables[name] = duckdb.connect(str(staging)).execute(
+            "SELECT * FROM hotspot_checklists ORDER BY ALL").fetchall()
+        assert fdp.effort_stage_done(staging, source)
+    assert fdp.effort_stage_done(tmp_path / "tar.duckdb", gz)  # the same file, extracted
+    assert tables["tar"] == tables["plain"]
+    assert tables["tar"]

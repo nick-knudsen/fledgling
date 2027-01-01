@@ -50,6 +50,11 @@ protocol is filtered where each region's observations are read and where persona
 collected for synthetic hotspots, so an existing split stays usable. The rule applies to
 `detection_counts`, the region tables and clustering.
 
+`hotspot_checklists` is the exception: it counts incomplete checklists of those protocols too
+(Nick, Dec 30), with a `complete` column to tell them apart. It's built from eBird's sampling event
+file, not the observations, so it needs no incomplete rows in the split. See
+[Hotspot insight data](#hotspot-insight-data).
+
 ## Recent years
 
 Every count table holds each count for all years and for only the latest 10 and 5 years. The
@@ -146,6 +151,29 @@ fewer `--workers` if the machine is tight.
 
 `data/synthetic/clusters.parquet` keeps every cluster with the numbers behind its outcome.
 
+## Hotspot insight data
+
+`hotspot_checklists` keeps one row per hotspot checklist (synthetic ones included): date, start
+minute, duration, distance, protocol, party size and whether it was complete. Raw rows rather than
+histogram counts, so the histogram bins can be chosen later without a rebuild. A group checklist
+counts once, with its first member's effort. Stationary checklists, which eBird leaves without a
+distance, get 0 km so the distance histogram includes them.
+
+It's its own stage, after the regions and before finalize, reading eBird's sampling event file:
+one row per checklist, complete or not, with no species. That file is a small fraction of the
+observations file and is read once for the whole build, so the stage should be short next to the
+regions. Only checklists of `KEPT_PROTOCOLS` count. A personal location counts where the synthetic
+hotspot stage folded it into a hotspot (`synthetic/members.parquet`), and other personal locations
+are left out, as in `detection_counts`. `effort_stage` in the staging database records which file
+it was built from, so a re-run after a failed finalize skips it.
+
+The run looks for the file in the raw folder, as `ebd_sampling_<release>.txt` (or `.txt.gz`, or
+its tar, which it reads without extracting, like the world file, or extracts where the
+`pipeline` group's isal isn't installed) for the world build, or `ebd_<release>_sampling.txt` for a test run.
+eBird ships a state's sampling file with its observations file; for the world it's the separate
+Sampling Event Data download. Without the file the run stops before any region work and says what
+to download. `--no-effort` builds without it and leaves `hotspot_checklists` empty.
+
 ## Regions and major regions
 
 `regions.py` builds `regions` (country, subnational1, subnational2, with name, parent, the first and
@@ -200,6 +228,12 @@ same everywhere. County polygons would be exact at borders, but no permissively 
 worldwide set uses eBird's county codes: US counties match by FIPS code (Census TIGER/Line,
 public domain), and elsewhere they'd have to be matched by name.
 
+## Data behind a number
+
+For a settings panel line like "from 212 checklists": the exact number of checklists behind a
+hotspot search is a count of `hotspot_checklists` rows in the date range and window. Detection
+counts keep their rolling-window n as before.
+
 ## EDA on a state file
 
 Before the world build, run `scripts/synthetic_hotspots_eda.py` on a state's EBD download (it
@@ -225,6 +259,7 @@ build:
 STATE=US-VT
 mkdir -p data/test-runs/$STATE/raw
 ln -sf /path/to/ebd_${STATE}_relNov-2026.txt data/test-runs/$STATE/raw/ebd_relNov-2026.txt
+ln -sf /path/to/ebd_${STATE}_relNov-2026_sampling.txt data/test-runs/$STATE/raw/ebd_relNov-2026_sampling.txt
 time uv run --all-groups python ebird_pipeline.py --release relNov-2026 --data-dir data/test-runs/$STATE
 ```
 
@@ -235,4 +270,4 @@ empty. A rerun after clearing the staging database splits the observations file 
 `subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
 `notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
 reads every run under `data/test-runs/` (or the folder, of runs or of one run, given with `-- --root DIR`): timing and warnings from the log, table sizes, hotspots
-with an inferred county, synthetic hotspots, regions, window sizes and the EDA report. It writes `data/test-runs/summary.md` to share.
+with an inferred county, synthetic hotspots, regions, window sizes, effort and the EDA report. It writes `data/test-runs/summary.md` to share.
