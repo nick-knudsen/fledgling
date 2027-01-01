@@ -1,3 +1,4 @@
+import io
 import re
 import shutil
 import threading
@@ -808,9 +809,38 @@ def test_hotspot_details_recent_years_and_synthetic(client, sample_db_path):
     assert resp.json()["synthetic"] is True
 
 
-def test_synthetic_hotspots_skip_the_ebird_lookup(monkeypatch):
-    def fail(*args, **kwargs):
-        raise AssertionError("eBird must not be called for a synthetic hotspot")
+def _record_ebird_calls(monkeypatch, db_path):
+    """Add synthetic hotspot -5001 and answer eBird requests with one Blue Jay.
+    Returns the list of URLs requested."""
+    with duckdb.connect(str(db_path)) as con:
+        con.execute("UPDATE hotspots SET locality_id = -5001, latitude = 44.123456, "
+                    "longitude = -72.654321 WHERE locality_id = 3")
+    monkeypatch.setattr(api, "DB_PATH", db_path)
+    monkeypatch.setattr(api, "_db", None)
+    urls = []
 
-    monkeypatch.setattr(api, "urlopen", fail)
-    assert api.fetch_recent_species(-5001) is None
+    def fake_urlopen(req, timeout):
+        urls.append(req.full_url)
+        return io.BytesIO(b'[{"comName": "Blue Jay"}]')
+
+    monkeypatch.setattr(api, "urlopen", fake_urlopen)
+    return urls
+
+
+def test_synthetic_hotspots_look_up_sightings_nearby(monkeypatch, sample_db_path):
+    urls = _record_ebird_calls(monkeypatch, sample_db_path)
+    assert api.fetch_recent_species(-5001) == {"Blue Jay"}
+    assert urls == ["https://api.ebird.org/v2/data/obs/geo/recent"
+                    "?lat=44.123456&lng=-72.654321&dist=0.5&back=30"]
+
+
+def test_real_hotspots_look_up_their_own_sightings(monkeypatch, sample_db_path):
+    urls = _record_ebird_calls(monkeypatch, sample_db_path)
+    assert api.fetch_recent_species(1) == {"Blue Jay"}
+    assert urls == ["https://api.ebird.org/v2/data/obs/L1/recent?back=30"]
+
+
+def test_unknown_synthetic_hotspot_has_no_sightings(monkeypatch, sample_db_path):
+    urls = _record_ebird_calls(monkeypatch, sample_db_path)
+    assert api.fetch_recent_species(-1) is None
+    assert urls == []

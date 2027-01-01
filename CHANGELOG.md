@@ -12,6 +12,7 @@ Entries from before 1.0.0 are grouped by date only.
 ### Added
 - Search results can include unofficial spots: places where several birders log their own
   locations, which aren't eBird hotspots. They're tagged "Unofficial".
+- Unofficial hotspots show which species were seen within 500 m in the last 30 days.
 - Advanced Settings in the search panel: use only the last 5 or 10 years of data, choose how many hotspots a search
   shows, and leave out unofficial hotspots.
 
@@ -29,6 +30,8 @@ Entries from before 1.0.0 are grouped by date only.
   behind them.
 
 ### Internal
+- `/api/hotspots/{locality_id}/recent-species` and `include_recent` answer for synthetic hotspots too, with eBird's
+  sightings within `NEARBY_KM` (0.5) of their coordinates.
 - Synthetic hotspots are named by the map script's rule, which both now share: the name most observers typed, at least
   3, without house numbers, postcodes or region codes. Before, 40% of a spot's observers also had to agree, and street
   addresses never counted, so most spots were "Unnamed spot".

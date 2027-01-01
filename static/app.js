@@ -2180,9 +2180,15 @@ function showRecentSightings(localityId) {
     tbody.innerHTML = speciesRows(h, h.target_species.slice(0, tbody.rows.length));
 }
 
+// Unofficial hotspots aren't on eBird, so theirs are all sightings nearby
+// (NEARBY_KM in api.py).
+function recentPlace(h) {
+    return h.synthetic ? "within 500 m" : "here";
+}
+
 function recentNote(h) {
     if (h.target_species.length === 0) return "";
-    if (h.recently_birded === false) return "No eBird checklists here in the last 30 days.";
+    if (h.recently_birded === false) return `No eBird checklists ${recentPlace(h)} in the last 30 days.`;
     if (h.recently_birded !== null) return "";
     return loadingRecent.has(h.locality_id)
         ? "Loading recent sightings from eBird..."
@@ -2194,14 +2200,14 @@ function recentNote(h) {
 // Trips saved before recently_birded existed don't have it.
 function recentIcon(h, sp) {
     const icon = (symbol, title, cls = "") => `<span class="recent-icon ${cls}" title="${title}">${symbol}</span>`;
-    if (sp.recently_observed) return icon("\u2705", "Reported here in the last 30 days");
-    if (h.recently_birded === false) return icon("&ndash;", "No eBird checklists here in the last 30 days", "recent-none");
+    if (sp.recently_observed) return icon("\u2705", `Reported ${recentPlace(h)} in the last 30 days`);
+    if (h.recently_birded === false) return icon("&ndash;", `No eBird checklists ${recentPlace(h)} in the last 30 days`, "recent-none");
     if (h.recently_birded === null) {
         return loadingRecent.has(h.locality_id)
             ? icon("...", "Loading recent sightings from eBird", "recent-none")
             : icon("\u2753", "Couldn't load recent sightings from eBird");
     }
-    return icon("\u274C", "Not reported here in the last 30 days");
+    return icon("\u274C", `Not reported ${recentPlace(h)} in the last 30 days`);
 }
 
 function speciesRows(h, species) {
@@ -2219,10 +2225,11 @@ function speciesRows(h, species) {
 
 function speciesTable(h) {
     const total = h.target_species.length;
+    const recentHeading = h.synthetic ? "Seen within 500&nbsp;m in the last 30 days?" : "Observed in Last 30 Days?";
     return `
         <div class="recent-note">${recentNote(h)}</div>
         <table>
-            <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
+            <thead><tr><th>Species</th><th>Detection Probability</th><th>${recentHeading}</th></tr></thead>
             <tbody>${speciesRows(h, h.target_species.slice(0, SPECIES_SHOWN))}</tbody>
         </table>
         ${total > SPECIES_SHOWN ? `<button type="button" class="list-more-btn see-all-btn">See all ${total}</button>` : ""}
