@@ -41,6 +41,10 @@ BASE_DIR = Path(__file__).resolve().parent
 # the same folder.
 DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
+# DuckDB would keep up to 80% of the machine's memory, much of it pages it can
+# read again. The biggest searches need under 300 MB; this leaves room for two.
+DB_MEMORY_LIMIT = "600MB"
+
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
 with open(BASE_DIR / "pyproject.toml", "rb") as f:
@@ -71,7 +75,8 @@ def get_cursor() -> duckdb.DuckDBPyConnection:
     global _db
     with _db_lock:
         if _db is None:
-            _db = duckdb.connect(DB_PATH, read_only=True)
+            _db = duckdb.connect(DB_PATH, read_only=True,
+                                 config={"memory_limit": DB_MEMORY_LIMIT})
         return _db.cursor()
 
 
