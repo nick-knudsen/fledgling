@@ -1,6 +1,6 @@
 """Automated eBird world data pipeline.
 
-Extracts the eBird world dataset, splits it by country into pre-filtered
+Reads the eBird world dataset from its tar, splits it by country into pre-filtered
 Parquet, processes each region into a staging database, then writes a
 compact, query-optimized combined_new.duckdb. The live database is untouched
 until a final swap at the end.
@@ -11,7 +11,7 @@ reliably, and wget -c resumes a ~200 GB download that drops):
     wget -c -O data/raw/ebd_relOct-2026.tar '<link copied from your browser>'
 
 Usage:
-    python ebird_pipeline.py --release relOct-2026                  # extract + process
+    python ebird_pipeline.py --release relOct-2026                  # split + process
     python ebird_pipeline.py --release relOct-2026 --dry-run        # show region sizes
     python ebird_pipeline.py --release relOct-2026 --finalize-only  # rebuild combined_new
     python ebird_pipeline.py --swap-only [--live-dir DIR]           # combined_new -> combined
@@ -188,6 +188,18 @@ def extract_tar(archive_path, extract_dir):
 # Splitting
 # ---------------------------------------------------------------------------
 
+def world_file_in_tar(archive_path, release):
+    """The world observations file inside the downloaded tar, to read without
+    extracting it: that would copy ~200 GB and need twice the disk space. None if
+    it isn't in there as a .gz or can't be read that way here (see fdp.open_ebd)."""
+    try:
+        from world_reader import gz_in_tar
+    except ImportError as e:
+        log.warning(f"Extracting the tar first, which is slower: {e}")
+        return None
+    return gz_in_tar(archive_path, f"ebd_{release}.txt.gz")
+
+
 def find_world_file(release):
     """The extracted world observations file: prefer an already-decompressed
     .txt (DuckDB parses it in parallel), else read the .gz directly - which
@@ -221,8 +233,12 @@ def observation_file_problem(path):
     """Why `path` isn't an EBD observations file, or None when it looks like one."""
     opener = gzip.open if str(path).endswith(".gz") else open
     try:
-        with opener(path, "rt", encoding="utf-8", errors="replace") as f:
-            header = f.readline().rstrip("\r\n").split("\t")
+        if isinstance(path, Path | str):
+            with opener(path, "rt", encoding="utf-8", errors="replace") as f:
+                header = f.readline().rstrip("\r\n").split("\t")
+        else:
+            from world_reader import header as gz_header
+            header = gz_header(path)
     except OSError as e:
         return f"{path} can't be read: {e}"
     missing = [c for c in OBSERVATION_COLUMNS if c not in header]
@@ -454,7 +470,7 @@ def split_world_file(world_file, memory_limit):
     stages read only what they need. A marker file records completion so an
     interrupted split is redone rather than mistaken for a finished one.
     """
-    log.info(f"Splitting {world_file.name} by country into Parquet...")
+    log.info(f"Splitting {world_file} by country into Parquet...")
     start = time.time()
     con = _duckdb_scratch(memory_limit)
     try:
@@ -1022,11 +1038,7 @@ def main():
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
-    # The tar is deleted once extracted, so if it's still here, extraction
-    # hasn't finished (re-extracting overwrites any partial output).
     archive_path = RAW_DIR / f"ebd_{release}.tar"
-    if archive_path.exists():
-        extract_tar(archive_path, RAW_DIR)
 
     # Use a completed split if there is one, otherwise split the world file.
     # Each country's partition is deleted once it's processed, so a finished
@@ -1046,7 +1058,14 @@ def main():
             log.info(f"Found completed split with {len(regions)} remaining countries in "
                      f"{SPLIT_DIR}")
     if not SPLIT_DONE_MARKER.exists():
-        world_file = find_world_file(release)
+        # The tar comes first: with it still here, an extracted file next to it
+        # may be from an extraction that didn't finish (that deletes the tar).
+        world_file = None
+        if archive_path.exists():
+            world_file = world_file_in_tar(archive_path, release)
+            if world_file is None:
+                extract_tar(archive_path, RAW_DIR)
+        world_file = world_file or find_world_file(release)
         if world_file is None:
             log_download_instructions(release, archive_path)
             sys.exit(1)
@@ -1055,7 +1074,8 @@ def main():
             log.error(problem)
             sys.exit(1)
         regions = split_world_file(world_file, memory_limit)
-        log.info(f"{world_file} is no longer needed; delete it to reclaim disk space.")
+        used = archive_path if archive_path.exists() else world_file
+        log.info(f"{used} is no longer needed; delete it to reclaim disk space.")
 
     init_staging_db(COMBINED_STAGING, release)
     exclude_exotic = tuple(c.strip().upper() for c in args.exclude_exotic.split(",") if c.strip())

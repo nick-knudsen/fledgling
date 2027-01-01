@@ -287,6 +287,7 @@ html[data-theme="dark"] .form-hint.error { color: #ef5350; }
 
 .advanced-settings > summary {
     display: flex; align-items: center; gap: 0.5rem; cursor: pointer; list-style: none;
+    padding: 0.3rem 0;
     font-size: 0.85rem; font-weight: 600; color: var(--accent);
 }
 .advanced-settings > summary::-webkit-details-marker { display: none; }
@@ -297,6 +298,7 @@ html[data-theme="dark"] .form-hint.error { color: #ef5350; }
 }
 .advanced-settings[open] > summary::before { transform: rotate(45deg); }
 .advanced-settings > :not(summary) { margin-top: 1rem; }
+.advanced-settings > summary + * { margin-top: 0.6rem; }
 .advanced-settings-badge {
     font-size: 0.7rem; font-weight: 600; color: #fff; background: var(--accent);
     border-radius: 999px; padding: 0.1rem 0.5rem;

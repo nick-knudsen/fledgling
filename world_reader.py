@@ -15,11 +15,13 @@ import fcntl
 import logging
 import os
 import queue
+import tarfile
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from isal import isal_zlib
@@ -69,13 +71,42 @@ def _trim(text, columns, out):
     return size
 
 
-def _unpacked(path: Path) -> Iterator[bytes]:
+class GzFile(NamedTuple):
+    """A .gz file, or one inside a tar (tars store their files as they are)."""
+    path: Path
+    start: int
+    size: int
+    name: str
+
+    def __str__(self) -> str:
+        return self.name
+
+
+def gz_file(path: str | Path) -> GzFile:
+    path = Path(path)
+    return GzFile(path, 0, path.stat().st_size, str(path))
+
+
+def gz_in_tar(archive: str | Path, name: str) -> GzFile | None:
+    """The file called `name` in any folder of a tar. Raises tarfile.ReadError if
+    the tar is cut off."""
+    with tarfile.open(archive, "r:") as tar:
+        for member in tar.getmembers():
+            if member.isfile() and os.path.basename(member.name) == name:
+                return GzFile(Path(archive), member.offset_data, member.size,
+                              f"{name} in {archive}")
+    return None
+
+
+def _unpacked(gz: GzFile) -> Iterator[bytes]:
     """The contents of a .gz in pieces. Raises if it is damaged or cut off."""
-    total = path.stat().st_size
+    unread = gz.size
     start = last = time.monotonic()
     unpacker = isal_zlib.decompressobj(31)  # 31: gzip, with its checksum
-    with open(path, "rb") as f:
-        while packed := f.read(READ_BYTES):
+    with open(gz.path, "rb") as f:
+        f.seek(gz.start)
+        while packed := f.read(min(READ_BYTES, unread)):
+            unread -= len(packed)
             while packed:
                 if unpacker.eof:  # a .gz may be several, one after the other
                     packed = packed.lstrip(b"\0")  # or padded with zeros
@@ -86,11 +117,17 @@ def _unpacked(path: Path) -> Iterator[bytes]:
                 packed = unpacker.unused_data if unpacker.eof else b""
             if time.monotonic() - last > PROGRESS_SECONDS:
                 last = time.monotonic()
-                done = f.tell() / total
+                done = 1 - unread / gz.size
                 left = (last - start) * (1 - done) / done / 60
                 log.info(f"    {done:.0%} read, about {left:.0f} minutes left")
-    if not unpacker.eof:
-        raise EOFError(f"{path} ends too early: it is cut off or still being written")
+    if unread or not unpacker.eof:
+        raise EOFError(f"{gz} ends too early: it is cut off or still being written")
+
+
+def header(gz: GzFile) -> list[str]:
+    """The column names on the first line."""
+    line = next(_whole_lines(_unpacked(gz)), b"").partition(b"\n")[0]
+    return line.decode("utf-8-sig").rstrip("\r").split("\t")
 
 
 def _whole_lines(pieces: Iterator[bytes]) -> Iterator[bytes]:
@@ -106,20 +143,16 @@ def _whole_lines(pieces: Iterator[bytes]) -> Iterator[bytes]:
 
 
 @contextlib.contextmanager
-def trimmed_columns(path: str | Path, kept: dict[str, bool], readers: int | None = None
+def trimmed_columns(gz: GzFile, kept: dict[str, bool], readers: int | None = None
                     ) -> Iterator[str]:
     """Open an EBD .gz as a read_csv(...) call over the columns in `kept`, all text.
 
     kept: column names, each with whether to keep only the number it ends with.
     The call can be read once, inside the `with` block."""
-    path = Path(path)
     readers = readers or max(1, min(4, os.cpu_count() or 1))
-    lines = _whole_lines(_unpacked(path))
-    first = next(lines, b"")
-    header, _, first = first.partition(b"\n")
-    names = header.decode("utf-8-sig").rstrip("\r").split("\t")
+    names = header(gz)
     if missing := [c for c in kept if c not in names]:
-        raise ValueError(f"{path} has no {', '.join(missing)} column")
+        raise ValueError(f"{gz} has no {', '.join(missing)} column")
     columns = np.array([DROP if c not in kept else KEEP_NUMBER if kept[c] else KEEP
                         for c in names], np.uint8)
     blocks: queue.Queue[bytes | None] = queue.Queue(readers)
@@ -139,8 +172,8 @@ def trimmed_columns(path: str | Path, kept: dict[str, bool], readers: int | None
 
     def unpack() -> None:
         try:
-            if first:
-                put(first)
+            lines = _whole_lines(_unpacked(gz))
+            put(next(lines).partition(b"\n")[2])  # without the header
             for block in lines:
                 put(block)
                 if stop.is_set():
@@ -197,4 +230,4 @@ def trimmed_columns(path: str | Path, kept: dict[str, bool], readers: int | None
                 for t in threads[1:]:
                     t.join(0.05)
         if errors:
-            raise RuntimeError(f"Reading {path} failed: {errors[0]}") from errors[0]
+            raise RuntimeError(f"Reading {gz} failed: {errors[0]}") from errors[0]

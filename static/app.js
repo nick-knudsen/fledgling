@@ -2904,7 +2904,7 @@ document.getElementById("confidence-select").addEventListener("change", () => {
     try { localStorage.setItem(CONFIDENCE_STORAGE_KEY, String(getConfidence())); } catch { /* ignore */ }
 });
 
-// Advanced settings. Remembered per browser like confidence. Years of data and
+// The other advanced settings. Remembered per browser like confidence. Years of data and
 // the unofficial hotspots filter are part of the search, so trips and links
 // carry them; the number of results is only a display preference.
 const DEFAULT_RESULTS_COUNT = 10;
@@ -2941,7 +2941,9 @@ function setDataSettings({ recent_years, exclude_synthetic }) {
 // Says how many settings are off their defaults, so a folded panel doesn't
 // hide why results changed
 function updateAdvancedBadge() {
-    const changed = Object.keys(getDataSettings()).length + (getResultsCount() !== DEFAULT_RESULTS_COUNT ? 1 : 0);
+    const changed = Object.keys(getDataSettings()).length
+        + (getResultsCount() !== DEFAULT_RESULTS_COUNT ? 1 : 0)
+        + (getConfidence() !== DEFAULT_CONFIDENCE ? 1 : 0);
     const badge = document.getElementById("advanced-settings-badge");
     badge.hidden = changed === 0;
     badge.textContent = `${changed} changed`;
@@ -2952,6 +2954,7 @@ try {
     setResultsCount(saved.results_count);
     setDataSettings(saved);
 } catch { /* storage unavailable: keep the defaults */ }
+updateAdvancedBadge();
 document.getElementById("advanced-settings").addEventListener("change", () => {
     updateAdvancedBadge();
     try {
@@ -3258,13 +3261,13 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".date-row",
             title: "Pick a Date Range",
-            desc: "Choose when you're going. Probabilities come from checklists around these dates in all past years.",
+            desc: "Choose when you're going. Probabilities come from checklists around these dates in past years.",
             prefer: "right"
         },
         {
-            selector: ".form-group:has(#confidence-select)",
-            title: "Set Your Confidence",
-            desc: "Conservative favors hotspots with lots of checklists. Optimistic gives lightly birded spots more of a chance, with less certain numbers.",
+            selector: "#advanced-settings",
+            title: "Advanced Settings",
+            desc: "Adjust the confidence level, use only recent years, change how many hotspots you see, or leave out unofficial ones.",
             prefer: "right"
         },
         {

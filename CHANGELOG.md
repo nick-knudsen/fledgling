@@ -16,6 +16,7 @@ Entries from before 1.0.0 are grouped by date only.
   shows, and leave out unofficial hotspots.
 
 ### Changed
+- The Confidence setting is now in Advanced Settings.
 - Only complete checklists of the Traveling, Stationary, pelagic and nocturnal flight call protocols count, in every
   table and in synthetic hotspot clustering. Complete Incidental, Historical, Area and project-protocol checklists are
   dropped.
@@ -46,6 +47,9 @@ Entries from before 1.0.0 are grouped by date only.
   Checklists shared with others don't count towards that half; `--no-solo-observer-share` counts them.
 - Busy homes (200 or more checklists, nearly all of them one observer's stationary counts) are left out of real and
   synthetic hotspots. `--home-checklists 0` turns that off.
+- The world build reads the observations file inside the downloaded tar instead of extracting it first, which skips
+  copying about 200 GB and nearly halves the disk space needed. The tar is no longer deleted automatically; the log
+  says when it can be. Without isal it is extracted as before.
 - The world split reads the `.gz` through `world_reader.py`, which unpacks it with isal (new in the `pipeline`
   dependency group) and drops unused columns before DuckDB parses them. It takes about a quarter less time, and a
   damaged or cut-off file stops the split. Without isal it reads as before.
