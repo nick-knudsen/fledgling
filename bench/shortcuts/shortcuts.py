@@ -3,8 +3,12 @@
 prepare(...)  -> dict of arrays; Searcher answers one-to-all-hotspots queries.
 Distances stay exact (float32 rounding aside).
 """
+import gc
 import heapq
+import json
+import tempfile
 import time
+from pathlib import Path
 import numpy as np
 from numba import njit, prange, get_num_threads, get_thread_id
 
@@ -121,6 +125,8 @@ def _shortcuts(nodes, offs, ip, ix, w, f, rp, rx, rw, rf, sel, settle, src, dst,
             top = max(top, w[e])
         for a in range(rp[v], rp[v + 1]):
             u = rx[a]
+            if u == v:
+                continue
             n_other = 0
             for e in range(o0, o1):
                 n_other += ix[e] != u
@@ -130,7 +136,7 @@ def _shortcuts(nodes, offs, ip, ix, w, f, rp, rx, rw, rf, sel, settle, src, dst,
                           hv[t], tc[t])
             for e in range(o0, o1):
                 x = ix[e]
-                if x == u:
+                if x == u or x == v:
                     continue
                 cand = rw[a] + w[e]
                 s = (x * 2654435761) & (H - 1)
@@ -145,41 +151,68 @@ def _shortcuts(nodes, offs, ip, ix, w, f, rp, rx, rw, rf, sel, settle, src, dst,
         cnt[j] = c
 
 
+class Scratch:
+    """Big working arrays in temporary files, so the OS can page them out.
+    Each file goes when its array does."""
+
+    def __init__(self, folder, at_least=100_000_000):
+        self.folder, self.at_least = folder, at_least
+
+    def __call__(self, n, dtype):
+        if n * np.dtype(dtype).itemsize < self.at_least:
+            return np.empty(n, dtype)
+        with tempfile.TemporaryFile(dir=self.folder) as f:   # starts as zeros
+            return np.asarray(np.memmap(f, dtype, "w+", shape=(int(n),)))
+
+
 @njit(cache=True, parallel=True)
-def _bucket(n, new, ip, ix, w, f, src, dst, sw, sf):
-    """Remaining edges plus shortcuts as a sorted, deduplicated CSR."""
-    m = 0
-    for v in range(new.shape[0]):
-        m += new[v] >= 0
-    c = np.zeros(n + 1, np.int64)
-    N = new.shape[0]
-    for v in prange(N):
+def _count(new, ip, ix, c):
+    for v in prange(new.shape[0]):
         if new[v] >= 0:
             k = 0
             for e in range(ip[v], ip[v + 1]):
                 k += new[ix[e]] >= 0
             c[new[v] + 1] = k
+
+
+@njit(cache=True)
+def _count_more(new, src, c):
     for s in src:
         c[new[s] + 1] += 1
-    c = np.cumsum(c)
-    X = np.empty(c[n], np.int32); W = np.empty(c[n], np.float32); F = np.empty(c[n], np.uint8)
-    fill = c[:n].copy()
-    for v in prange(N):
+
+
+@njit(cache=True)
+def _sums(c):
+    for i in range(1, c.shape[0]):
+        c[i] += c[i - 1]
+
+
+@njit(cache=True, parallel=True)
+def _fill(new, ip, ix, w, f, c, fill, X, W, F):
+    for v in prange(new.shape[0]):
         a = new[v]
         if a >= 0:
-            k = fill[a]
+            k = c[a]
             for e in range(ip[v], ip[v + 1]):
                 b = new[ix[e]]
                 if b >= 0:
                     X[k] = b; W[k] = w[e]; F[k] = f[e]; k += 1
-            fill[a] = k
+            fill[a] = k - c[a]
+
+
+@njit(cache=True)
+def _fill_more(new, src, dst, sw, sf, c, fill, X, W, F):
     for i in range(src.shape[0]):
-        a = new[src[i]]; k = fill[a]; fill[a] += 1
+        a = new[src[i]]; k = c[a] + fill[a]; fill[a] += 1
         X[k] = new[dst[i]]; W[k] = sw[i]; F[k] = sf[i]
-    size = np.zeros(n + 1, np.int64)
+
+
+@njit(cache=True, parallel=True)
+def _tidy(n, c, X, W, F, size):
+    """Sort each node's links by (target, weight) and keep the best of each."""
     for a in prange(n):
         lo, hi = c[a], c[a + 1]
-        for i in range(lo + 1, hi):   # insertion sort by (target, weight)
+        for i in range(lo + 1, hi):
             x, y, z = X[i], W[i], F[i]
             j = i
             while j > lo and (X[j - 1] > x or (X[j - 1] == x and W[j - 1] > y)):
@@ -190,29 +223,43 @@ def _bucket(n, new, ip, ix, w, f, src, dst, sw, sf):
             if X[i] != a and (k == lo or X[k - 1] != X[i]):
                 X[k] = X[i]; W[k] = W[i]; F[k] = F[i]; k += 1
         size[a + 1] = k - lo
-    q = np.cumsum(size)
-    X2 = np.empty(q[n], np.int32); W2 = np.empty(q[n], np.float32); F2 = np.empty(q[n], np.uint8)
+
+
+@njit(cache=True, parallel=True)
+def _pack(n, c, q, X, W, F, X2, W2, F2):
     for a in prange(n):
         k = q[a + 1] - q[a]
         X2[q[a]:q[a] + k] = X[c[a]:c[a] + k]
         W2[q[a]:q[a] + k] = W[c[a]:c[a] + k]
         F2[q[a]:q[a] + k] = F[c[a]:c[a] + k]
+
+
+def _bucket(scratch, n, new, ip, ix, w, f, src, dst, sw, sf):
+    """Remaining links plus shortcuts as a sorted, deduplicated CSR."""
+    c = scratch(n + 1, np.int64); c[:] = 0
+    _count(new, ip, ix, c)
+    _count_more(new, src, c)
+    _sums(c)
+    X, W, F = scratch(c[n], np.int32), scratch(c[n], np.float32), scratch(c[n], np.uint8)
+    fill = np.zeros(n, np.int32)
+    _fill(new, ip, ix, w, f, c, fill, X, W, F)
+    _fill_more(new, src, dst, sw, sf, c, fill, X, W, F)
+    del fill
+    q = scratch(n + 1, np.int64); q[:] = 0
+    _tidy(n, c, X, W, F, q)
+    _sums(q)
+    X2, W2, F2 = scratch(q[n], np.int32), scratch(q[n], np.float32), scratch(q[n], np.uint8)
+    _pack(n, c, q, X, W, F, X2, W2, F2)
     return q, X2, W2, F2
 
 
 @njit(cache=True, parallel=True)
-def _take(nodes, ids, ip, ix, w, f):
-    """Chosen nodes' edges, neighbours as original ids."""
-    o = np.zeros(nodes.shape[0] + 1, np.int64)
-    for j in prange(nodes.shape[0]):
-        o[j + 1] = ip[nodes[j] + 1] - ip[nodes[j]]
-    o = np.cumsum(o)
-    X = np.empty(o[-1], np.int32); W = np.empty(o[-1], np.float32); F = np.empty(o[-1], np.uint8)
+def _take(nodes, ids, ip, ix, w, f, o, X, W, F):
+    """Chosen nodes' links, neighbours as original ids."""
     for j in prange(nodes.shape[0]):
         k = o[j]
         for e in range(ip[nodes[j]], ip[nodes[j] + 1]):
             X[k] = ids[ix[e]]; W[k] = w[e]; F[k] = f[e]; k += 1
-    return o, X, W, F
 
 
 @njit(cache=True, parallel=True)
@@ -225,19 +272,24 @@ def _deepen(nodes, ip, ix, rp, rx, depth):
             depth[rx[e]] = max(depth[rx[e]], depth[v] + 1)
 
 
-def prepare(ip, ix, w, f, rp, rx, rw, rf, core_share=0.01, settle=40, max_deg=24, log=print,
-            min_gain=0.02):
+def prepare(ip, ix, w, f, rp, rx, rw, rf, folder, core_share=0.01, settle=40, max_deg=24,
+            log=print, min_gain=0.02, batch=1_000_000, scratch_over=100_000_000):
+    """Writes the prepared arrays to ``folder`` as .npy files."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    scratch = Scratch(folder, scratch_over)
     N = len(ip) - 1
     t0 = time.time()
-    none = np.empty(0, np.int32); nw = np.empty(0, np.float32); nf = np.empty(0, np.uint8)
-    same = np.arange(N, dtype=np.int32)
-    g = _bucket(N, same, ip, ix, w, f, none, none, nw, nf)
-    r = _bucket(N, same, rp, rx, rw, rf, none, none, nw, nf)
-    ids = same
+    g, r = (ip, ix, w, f), (rp, rx, rw, rf)
+    ids = np.arange(N, dtype=np.int32)
     depth = np.zeros(N, np.float32)
     level = np.full(N, -1, np.int16)      # round contracted in; -1 = core
-    outs, ins = [], []
+    parts = {"up": [], "down": []}
     rnd = 0
+
+    def save(name, arr):
+        np.save(folder / f"{name}.npy", arr)
+
     while True:
         n = len(ids)
         sel, _ = _choose(n, g[0], g[1], r[0], r[1], depth, max_deg)
@@ -245,44 +297,65 @@ def prepare(ip, ix, w, f, rp, rx, rw, rf, core_share=0.01, settle=40, max_deg=24
         if n <= core_share * N or len(nodes) < min_gain * n:
             break
         deg_i = r[0][nodes + 1] - r[0][nodes]; deg_o = g[0][nodes + 1] - g[0][nodes]
-        offs = np.r_[0, np.cumsum(deg_i * deg_o)]
-        S = np.empty(offs[-1], np.int32); D = np.empty(offs[-1], np.int32)
-        SW = np.empty(offs[-1], np.float32); SF = np.empty(offs[-1], np.uint8)
-        cnt = np.zeros(len(nodes), np.int64)
-        _shortcuts(nodes, offs, *g, *r, sel, settle, S, D, SW, SF, cnt)
-        keep = _mask(offs, cnt)
-        S, D, SW, SF = S[keep], D[keep], SW[keep], SF[keep]
-        outs.append((ids[nodes], *_take(nodes, ids, *g)))
-        ins.append((ids[nodes], *_take(nodes, ids, *r)))
+        new_links = []
+        for lo in range(0, len(nodes), batch):
+            b = nodes[lo:lo + batch]
+            offs = np.r_[0, np.cumsum(deg_i[lo:lo + batch] * deg_o[lo:lo + batch])]
+            S = np.empty(offs[-1], np.int32); D = np.empty(offs[-1], np.int32)
+            SW = np.empty(offs[-1], np.float32); SF = np.empty(offs[-1], np.uint8)
+            cnt = np.zeros(len(b), np.int64)
+            _shortcuts(b, offs, *g, *r, sel, settle, S, D, SW, SF, cnt)
+            keep = _mask(offs, cnt)
+            new_links.append((S[keep], D[keep], SW[keep], SF[keep]))
+            del S, D, SW, SF, keep
+        S, D, SW, SF = (np.concatenate(x) for x in zip(*new_links))
+        del new_links
+        for name, side, deg in (("up", g, deg_o), ("down", r, deg_i)):
+            o = np.r_[0, np.cumsum(deg)]
+            out = scratch(o[-1], np.int32), scratch(o[-1], np.float32), scratch(o[-1], np.uint8)
+            _take(nodes, ids, *side, o, *out)
+            parts[name].append((ids[nodes], o, *out))
         level[ids[nodes]] = rnd
         _deepen(nodes, g[0], g[1], r[0], r[1], depth)
         new = np.full(n, -1, np.int32)
         left = np.flatnonzero(sel == 0)
         new[left] = np.arange(len(left), dtype=np.int32)
-        g = _bucket(len(left), new, *g, S, D, SW, SF)
-        r = _bucket(len(left), new, *r, D, S, SW, SF)
+        del nodes, deg_i, deg_o, sel, out, side
+        g = _bucket(scratch, len(left), new, *g, S, D, SW, SF)
+        r = _bucket(scratch, len(left), new, *r, D, S, SW, SF)
         ids, depth = ids[left], depth[left]
         rnd += 1
         log(f"round {rnd}: {len(left):,} left, {len(g[1]):,} links "
-            f"({len(g[1]) / max(len(left), 1):.1f} each), {len(S):,} shortcuts, {time.time() - t0:.0f} s")
-    res = {"level": level, "core_ids": ids}
-    for k, v in zip(("ip", "ix", "w", "f"), g):
-        res["core_" + k] = v
-    for k, v in zip(("ip", "ix", "w", "f"), r):
-        res["rcore_" + k] = v
-    for name, parts in (("up", outs), ("down", ins)):
-        size = np.zeros(N + 1, np.int64)
-        for p in parts:
-            size[p[0] + 1] = np.diff(p[1])
-        q = np.cumsum(size)
-        X = np.empty(q[-1], np.int32); W = np.empty(q[-1], np.float32); F = np.empty(q[-1], np.uint8)
-        while parts:
-            p = parts.pop()
-            _place(q, X, W, F, *p)
-        res[name + "_ip"], res[name + "_ix"], res[name + "_w"], res[name + "_f"] = q, X, W, F
-    log(f"done: core {len(ids):,} of {N:,}, {len(g[1]):,} core links, "
-        f"{len(res['up_ix']):,} up, {len(res['down_ix']):,} down, {time.time() - t0:.0f} s")
-    return res
+            f"({len(g[1]) / max(len(left), 1):.1f} each), {len(S):,} shortcuts, "
+            f"{time.time() - t0:.0f} s")
+        del S, D, SW, SF, new, left
+        gc.collect()
+    save("level", level)
+    save("core_ids", ids)
+    for side, arrs in (("core", g), ("rcore", r)):
+        for k, v in zip(("ip", "ix", "w", "f"), arrs):
+            save(f"{side}_{k}", v)
+    total = {}
+    for name in ("up", "down"):
+        q = np.zeros(N + 1, np.int64)
+        for p in parts[name]:
+            q[p[0] + 1] = np.diff(p[1])
+        _sums(q)
+        total[name] = int(q[-1])
+        out = [np.lib.format.open_memmap(folder / f"{name}_{k}.npy", "w+", t, (total[name],))
+               for k, t in (("ix", np.int32), ("w", np.float32), ("f", np.uint8))]
+        while parts[name]:
+            _place(q, *(np.asarray(x) for x in out), *parts[name].pop())
+        del out
+        save(f"{name}_ip", q.astype(np.uint32 if total[name] < 2**32 else np.int64))
+    log(f"done: core {len(ids):,} of {N:,}, {len(g[1]):,} core links, {total['up']:,} up, "
+        f"{total['down']:,} down, {time.time() - t0:.0f} s")
+    (folder / "done.json").write_text(json.dumps({"places": N, "core": len(ids)}))
+    return load(folder)
+
+
+def load(folder):
+    return {p.stem: np.load(p, mmap_mode="r") for p in Path(folder).glob("*.npy")}
 
 
 @njit(cache=True, parallel=True)
@@ -316,7 +389,7 @@ def _closure(targets, ip, ix, level):
     i = 0
     while i < n:
         v = st[i]; i += 1
-        for e in range(ip[v], ip[v + 1]):
+        for e in range(np.int64(ip[v]), np.int64(ip[v + 1])):
             u = ix[e]
             if level[u] >= 0 and not seen[u]:
                 seen[u] = 1
@@ -336,7 +409,7 @@ def _climb(s, ip, ix, w, f, level):
     while todo:    # rounds only go up, so each place is final when popped
         _, i = heapq.heappop(todo)
         v = nodes[i]
-        for e in range(ip[v], ip[v + 1]):
+        for e in range(np.int64(ip[v]), np.int64(ip[v + 1])):
             u = np.int64(ix[e]); nd = ds[i] + w[e]
             if u not in at:
                 at[u] = len(nodes); nodes.append(u); ds.append(nd); fs.append(fs[i] | f[e])
@@ -417,7 +490,7 @@ class Searcher:
             c = c[np.lexsort((c, -self.level[c].astype(np.int32)))]
             at = self.core_of.copy()
             at[c] = self.n_core + np.arange(len(c), dtype=np.int32)
-            a = r[down + "_ip"][c]; k = r[down + "_ip"][c + 1] - a
+            a = r[down + "_ip"][c].astype(np.int64); k = r[down + "_ip"][c + 1].astype(np.int64) - a
             o = np.r_[0, np.cumsum(k)]
             e = np.repeat(a - o[:-1], k) + np.arange(o[-1])
             self.sides.append((at, c, o, at[r[down + "_ix"][e]], r[down + "_w"][e], r[down + "_f"][e]))

@@ -1,7 +1,7 @@
 """Prepare shortcuts for a road graph and compare searches with today's.
 
-python try_graph.py <repo checkout> <graph dir> <out.npz or -> [core share, default 0.01]
-Needs plenty of memory for North America; prints the peak.
+python try_graph.py <repo checkout> <graph dir> <output folder> [core share, default 0.01]
+Big working arrays are temporary files in the output folder, several GB for North America.
 """
 import sys
 import time
@@ -15,23 +15,21 @@ def peak():
     try:
         import psutil
         m = psutil.Process().memory_info()
-        return f"now {m.rss / 1e9:.1f} GB, peak {getattr(m, 'peak_wset', m.rss) / 1e9:.1f} GB"
+        return f"now {m.rss / 1e9:.1f} GB with files, peak {getattr(m, 'peak_wset', m.rss) / 1e9:.1f}; own peak {getattr(m, 'peak_pagefile', 0) / 1e9:.1f} GB"
     except ImportError:
         return "no psutil"
 
 g = d.DriveTimeGraph(sys.argv[2])
 share = float(sys.argv[4]) if len(sys.argv) > 4 else .01
 out = sys.argv[3]
-if out != "-" and Path(out).exists():
-    r = dict(np.load(out))
+if (Path(out) / "done.json").exists():
+    r = S.load(out)
 else:
     t = time.time()
     r = S.prepare(g.indptr, g.indices, g.weights, g.edge_ferry, g.rev_indptr, g.rev_indices,
-                  g.rev_weights, g.rev_edge_ferry, core_share=share)
+                  g.rev_weights, g.rev_edge_ferry, out, core_share=share)
     print(f"prepared in {time.time() - t:.0f} s, {peak()}, "
           f"{sum(a.nbytes for a in r.values()) / 1e9:.2f} GB of arrays")
-    if out != "-":
-        np.savez(out, **r)
 T = np.unique(np.concatenate([g._hs_u, g._hs_v, g._hs_land, g._hs_land_sink])); T = T[T >= 0]
 t = time.time(); q = S.Searcher(r, T)
 print(f"{len(T):,} places to read, below the core: {[len(s[1]) for s in q.sides]} places, "

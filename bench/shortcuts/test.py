@@ -13,7 +13,8 @@ def csr(e):
     o=np.lexsort((e[:,1],e[:,0])); e=e[o]; return np.r_[0,np.cumsum(np.bincount(e[:,0].astype(int),minlength=N))].astype(np.int64),e[:,1].astype(np.int32),e[:,2].astype(np.float32),e[:,3].astype(np.uint8)
 F=csr(e);R=csr(e[:,[1,0,2,3]])
 S.prepare(*(x[:0] if 0 else x for x in csr(e[:50])+csr(e[:50][:,[1,0,2,3]])),log=lambda *_:0) if 0 else None
-res=S.prepare(*F,*R,core_share=.01)
+import tempfile
+res=S.prepare(*F,*R,tempfile.mkdtemp(dir='/tmp/ch'),core_share=.01,scratch_over=int(sys.argv[3]),batch=300000)
 T=r.integers(0,N,N//200); q=S.Searcher(res,T); print('closure',[len(s[1]) for s in q.sides])
 bad=0
 for i in range(12):
@@ -24,3 +25,5 @@ for i in range(12):
     dd=q.run(s,48*3600,False,end=t,extra=600)[3]; D2=np.zeros(N,np.float32); d.bounded_dijkstra(*F,s,np.float32(48*3600),D2,np.zeros(N,np.uint8)); ok=(np.isinf(dd[0]) and D2[t]==0) or abs(dd[0]+1-D2[t])<.05
     bad+=ne.sum()+(not ok); print(back,lim,(B>0).sum(),'bad',ne.sum(),'ferry',fe,'direct ok',ok,'ms',round((t1-t0)*1e3,1),round((t2-t1)*1e3,1),'core visited',q.visited)
 print('BAD',bad)
+
+import resource; print('peak GB',resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1e6, [l.strip() for l in open('/proc/self/status') if 'RssAnon' in l])
