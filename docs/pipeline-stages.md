@@ -168,7 +168,8 @@ are left out, as in `detection_counts`. `effort_stage` in the staging database r
 it was built from, so a re-run after a failed finalize skips it.
 
 The run looks for the file in the raw folder, as `ebd_sampling_<release>.txt` (or `.txt.gz`, or
-its tar, which it extracts) for the world build, or `ebd_<release>_sampling.txt` for a test run.
+its tar, which it reads without extracting, like the world file, or extracts where the
+`pipeline` group's isal isn't installed) for the world build, or `ebd_<release>_sampling.txt` for a test run.
 eBird ships a state's sampling file with its observations file; for the world it's the separate
 Sampling Event Data download. Without the file the run stops before any region work and says what
 to download. `--no-effort` builds without it and leaves `hotspot_checklists` empty.

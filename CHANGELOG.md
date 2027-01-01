@@ -30,7 +30,8 @@ Entries from before 1.0.0 are grouped by date only.
 ### Internal
 - `hotspot_checklists` is its own pipeline stage, built from eBird's sampling event file instead of each region's
   observations, with a `complete` column. The world build needs the Sampling Event Data download beside the EBD and
-  stops early with download steps when it's missing; `--no-effort` skips the stage.
+  stops early with download steps when it's missing; `--no-effort` skips the stage. Its tar is read without
+  extracting it, like the world file's.
 - `/api/optimize` and `/api/search-hotspots` take an optional `exclude_synthetic`, which leaves out synthetic hotspots.
   It changes nothing on a database built before them.
 - Each country's pass counts each checklist once per hotspot and day of year, with the latest year it has there,

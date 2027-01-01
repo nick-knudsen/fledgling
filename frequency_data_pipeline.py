@@ -152,29 +152,79 @@ def _source_sql(input_path: str | Path) -> str:
     return ebd_source_sql(p)
 
 
-def sampling_source_sql(path: str | Path) -> str:
+# The sampling event file's columns sampling_source_sql uses, and whether only
+# the number it ends with is.
+SAMPLING_COLUMNS = {
+    "LOCALITY TYPE": False, "LOCALITY ID": True, "OBSERVATION DATE": False,
+    "SAMPLING EVENT IDENTIFIER": True, "GROUP IDENTIFIER": True, "PROTOCOL NAME": False,
+    "TIME OBSERVATIONS STARTED": False, "DURATION MINUTES": False,
+    "EFFORT DISTANCE KM": False, "NUMBER OBSERVERS": False, "ALL SPECIES REPORTED": False,
+}
+
+
+def sampling_source_sql(path: str | Path, trimmed: str | None = None) -> str:
     """SELECT over eBird's sampling event file (one row per checklist, plain or
     .gz): the checklist columns hotspot_checklists needs, complete or not, of
-    the KEPT_PROTOCOLS only. Read like the EBD: all VARCHAR, cast explicitly."""
+    the KEPT_PROTOCOLS only. Read like the EBD: all VARCHAR, cast explicitly.
+
+    trimmed: a read_csv call to use instead of the file, over SAMPLING_COLUMNS
+    with the ids already reduced to their numbers (see open_sampling)."""
+    if trimmed:
+        source = trimmed
+    else:
+        source = (f"read_csv('{path}', delim='\\t', quote='', escape='', header=true, "
+                  "all_varchar=true, ignore_errors=true)")
+
+    def number(column: str) -> str:
+        digits = column if trimmed else f"REGEXP_EXTRACT({column}, '(\\d+)$')"
+        return f"TRY_CAST({digits} AS BIGINT)"
+
     return f"""
     SELECT
         "LOCALITY TYPE" AS locality_type,
-        TRY_CAST(REGEXP_EXTRACT("LOCALITY ID", '(\\d+)$') AS BIGINT) AS locality_id,
+        {number('"LOCALITY ID"')} AS locality_id,
         TRY_CAST("OBSERVATION DATE" AS DATE) AS observation_date,
-        TRY_CAST(REGEXP_EXTRACT("SAMPLING EVENT IDENTIFIER", '(\\d+)$') AS BIGINT)
-            AS sampling_id,
-        TRY_CAST(REGEXP_EXTRACT("GROUP IDENTIFIER", '(\\d+)$') AS BIGINT) AS group_id,
+        {number('"SAMPLING EVENT IDENTIFIER"')} AS sampling_id,
+        {number('"GROUP IDENTIFIER"')} AS group_id,
         NULLIF("PROTOCOL NAME", '') AS protocol,
         TRY_CAST("TIME OBSERVATIONS STARTED" AS TIME) AS start_time,
         TRY_CAST("DURATION MINUTES" AS FLOAT) AS duration_minutes,
         TRY_CAST("EFFORT DISTANCE KM" AS FLOAT) AS distance_km,
         TRY_CAST("NUMBER OBSERVERS" AS FLOAT) AS number_observers,
         COALESCE(TRY_CAST("ALL SPECIES REPORTED" AS BOOLEAN), false) AS complete
-    FROM read_csv('{path}',
-        delim='\\t', quote='', escape='', header=true,
-        all_varchar=true, ignore_errors=true)
+    FROM {source}
     WHERE true {protocol_filter('"PROTOCOL NAME"')}
     """
+
+
+@contextlib.contextmanager
+def open_sampling(path: "str | Path | GzFile") -> Iterator[str]:
+    """sampling_source_sql(path), to be read once inside the `with` block. Like
+    open_ebd: a .gz, or one inside the sampling event tar (a GzFile), is unpacked
+    by world_reader where that can run."""
+    in_tar = not isinstance(path, str | Path)
+    if in_tar or str(path).endswith(".gz"):
+        try:
+            from world_reader import gz_file, trimmed_columns
+        except ImportError as e:
+            if in_tar:
+                raise
+            log.warning(f"  Reading the .gz with DuckDB alone, which is slower: {e}")
+        else:
+            gz = gz_file(path) if isinstance(path, str | Path) else path
+            with trimmed_columns(gz, SAMPLING_COLUMNS) as trimmed:
+                yield sampling_source_sql(str(gz), trimmed)
+            return
+    yield sampling_source_sql(str(path))
+
+
+def sampling_file_name(path: "str | Path | GzFile") -> str:
+    """The sampling event file's own name, also for one read inside its tar (a
+    GzFile's name is "<file> in <tar>"), so the effort stage is recorded as done
+    for the same file however it was read."""
+    if isinstance(path, str | Path):
+        return Path(path).name
+    return path.name.split(" in ", 1)[0]
 
 
 def hotspot_checklists_sql(sampling_sql: str, synthetic_members_sql: str | None = None) -> str:
@@ -228,13 +278,14 @@ def hotspot_checklists_sql(sampling_sql: str, synthetic_members_sql: str | None 
     """
 
 
-def build_effort_stage(staging_db_path: str | Path, sampling_path: str | Path,
+def build_effort_stage(staging_db_path: str | Path, sampling_path: "str | Path | GzFile",
                        synthetic_members_path: str | Path | None = None,
                        memory_limit: str = "2GB", temp_dir: str = "data/tmp") -> int:
     """(Re)fill staging's hotspot_checklists from the sampling event file. It reads
     no observations, so it runs once for the whole build, after the regions.
     Returns the number of rows."""
-    log.info(f"Hotspot checklist effort from {Path(sampling_path).name}...")
+    name = sampling_file_name(sampling_path)
+    log.info(f"Hotspot checklist effort from {name}...")
     os.makedirs(temp_dir, exist_ok=True)
     con = dk.connect(str(staging_db_path))
     try:
@@ -243,13 +294,15 @@ def build_effort_stage(staging_db_path: str | Path, sampling_path: str | Path,
                        if synthetic_members_path else None)
         # Replaced whole, so a staging DB from before the complete column still works.
         con.execute("BEGIN TRANSACTION")
-        con.execute(f"CREATE OR REPLACE TABLE hotspot_checklists AS "
-                    f"{hotspot_checklists_sql(sampling_source_sql(sampling_path), members_sql)}")
+        # Committed only after the `with` ends: a failed read is raised there.
+        with open_sampling(sampling_path) as sampling_sql:
+            con.execute(f"CREATE OR REPLACE TABLE hotspot_checklists AS "
+                        f"{hotspot_checklists_sql(sampling_sql, members_sql)}")
         rows = count_rows(con, "hotspot_checklists")
         # Marks the stage done, so a re-run after a failed finalize skips it.
         con.execute("CREATE OR REPLACE TABLE effort_stage AS "
                     "SELECT ? AS sampling_file, ? AS rows, current_timestamp AS built_at",
-                    [Path(sampling_path).name, rows])
+                    [name, rows])
         con.execute("COMMIT")
     finally:
         con.close()
@@ -257,7 +310,7 @@ def build_effort_stage(staging_db_path: str | Path, sampling_path: str | Path,
     return rows
 
 
-def effort_stage_done(staging_db_path: str | Path, sampling_path: str | Path) -> bool:
+def effort_stage_done(staging_db_path: str | Path, sampling_path: "str | Path | GzFile") -> bool:
     """Whether staging's hotspot_checklists was already built from this sampling file."""
     if not os.path.exists(staging_db_path):
         return False
@@ -268,7 +321,7 @@ def effort_stage_done(staging_db_path: str | Path, sampling_path: str | Path) ->
         if "effort_stage" not in tables:
             return False
         row = con.execute("SELECT sampling_file FROM effort_stage").fetchone()
-        return row is not None and row[0] == Path(sampling_path).name
+        return row is not None and row[0] == sampling_file_name(sampling_path)
     finally:
         con.close()
 

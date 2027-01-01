@@ -6,11 +6,13 @@ rolling 7-day window that wraps across the year boundary; and, for the region
 tables, eBird's 48 bar chart weeks over every complete checklist.
 """
 
+import gzip
 import logging
 import random
 import shutil
 import subprocess
 import sys
+import tarfile
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
@@ -928,6 +930,36 @@ def test_find_sampling_file(pipeline_env, caplog):
     world_name.unlink()
     ep.log_sampling_instructions("relOct-2026")
     assert "ebd_relOct-2026_sampling.txt" in caplog.text and "--no-effort" in caplog.text
+
+
+def _sampling_tar(raw, release="relOct-2026"):
+    """eBird's sampling event download: a tar holding ebd_sampling_<release>.txt.gz,
+    made from the test run's sampling file."""
+    text = (raw / f"ebd_{release}_sampling.txt").read_bytes()
+    inner = raw / f"ebd_sampling_{release}.txt.gz"
+    inner.write_bytes(gzip.compress(text))
+    archive = raw / f"ebd_sampling_{release}.tar"
+    with tarfile.open(archive, "w") as tar:
+        tar.add(inner, f"ebd_sampling_{release}/{inner.name}")
+    inner.unlink()
+    return archive
+
+
+def test_sampling_tar_is_extracted_without_isal(pipeline_env, monkeypatch):
+    """Without world_reader (no isal), the sampling event tar is extracted, and
+    the effort stage reads the extracted file."""
+    paths, _, _ = pipeline_env
+    raw = paths["RAW_DIR"]
+    archive = _sampling_tar(raw)
+    (raw / "ebd_relOct-2026_sampling.txt").unlink()
+    monkeypatch.setitem(sys.modules, "world_reader", None)
+    found = ep.find_sampling_file("relOct-2026")
+    assert found == raw / "ebd_sampling_relOct-2026.txt.gz"
+    assert not archive.exists()
+    staging = paths["COMBINED_STAGING"]
+    ep.init_staging_db(staging, "relOct-2026")
+    assert fdp.build_effort_stage(staging, found, None, "1GB", str(paths["TEMP_DIR"])) > 0
+    assert fdp.effort_stage_done(staging, found)
 
 
 def test_rerun_after_clearing_staging_splits_again(tmp_path):

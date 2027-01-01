@@ -218,9 +218,30 @@ def sampling_file_names(release):
             for suffix in (".txt", ".txt.gz")]
 
 
+def sampling_file_in_tar(archive_path, release):
+    """The sampling event file inside its downloaded tar, to read without
+    extracting it, like world_file_in_tar. None if it isn't in there as a .gz or
+    can't be read that way here."""
+    try:
+        from world_reader import gz_in_tar
+    except ImportError as e:
+        log.warning(f"Extracting the sampling event tar first, which is slower: {e}")
+        return None
+    return gz_in_tar(archive_path, f"ebd_sampling_{release}.txt.gz")
+
+
 def find_sampling_file(release):
     """The sampling event file (one row per checklist, incomplete ones too), which
-    hotspot_checklists is built from, or None."""
+    hotspot_checklists is built from, or None. Read straight from its tar when the
+    tar is there (see sampling_file_in_tar), else the extracted file."""
+    archive = RAW_DIR / f"ebd_sampling_{release}.tar"
+    # The tar comes first: with it still here, an extracted file next to it may
+    # be from an extraction that didn't finish (that deletes the tar).
+    if archive.exists():
+        in_tar = sampling_file_in_tar(archive, release)
+        if in_tar is not None:
+            return in_tar
+        extract_tar(archive, RAW_DIR)
     for name in sampling_file_names(release):
         if (RAW_DIR / name).exists():
             return RAW_DIR / name
@@ -1065,9 +1086,6 @@ def main():
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
     archive_path = RAW_DIR / f"ebd_{release}.tar"
-    sampling_archive = RAW_DIR / f"ebd_sampling_{release}.tar"
-    if sampling_archive.exists():
-        extract_tar(sampling_archive, RAW_DIR)
     # Checked before hours of region work, not at the end.
     sampling_file = None if args.no_effort else find_sampling_file(release)
     if not args.no_effort and sampling_file is None:
@@ -1165,7 +1183,8 @@ def main():
         "latest_year": str(release_year(release)),
         "exclude_exotic": ",".join(exclude_exotic),
         "synthetic_hotspots": "off" if args.no_synthetic else args.overlap_rule,
-        "hotspot_checklists": "off" if sampling_file is None else sampling_file.name,
+        "hotspot_checklists": ("off" if sampling_file is None
+                               else fdp.sampling_file_name(sampling_file)),
     })
 
     log.info(f"\nNew database ready at {COMBINED_NEW}")
