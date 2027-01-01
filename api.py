@@ -413,7 +413,9 @@ def _get_hotspot_positions(
                 ids = np.asarray(rows["locality_id"], np.int64)
                 lats = np.asarray(rows["latitude"], np.float64)
                 lons = np.asarray(rows["longitude"], np.float64)
-                cached = (graph, ids, graph.hotspot_positions(ids, lats, lons))
+                access = graph.hotspot_positions(ids, lats, lons)
+                graph.prepare(access)
+                cached = (graph, ids, access)
                 _hotspot_positions[region.name] = cached
     return cached
 

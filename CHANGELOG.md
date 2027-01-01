@@ -45,6 +45,9 @@ Entries from before 1.0.0 are grouped by date only.
 - Driving-time search can aim a search at a goal (`goal_dijkstra`), and `DriveTimeGraph.route_detours` uses it with
   the reversed graph to get every hotspot's drive from the origin and on to the destination. A stop reached only by
   passenger ferry counts as a round trip back to the car (both crossings and boarding waits).
+- Driving-time and along-route searches go through shortcuts worked out ahead of time (`road_shortcuts.py`), so a
+  cross-country search no longer covers every road on the way. `scripts/prepare_shortcuts.py` adds them to an existing
+  graph, and graph builds run it at the end. Without them, searches work as before, only slower.
 - Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
   reports its ferries. Older graphs still load and report none on the way back until rebuilt.
 

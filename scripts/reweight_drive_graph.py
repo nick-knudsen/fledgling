@@ -162,6 +162,9 @@ def main(argv: list[str] | None = None) -> None:
     model = {**default_model(), **json.loads(Path(a.model_json).read_text())}
     reweight(a.graph_dir, model, a.out_dir, a.artifacts)
     print(f"wrote {a.out_dir}")
+    import prepare_shortcuts  # the old ones are for the old weights
+
+    prepare_shortcuts.prepare(a.out_dir)
 
 
 if __name__ == "__main__":

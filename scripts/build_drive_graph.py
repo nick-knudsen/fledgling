@@ -956,6 +956,8 @@ def main(argv: list[str] | None = None) -> None:
                                     "North America calibration), e.g. scripts/drive_models/*.json")
     ap.add_argument("--countries", help="Natural Earth admin-0 countries GeoJSON (needed for a "
                                         "model with country groups; see country_grid.py)")
+    ap.add_argument("--no-shortcuts", action="store_true",
+                    help="leave out the last step, prepare_shortcuts.py")
     args = ap.parse_args(argv)
     model = None
     if args.model:
@@ -963,6 +965,10 @@ def main(argv: list[str] | None = None) -> None:
         model = {**default_model(), **json.loads(Path(args.model).read_text())}
     build(args.pbf, args.db, args.out, with_locations=args.with_locations, model=model,
           countries_geojson=args.countries)
+    if not args.no_shortcuts:
+        import prepare_shortcuts  # needs the app's requirements too
+
+        prepare_shortcuts.prepare(args.out)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,9 @@ islands, the nearest ferry landing (for a passenger ferry, where the drive
 ends - it carries no car). Hotspots off the road network
 (trails, car-free parks and islands) count by the drive to their access point,
 with the remaining straight-line distance reported. Cost scales with the road
-network area reachable within the limit, not with the number of hotspots.
+network area reachable within the limit, not with the number of hotspots. Once
+``scripts/prepare_shortcuts.py`` has run on a graph, searches go through its
+shortcuts instead (``road_shortcuts``), and cost about the same however far.
 """
 
 import json
@@ -23,6 +25,11 @@ from pathlib import Path
 
 import numpy as np
 from numba import njit
+
+from road_shortcuts import FOLDER as SHORTCUTS
+from road_shortcuts import RoadShortcuts, graph_stamp, side_by_side
+from road_shortcuts import compile_kernels as compile_shortcut_kernels
+from road_shortcuts import usable as shortcuts_usable
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +49,9 @@ LANDING_FALLBACK_M = 5_000.0
 # the fastest edge in the graph (motorways at a posted 130 km/h come out at
 # ~126), or a few routes through faster edges could be missed.
 GOAL_SPEED_KMH = 150.0
+# A search through shortcuts works out the time at every hotspot, in one pass,
+# unless at most this share of them can be in range.
+FEW_HOTSPOTS = 0.2
 # Longest origin -> destination drive along-route search looks for. Seattle to
 # Miami is 49 hours; this leaves room for Alaska and Central America.
 MAX_ROUTE_SECONDS = 120 * 3600.0
@@ -68,15 +78,20 @@ class HotspotAccess:
     # Where each hotspot's access nodes are: filled in on first use by
     # ``DriveTimeGraph._within``.
     places: "_Places | None" = field(default=None, repr=False)
+    # For searching through shortcuts: filled in by ``DriveTimeGraph.prepare``.
+    by_shortcuts: "_ByShortcuts | None" = field(default=None, repr=False)
 
     @property
     def ok(self) -> np.ndarray:
         return (self.u >= 0) | (self.land >= 0)
 
+    def ends(self) -> "_Ends":
+        return _Ends(self.u, self.v, self.land, self.land_sink)
+
     def subset(self, rows: np.ndarray) -> "HotspotAccess":
         """Just these hotspots, so a search only reads off their times."""
         return HotspotAccess(**{f.name: getattr(self, f.name)[rows] for f in fields(self)
-                                if f.name not in ("boarding", "places")})
+                                if f.name not in ("boarding", "places", "by_shortcuts")})
 
 
 @dataclass
@@ -131,6 +146,39 @@ class _Places:
 
     xyz: np.ndarray  # metres from the Earth's centre, (3, n); nan if there's no way there
     spread_m: np.ndarray
+
+
+@dataclass
+class _Ends:
+    """Where each hotspot's access nodes are in a search's arrays, -1 if none."""
+
+    u: np.ndarray
+    v: np.ndarray
+    land: np.ndarray
+    land_sink: np.ndarray
+
+    def subset(self, rows: np.ndarray) -> "_Ends":
+        return _Ends(self.u[rows], self.v[rows], self.land[rows], self.land_sink[rows])
+
+
+@dataclass
+class _ByShortcuts:
+    """A graph's shortcuts, and where to read off the hotspots' times both ways."""
+
+    roads: RoadShortcuts
+    out: _Ends
+    back: _Ends
+    boarding_out: np.ndarray
+    boarding_back: np.ndarray
+
+    @staticmethod
+    def wanted(ends: _Ends, near: np.ndarray, *more: np.ndarray) -> np.ndarray | None:
+        """What to work out for the hotspots ``near``; None (everything) if they're many."""
+        if len(near) > FEW_HOTSPOTS * len(ends.u):
+            return None
+        some = ends.subset(near)
+        rows = np.concatenate([some.u, some.v, some.land, some.land_sink, *more])
+        return rows[rows >= 0]
 
 
 @dataclass
@@ -535,8 +583,14 @@ class DriveTimeGraph:
         if source < 0:
             return None
         near = self._within(access, max_seconds, source)
+        by = access.by_shortcuts
         n_all, access = len(access.u), access.subset(near)
-        at_nodes = self._search(source, max_seconds, access)
+        if by is not None:
+            search = by.roads.out.search(source, max_seconds)
+            by.roads.out.work_out(search, by.wanted(by.out, near))
+            at_nodes = self._read_off(by.out.subset(near), search.dist, search.ferry)
+        else:
+            at_nodes = self._search(source, max_seconds, access)
         found = self._access_times(at_nodes, access, source, max_seconds, reverse=False)[0]
         return Reach(
             seconds=_spread_out(found.seconds, near, n_all, np.inf),
@@ -555,9 +609,10 @@ class DriveTimeGraph:
         back from the destination over the reversed graph. The first is aimed
         at the destination and carries on past it for the budget, so it only
         explores an ellipse-like area around the route; the second only keeps
-        to places the first shows can be on the way within the budget. Hotspots whose detour
-        is over ``budget_seconds`` get inf. Returns None if either end isn't
-        near a routable road or the destination can't be reached.
+        to places the first shows can be on the way within the budget. With
+        shortcuts, both run at once. Hotspots whose detour is over
+        ``budget_seconds`` get inf. Returns None if either end isn't near a
+        routable road or the destination can't be reached.
 
         A hotspot reached only by passenger ferry is a round trip on foot: the
         drive to the terminal, both crossings and both boarding waits, and
@@ -569,31 +624,16 @@ class DriveTimeGraph:
         target = self._snap_one(dest_lat, dest_lon)
         if source < 0 or target < 0:
             return None
-        sec_per_m = 3.6 / GOAL_SPEED_KMH
-        lat_t, lon_t = float(self.node_lat[target]), float(self.node_lon[target])
         boarding = self._boarding(access)
-        with self._lock:
-            dist, ferry = self._working_arrays()
-            goal_dijkstra(self.indptr, self.indices, self.weights, self.edge_ferry, source,
-                          np.float32(MAX_ROUTE_SECONDS), dist, ferry, self.node_lat,
-                          self.node_lon, lat_t, lon_t, sec_per_m, target, budget_seconds)
-            direct = float(dist[target]) - 1.0
-            if direct < 0:
-                return None  # not reachable (or further than MAX_ROUTE_SECONDS)
-            direct_by_ferry = bool(ferry[target] & 1)
-            limit = direct + budget_seconds
-            # Only hotspots that can be on the way, from here on.
-            n_all = len(access.u)
-            near = np.union1d(self._within(access, limit, source, target), boarding.hotspot)
-            access = access.subset(near)
-            out_nodes = self._read_off(access, dist, ferry, boarding.node)
-            board_h = np.searchsorted(near, boarding.hotspot)
-            back_dist, back_ferry = self._working_arrays()
-            return_dijkstra(self.rev_indptr, self.rev_indices, self.rev_weights,
-                            self.rev_edge_ferry, target, np.float32(limit), back_dist,
-                            back_ferry, dist)
-            back_nodes = self._read_off(access, back_dist, back_ferry, boarding.node)
-            del dist, ferry, back_dist, back_ferry
+        n_all = len(access.u)
+        search = self._both_ways_by_shortcuts if access.by_shortcuts else self._both_ways
+        got = search(source, target, budget_seconds, access, boarding)
+        if got is None:
+            return None  # not reachable (or further than MAX_ROUTE_SECONDS)
+        direct, direct_by_ferry, near, out_nodes, back_nodes = got
+        limit = direct + budget_seconds
+        access = access.subset(near)
+        board_h = np.searchsorted(near, boarding.hotspot)
         # A stop is reached and left the same way: by its ferry landing if the
         # way there uses it.
         out, landing = self._access_times(out_nodes, access, source, limit, reverse=False)
@@ -635,6 +675,74 @@ class DriveTimeGraph:
             to_destination_seconds=everywhere(np.where(reached, back_s, np.inf), np.inf),
             direct_by_ferry=direct_by_ferry,
         )
+
+    def _both_ways(self, source: int, target: int, budget_seconds: float, access: HotspotAccess,
+                   boarding: _Boarding
+                   ) -> tuple[float, bool, np.ndarray, _AtNodes, _AtNodes] | None:
+        """The direct drive's time and whether it takes a ferry, the hotspots
+        that can be on the way, and the searches' values there, out and back."""
+        sec_per_m = 3.6 / GOAL_SPEED_KMH
+        lat_t, lon_t = float(self.node_lat[target]), float(self.node_lon[target])
+        with self._lock:
+            dist, ferry = self._working_arrays()
+            goal_dijkstra(self.indptr, self.indices, self.weights, self.edge_ferry, source,
+                          np.float32(MAX_ROUTE_SECONDS), dist, ferry, self.node_lat,
+                          self.node_lon, lat_t, lon_t, sec_per_m, target, budget_seconds)
+            direct = float(dist[target]) - 1.0
+            if direct < 0:
+                return None
+            direct_by_ferry = bool(ferry[target] & 1)
+            limit = direct + budget_seconds
+            # Only hotspots that can be on the way, from here on.
+            near = np.union1d(self._within(access, limit, source, target), boarding.hotspot)
+            ends = access.ends().subset(near)
+            out_nodes = self._read_off(ends, dist, ferry, boarding.node)
+            back_dist, back_ferry = self._working_arrays()
+            return_dijkstra(self.rev_indptr, self.rev_indices, self.rev_weights,
+                            self.rev_edge_ferry, target, np.float32(limit), back_dist,
+                            back_ferry, dist)
+            back_nodes = self._read_off(ends, back_dist, back_ferry, boarding.node)
+        return direct, direct_by_ferry, near, out_nodes, back_nodes
+
+    def _both_ways_by_shortcuts(
+        self, source: int, target: int, budget_seconds: float, access: HotspotAccess,
+        boarding: _Boarding
+    ) -> tuple[float, bool, np.ndarray, _AtNodes, _AtNodes] | None:
+        """``_both_ways``, with the two searches side by side."""
+        by = access.by_shortcuts
+        assert by is not None
+        out, back = side_by_side(
+            lambda: by.roads.out.search(source, MAX_ROUTE_SECONDS, target, budget_seconds),
+            lambda: by.roads.back.search(target, MAX_ROUTE_SECONDS, source, budget_seconds))
+        direct = out.direct_seconds
+        if not np.isfinite(direct):
+            return None
+        near = np.union1d(self._within(access, direct + budget_seconds, source, target),
+                          boarding.hotspot)
+        side_by_side(
+            lambda: by.roads.out.work_out(out, by.wanted(by.out, near, by.boarding_out)),
+            lambda: by.roads.back.work_out(back, by.wanted(by.back, near, by.boarding_back)))
+        return (direct, out.direct_by_ferry, near,
+                self._read_off(by.out.subset(near), out.dist, out.ferry, by.boarding_out),
+                self._read_off(by.back.subset(near), back.dist, back.ferry, by.boarding_back))
+
+    def prepare(self, access: HotspotAccess) -> None:
+        """Get ready to search for these hotspots through the graph's shortcuts.
+        Without any, or with ones made from another build, searches use every road."""
+        if access.by_shortcuts is not None or not self.has_reverse:
+            return
+        if not shortcuts_usable(self.graph_dir, graph_stamp(self.meta, self.n_nodes,
+                                                            len(self.indices))):
+            logger.warning("No up-to-date shortcuts for %s: long searches will be slow "
+                           "(scripts/prepare_shortcuts.py)", self.graph_dir)
+            return
+        ends, boarding = access.ends(), self._boarding(access).node
+        targets = np.unique(np.concatenate([ends.u, ends.v, ends.land, ends.land_sink, boarding]))
+        roads = RoadShortcuts(self.graph_dir / SHORTCUTS, targets[targets >= 0])
+        out, back = (_Ends(side.at(ends.u), side.at(ends.v), side.at(ends.land),
+                           side.at(ends.land_sink)) for side in (roads.out, roads.back))
+        access.by_shortcuts = _ByShortcuts(roads, out, back, roads.out.at(boarding),
+                                           roads.back.at(boarding))
 
     def _boarding(self, access: HotspotAccess) -> _Boarding:
         """Road terminals for each passenger-ferry hotspot (cached on ``access``).
@@ -774,12 +882,12 @@ class DriveTimeGraph:
                 bounded_dijkstra(*graph, source, np.float32(limit), dist, ferry)
             else:
                 nearby_dijkstra(*graph, source, np.float32(limit), dist, ferry, *wanted)
-            out = self._read_off(access, dist, ferry)
+            out = self._read_off(access.ends(), dist, ferry)
             del dist, ferry
         return out
 
     @staticmethod
-    def _read_off(access: HotspotAccess, dist: np.ndarray, ferry: np.ndarray,
+    def _read_off(ends: _Ends, dist: np.ndarray, ferry: np.ndarray,
                   extra_nodes: np.ndarray | None = None) -> _AtNodes:
         """A finished search's values at each hotspot's access nodes, and its
         times at ``extra_nodes`` (time + 1, 0 = not reached)."""
@@ -790,10 +898,10 @@ class DriveTimeGraph:
             return out
 
         return _AtNodes(
-            du=at(access.u, dist), fu=at(access.u, ferry) & 1,
-            dv=at(access.v, dist), fv=at(access.v, ferry) & 1,
-            dl=at(access.land, dist), fl=at(access.land, ferry) & 1,
-            ds=at(access.land_sink, dist),
+            du=at(ends.u, dist), fu=at(ends.u, ferry) & 1,
+            dv=at(ends.v, dist), fv=at(ends.v, ferry) & 1,
+            dl=at(ends.land, dist), fl=at(ends.land, ferry) & 1,
+            ds=at(ends.land_sink, dist),
             extra=None if extra_nodes is None else np.asarray(dist[extra_nodes]),
         )
 
@@ -896,3 +1004,4 @@ def compile_kernels() -> None:
     for cells in (np.int32, np.int64):  # which one depends on the graph
         _snap_points(np.zeros(1), np.zeros(1), at, at, file([0, 1, 2], np.int32),
                      file([0, 3], cells), 0.0, 0.0, 0.01, 1, 1, 100.0, 1)
+    compile_shortcut_kernels()

@@ -52,6 +52,33 @@ and stops at the limit.
   a 2-hour search from Midtown Manhattan and ~46MB at 8 hours (the old whole-graph array
   was 252MB, held for the life of the process).
 
+### Shortcuts
+
+A long search over every road is slow: New York to Los Angeles reaches 50 of North America's
+63 million nodes. `scripts/prepare_shortcuts.py` works out shortcuts ahead of time (the idea of
+contraction hierarchies, as in OSRM), into `shortcuts/` inside the graph's folder:
+
+- Round by round, it takes out the nodes that matter least and links their neighbours directly
+  wherever the quickest way went through them, until about 1% are left: the *core*.
+- A search climbs from its start to the core (a few hundred nodes), searches the core, and works
+  out times at the nodes hotspots are on from the nodes above them. An along-route search does
+  this both ways at once. See `road_shortcuts.py`.
+- Times are the same as a search over every road, apart from rounding (within 0.14s of exact at
+  48 hours, where a plain search is up to 0.5s off).
+- `done.json` ties them to one build of the graph. Without shortcuts, or with ones from another
+  build, the app logs a warning and searches every road, as described below and above.
+- Drive times between stops near each other still search the roads themselves, so the graph's
+  other files are all still needed.
+
+`build_drive_graph.py` and `reweight_drive_graph.py` prepare them as their last step
+(`--no-shortcuts` leaves that out of a build). For a graph built before, run it on its own; no
+rebuild needed. North America takes about 4 minutes, 3GB of memory and 8GB of free disk, 3GB of it
+for the result:
+
+```bash
+uv run python scripts/prepare_shortcuts.py data/drivegraph
+```
+
 ### Along-route search
 
 Birding along a route (`/api/route-plan`) needs each hotspot's *detour*: t(origin -> hotspot)
