@@ -37,18 +37,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb as dk
+import numpy as np
+import pandas as pd
 
 import regions as regions_stage
 from hotspot_optimizer import window_count_columns
+from rolling_counts import rolling_counts
 
 log = logging.getLogger("ebird_pipeline")
 
 # Held while the staging database is open: regions run side by side in threads,
 # and DuckDB refuses to open one file twice in a process.
 STAGING_LOCK = threading.Lock()
-
-ROLLING_HALF_WINDOW = 3  # days either side of the target day: a 7-day window
-DAYS_IN_YEAR = 366  # DAYOFYEAR() ranges 1..366; the window wraps modulo this
 
 # Observation-level filters, applied while reading the raw EBD. Only complete
 # checklists, countable taxa, and non-zero counts are useful. Personal
@@ -303,7 +303,7 @@ def run_pipeline(region_code, input_path, combined_db_path,
         source = _source_sql(input_path)
         if where:
             source = f"SELECT * FROM ({source}) WHERE {where}"
-        build_region_tables(con, source, latest_year, members_sql, exclude_exotic)
+        build_region_tables(con, source, latest_year, members_sql, exclude_exotic, threads)
         stats = _insert_into_combined(con, combined_db_path, region_code)
     finally:
         con.close()
@@ -312,46 +312,17 @@ def run_pipeline(region_code, input_path, combined_db_path,
     return stats
 
 
-def sightings_sql(synthetic_members_sql: str | None = None,
-                  observations: str = "SELECT * FROM observations") -> str:
-    """Hotspot observations from `observations` (a query with the columns
-    build_region_tables reads), with personal-location rows folded into their
-    synthetic or real hotspot and the rest of them left out."""
-    return f"""
-    SELECT
-        o.common_name, o.country, o.state, o.state_code, o.county,
-        COALESCE(m.target_locality, o.locality) AS locality,
-        COALESCE(m.target_locality_id, o.locality_id) AS locality_id,
-        COALESCE(m.target_latitude, o.latitude) AS latitude,
-        COALESCE(m.target_longitude, o.longitude) AS longitude,
-        o.observation_date, o.checklist_id,
-        COALESCE(m.synthetic, false) AS synthetic
-    FROM ({observations}) o
-    LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
-        -- One equality, so DuckDB plans a hash join. A second condition here
-        -- (locality_type <> 'H' AND ...) made it a nested loop join over every
-        -- observation and member: most of each county's time in the Vermont run.
-        ON (CASE WHEN o.locality_type <> 'H' THEN o.locality_id END) = m.member_locality_id
-    WHERE o.locality_id IS NOT NULL
-        AND (o.locality_type = 'H' OR m.target_locality_id IS NOT NULL)
-    """
-
-
 def build_region_tables(con, source_sql: str, latest_year: int | None = None,
                         synthetic_members_sql: str | None = None,
-                        exclude_exotic: tuple[str, ...] | list[str] = ()) -> None:
-    """Build `hotspots`, `region_counts` and the region frequency tables in
-    `con` from an observation source."""
+                        exclude_exotic: tuple[str, ...] | list[str] = (),
+                        threads: int | None = None) -> None:
+    """Build `hotspots`, `region_counts` and `region_names` and the region frequency
+    tables in `con` from an observation source. threads is for the counting (default: one per core)."""
 
-    # Step 1: read the region's observations. Members of a group checklist
-    # (observers birding together, each with their own copy of the checklist)
-    # collapse into one checklist id so the outing counts once toward both n
-    # and k. Group ids are negated so they can't collide with sampling event ids.
-    # Only hotspot rows and the personal-location rows the synthetic hotspot
-    # stage folded into a hotspot are kept (a synthetic one, a cluster of
-    # personal locations, or a real one they joined); such rows take
-    # their target's id, name and position. Other personal locations are never
-    # copied: region names come from a narrow read of their own.
+    # Members of a group checklist (observers birding together, each with their
+    # own copy of the checklist) collapse into one checklist id so the outing
+    # counts once toward both n and k. Group ids are negated so they can't
+    # collide with sampling event ids.
     observations = f"""
     SELECT
         common_name, country, country_code, state, state_code, county, county_code,
@@ -361,171 +332,123 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
     FROM ({source_sql})
     WHERE observation_date IS NOT NULL {protocol_filter()} {exotic_filter(exclude_exotic)}
     """
-    # Sightings hold only numbers (species by an id of their own, until the end
-    # of step 4): copying the names onto every row took longer than reading them.
-    # Each hotspot's name and position come from a second, narrow read.
-    log.info("  Reading hotspot observations...")
-    kept = sightings_sql(synthetic_members_sql, observations)
+
+    # Step 1: one row per location, the only time names and positions are read.
+    log.info("  Reading locations...")
     con.execute(f"""--sql
-    CREATE OR REPLACE TABLE region_species AS
-    SELECT common_name, (ROW_NUMBER() OVER ())::USMALLINT AS species
-    FROM (SELECT DISTINCT common_name FROM ({observations}));
-    CREATE OR REPLACE TABLE sightings AS
-    SELECT s.locality_id, sp.species, s.observation_date, s.checklist_id
-    FROM ({kept}) s
-    JOIN region_species sp USING (common_name);
+    CREATE OR REPLACE TABLE region_locations AS
+    SELECT locality_id, locality_type, country_code, state_code, county_code,
+        ANY_VALUE(locality) AS locality, ANY_VALUE(country) AS country,
+        ANY_VALUE(state) AS state, ANY_VALUE(county) AS county,
+        SUM(latitude::DOUBLE) AS latitude_sum, SUM(longitude::DOUBLE) AS longitude_sum,
+        COUNT(latitude) AS positions
+    FROM ({observations})
+    GROUP BY locality_id, locality_type, country_code, state_code, county_code
+    """)
+    build_region_names(con, "SELECT * FROM region_locations")
+
+    # Step 2: the hotspots, numbered from 0, and which locations belong to each:
+    # its own, and the personal locations the synthetic hotspot stage folded into
+    # it (a synthetic one, a cluster of personal locations, or a real one they
+    # joined), which take its id, name and position. Other personal locations
+    # belong to none, and so go no further than this.
+    con.execute(f"""--sql
+    CREATE OR REPLACE TABLE hotspot_locations AS
+    SELECT l.*, m.target_locality, m.target_latitude, m.target_longitude,
+        COALESCE(m.target_locality_id, l.locality_id) AS hotspot_id,
+        COALESCE(m.synthetic, false) AS synthetic
+    FROM region_locations l
+    LEFT JOIN ({synthetic_members_sql or EMPTY_SYNTHETIC_MEMBERS_SQL}) m
+        ON (CASE WHEN l.locality_type <> 'H' THEN l.locality_id END) = m.member_locality_id
+    WHERE l.locality_id IS NOT NULL
+        AND (l.locality_type = 'H' OR m.target_locality_id IS NOT NULL);
+
     CREATE OR REPLACE TABLE hotspot_places AS
     SELECT
-        locality_id,
-        ANY_VALUE(locality) AS locality,
-        AVG(latitude)::FLOAT AS latitude,
-        AVG(longitude)::FLOAT AS longitude,
+        (ROW_NUMBER() OVER () - 1)::INTEGER AS hotspot,
+        hotspot_id AS locality_id,
+        ANY_VALUE(COALESCE(target_locality, locality)) AS locality,
+        (SUM(COALESCE(target_latitude * positions, latitude_sum)) / SUM(positions))::FLOAT
+            AS latitude,
+        (SUM(COALESCE(target_longitude * positions, longitude_sum)) / SUM(positions))::FLOAT
+            AS longitude,
         ANY_VALUE(country) AS country,
         ANY_VALUE(county) AS county,
         ANY_VALUE(state) AS state,
         ANY_VALUE(state_code) AS state_code,
         BOOL_OR(synthetic) AS synthetic
-    FROM ({kept})
-    GROUP BY locality_id
-    ;
-    """)
-    if latest_year is None:
-        row = con.execute("SELECT MAX(YEAR(observation_date)) FROM sightings").fetchone()
-        latest_year = row[0] if row and row[0] is not None else 0
+    FROM hotspot_locations
+    GROUP BY hotspot_id;
 
-    build_region_names(con, observations)
+    CREATE OR REPLACE TABLE location_hotspots AS
+    SELECT DISTINCT l.locality_id, l.locality_type = 'H' AS is_hotspot, p.hotspot
+    FROM hotspot_locations l JOIN hotspot_places p ON p.locality_id = l.hotspot_id;
+
+    CREATE OR REPLACE TABLE region_species AS
+    SELECT common_name, (ROW_NUMBER() OVER () - 1)::USMALLINT AS species
+    FROM (SELECT DISTINCT common_name FROM ({source_sql}));
+
+    DROP TABLE region_locations;
+    DROP TABLE hotspot_locations;
+    """)
+
+    # Step 3: the sightings at those, as numbers only.
+    log.info("  Reading hotspot observations...")
+    sightings = con.execute(f"""--sql
+    SELECT h.hotspot, sp.species, COALESCE(o.checklist_id, 0) AS checklist_id,
+        DAYOFYEAR(o.observation_date)::SMALLINT AS day,
+        YEAR(o.observation_date)::SMALLINT AS year
+    FROM ({observations}) o
+    JOIN region_species sp USING (common_name)
+    JOIN location_hotspots h ON h.locality_id = o.locality_id
+        AND h.is_hotspot = (o.locality_type = 'H')
+    """).fetchnumpy()
+    if latest_year is None:
+        latest_year = int(sightings["year"].max(initial=0))
+
     build_region_frequency_tables(con, observations, windows_sql(latest_year), latest_year)
 
-    # Step 2: drop one-off vagrants - species seen at a hotspot in 2 or fewer
-    # distinct years.
-    log.info("  Filtering vagrants...")
-    con.execute("""--sql
-    CREATE OR REPLACE TABLE sightings_filtered AS
-    SELECT s.*
-    FROM sightings s
-    SEMI JOIN (
-        SELECT locality_id, species
-        FROM sightings
-        GROUP BY locality_id, species
-        HAVING COUNT(DISTINCT YEAR(observation_date)) > 2
-    ) keep USING (locality_id, species)
-    ;
-    DROP TABLE sightings;
-    """)
-
-    # Step 3: hotspots lookup table, of those with a species left
-    log.info("  Building hotspots lookup table...")
-    con.execute("""--sql
-    CREATE OR REPLACE TABLE hotspots AS
-    WITH checklist_totals AS (
-        SELECT locality_id, COUNT(DISTINCT checklist_id) AS total_checklists
-        FROM sightings_filtered
-        GROUP BY locality_id
-    )
-    SELECT p.locality_id, p.locality, p.latitude, p.longitude, p.country, p.county,
-        p.state, p.state_code, c.total_checklists, p.synthetic
-    FROM hotspot_places p
-    JOIN checklist_totals c USING (locality_id)
-    ;
-    DROP TABLE hotspot_places;
-    """)
-
-    # Step 4: rolling 7-day detection counts, for all years and each recent
-    # window. Each checklist is reduced to one row per hotspot and day of year
-    # (and species) with the latest year it has there; a window counts it on
-    # that day when that year is in the window. That is exactly a distinct count
-    # per window, also for a group checklist whose copies carry different years
-    # on the same day of year (eBird group 10815074: June 24, 2018 and 2023),
-    # which counts once. Each daily count is then fanned out to the 7 target
-    # days whose window it falls in (wrapping across the year boundary) and
-    # summed - linear in the input, unlike a self-join on a day range. Output is
-    # limited to target days that had at least one checklist themselves (in that
-    # window). The vagrant filter above looks at all years, so a species doesn't
-    # vanish from a recent window just for being rarer there.
+    # Step 4: rolling 7-day detection counts (see rolling_counts.py), for all
+    # years and each recent window. One row per hotspot, day and species with a
+    # (k, n) pair per window.
     log.info("  Calculating rolling detection counts...")
-    windows = [(w, *window_count_columns(w), 0 if w == ALL_YEARS else latest_year - w + 1)
-               for w in (ALL_YEARS, *RECENT_WINDOWS)]
-
-    def by_window(prefix: str) -> str:
-        """Checklists counted in each window, as {prefix}{suffix} columns."""
-        return ", ".join(
-            f"COUNT(*) FILTER (last_year >= {first}) AS {prefix}{k[1:]}"
-            for _w, k, _n, first in windows)
-
-    def rolled(prefix: str) -> str:
-        return ", ".join(f"SUM({prefix}{k[1:]}) AS {prefix}{k[1:]}" for _w, k, _n, _f in windows)
-
-    # A window's pair is kept where it detected the species within the 7 days
-    # and had a checklist on the target day itself; elsewhere it is (0, 0).
-    # Every recent window's checklists are a subset of all years', so a row
-    # always has its all-years pair.
-    pairs = ",\n        ".join(
-        f"(CASE WHEN k.d{k[1:]} > 0 AND day.c{k[1:]} > 0 THEN k.d{k[1:]} ELSE 0 END)::UINTEGER "
-        f"AS {k}, "
-        f"(CASE WHEN k.d{k[1:]} > 0 AND day.c{k[1:]} > 0 THEN n.c{k[1:]} ELSE 0 END)::UINTEGER "
-        f"AS {n}"
-        for _w, k, n, _f in windows)
+    windows = (ALL_YEARS, *RECENT_WINDOWS)
+    counts, total_checklists = rolling_counts(
+        sightings["hotspot"], sightings["species"], sightings["day"], sightings["year"],
+        sightings["checklist_id"],
+        first_years=[0 if w == ALL_YEARS else latest_year - w + 1 for w in windows],
+        threads=threads or os.cpu_count() or 1)
+    del sightings
+    pairs = [c for w in windows for c in window_count_columns(w)]
+    con.register("_counts", pd.DataFrame(
+        counts, columns=["hotspot", "day_of_year", "species", *pairs], copy=False))
     con.execute(f"""--sql
     CREATE OR REPLACE TABLE region_counts AS
-    WITH checklist_days AS (
-        SELECT locality_id, DAYOFYEAR(observation_date) AS doy, checklist_id,
-            MAX(YEAR(observation_date)) AS last_year
-        FROM sightings_filtered
-        GROUP BY ALL
-    ),
-    detection_days AS (
-        SELECT locality_id, DAYOFYEAR(observation_date) AS doy, species, checklist_id,
-            MAX(YEAR(observation_date)) AS last_year
-        FROM sightings_filtered
-        GROUP BY ALL
-    ),
-    daily_checklists AS (
-        SELECT locality_id, doy, {by_window("c")}
-        FROM checklist_days
-        GROUP BY ALL
-    ),
-    daily_detections AS (
-        SELECT locality_id, doy, species, {by_window("d")}
-        FROM detection_days
-        GROUP BY ALL
-    ),
-    offsets AS (
-        SELECT range AS off
-        FROM range(-{ROLLING_HALF_WINDOW}, {ROLLING_HALF_WINDOW + 1})
-    ),
-    rolling_n AS (
-        SELECT c.locality_id,
-            ((c.doy - 1 + o.off + {DAYS_IN_YEAR}) % {DAYS_IN_YEAR}) + 1 AS doy,
-            {rolled("c")}
-        FROM daily_checklists c CROSS JOIN offsets o
-        GROUP BY ALL
-    ),
-    rolling_k AS (
-        SELECT d.locality_id,
-            ((d.doy - 1 + o.off + {DAYS_IN_YEAR}) % {DAYS_IN_YEAR}) + 1 AS doy,
-            d.species,
-            {rolled("d")}
-        FROM daily_detections d CROSS JOIN offsets o
-        -- Only days with a checklist get a row in the result, so rolling the
-        -- others is wasted work (it halved this step on dense pieces).
-        SEMI JOIN daily_checklists dc ON dc.locality_id = d.locality_id
-            AND dc.doy = ((d.doy - 1 + o.off + {DAYS_IN_YEAR}) % {DAYS_IN_YEAR}) + 1
-        GROUP BY ALL
-    )
-    -- One row per hotspot, day and species with a (k, n) pair per window.
-    SELECT
-        k.locality_id,
-        k.doy::USMALLINT AS day_of_year,
-        sp.common_name,
-        {pairs}
-    FROM rolling_k k
-    JOIN rolling_n n USING (locality_id, doy)
-    JOIN daily_checklists day USING (locality_id, doy)
+    SELECT p.locality_id, c.day_of_year::USMALLINT AS day_of_year, sp.common_name,
+        {", ".join(f"c.{pair}" for pair in pairs)}
+    FROM _counts c
+    JOIN hotspot_places p USING (hotspot)
     JOIN region_species sp USING (species)
+    """)
+    con.unregister("_counts")
+    del counts
+
+    # Step 5: hotspots lookup table, of those with a species left
+    con.register("_totals", pd.DataFrame({
+        "hotspot": np.arange(len(total_checklists)), "total_checklists": total_checklists}))
+    con.execute("""--sql
+    CREATE OR REPLACE TABLE hotspots AS
+    SELECT p.locality_id, p.locality, p.latitude, p.longitude, p.country, p.county,
+        p.state, p.state_code, t.total_checklists, p.synthetic
+    FROM hotspot_places p
+    JOIN _totals t USING (hotspot)
+    WHERE t.total_checklists > 0
     ;
-    DROP TABLE sightings_filtered;
+    DROP TABLE hotspot_places;
+    DROP TABLE location_hotspots;
     DROP TABLE region_species;
     """)
+    con.unregister("_totals")
 
 
 # Years present are kept as a bit mask: bit i is set when there's data in

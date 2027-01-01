@@ -42,6 +42,10 @@ Entries from before 1.0.0 are grouped by date only.
   Checklists shared with others don't count towards that half; `--no-solo-observer-share` counts them.
 - Busy homes (200 or more checklists, nearly all of them one observer's stationary counts) are left out of real and
   synthetic hotspots. `--home-checklists 0` turns that off.
+- The rolling seven-day counts are computed by compiled array code (`rolling_counts.py`) instead of SQL, and each
+  region's names and positions are read once, per location. A Vermont-sized region takes about 5 s instead of 12-17 s
+  and uses less memory. The first run after a change to that file compiles it, for about 10-20 s. Every table is
+  unchanged.
 - The pipeline processes a state or country over `--max-region-rows` in batches of counties read straight from the
   split, instead of writing it out again by county first. Vermont's pass went from about 40 s to 18 s, and its peak
   memory from 2.3 GB to 1.2 GB. A run that stops partway through such a region now resumes with its remaining counties.
