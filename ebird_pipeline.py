@@ -22,7 +22,9 @@ completed stage or region.
 
 import argparse
 import gzip
+import heapq
 import logging
+import math
 import os
 import re
 import shutil
@@ -30,7 +32,9 @@ import sys
 import tarfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -63,9 +67,9 @@ SYNTHETIC_DONE_MARKER = SYNTHETIC_DIR / "_SUCCESS"
 PIPELINE_LOG = DATA_DIR / "pipeline.log"
 
 DEFAULT_MEMORY_LIMIT = "2GB"
-# Regions with more (pre-filtered) observation rows than this are subdivided
-# by state, then county, so each DuckDB run stays comfortably within the
-# memory limit. Roughly matches the old 7 GB-of-raw-TSV threshold.
+# Regions with more (pre-filtered) observation rows than this are processed a
+# few counties at a time, so each DuckDB run stays comfortably within the memory
+# limit. Roughly matches the old 7 GB-of-raw-TSV threshold.
 DEFAULT_MAX_REGION_ROWS = 10_000_000
 # Small regions run this many at a time: DuckDB can't keep every core busy on one
 # county, so Vermont's took 11 s four at a time instead of 18 s in turn. They
@@ -90,7 +94,7 @@ LARGE_PARTITION_ROWS = 20_000_000
 # still gets the LARGE_PARTITION_ROWS path, and a small one listed is harmless.
 LARGE_COUNTRIES = ("US", "CA", "AU", "GB", "IN", "ES")
 # The world split writes each large country by state (country_code=US/
-# state_code=US-VT/), so processing it needs no second split by state. Its
+# state_code=US-VT/), so processing a state reads only its own rows. Its
 # first-pass rows go to this many partitions by hash(state), so the second pass
 # writes a handful of states at a time; 6 countries x 4 keeps the first pass
 # near the few dozen open partitions the bucket scheme allows.
@@ -521,8 +525,13 @@ def init_staging_db(db_path, release):
                 f"{db_path} holds partial results for {row[0]}, not {release}. "
                 "Delete it to start over."
             )
+        listed = {f for (f,) in con.execute("SELECT file FROM count_files").fetchall()}
     finally:
         con.close()
+    # Count files of a region that was cut off, or of a staging DB since deleted.
+    for file in fdp.staged_counts_dir(db_path).glob("*.parquet"):
+        if file.name not in listed:
+            file.unlink()
 
 
 def get_processed_regions(db_path):
@@ -537,7 +546,8 @@ def get_processed_regions(db_path):
         if "processed_regions" not in tables:
             return set()
         rows = con.execute("SELECT region_code FROM processed_regions").fetchall()
-        return {r[0] for r in rows}
+        # A batch of counties is recorded as "US-VT-001,US-VT-003".
+        return {code for (codes,) in rows for code in codes.split(",")}
     finally:
         con.close()
 
@@ -561,8 +571,8 @@ def record_success(db_path, region_code, stats):
 def process_region(region_code, data_path, memory_limit, options=None):
     """Run the frequency pipeline for one region. Returns stats or None.
 
-    options: extra run_pipeline arguments shared by every region (latest_year,
-    synthetic_members_path, exclude_exotic)."""
+    options: extra run_pipeline arguments (latest_year, synthetic_members_path,
+    exclude_exotic, and for part of a region, where)."""
     try:
         stats = fdp.run_pipeline(
             region_code=region_code,
@@ -584,8 +594,75 @@ def log_failure(region_code, reason):
         f.write(f"{region_code}\t{datetime.now().isoformat()}\t{reason}\n")
 
 
-# Subdivision order for regions too large to process in one go.
-SUBDIVISION_COLUMNS = ("state_code", "county_code")
+@dataclass(frozen=True)
+class Batch:
+    """Counties of a region too large to process in one go, done together."""
+    codes: tuple[str, ...]  # as recorded in processed_regions
+    column: str  # county_code, or state_code for rows without a county
+    values: tuple[str | None, ...]
+    rows: tuple[int, ...]  # of each
+
+    def where(self):
+        named = ", ".join(_sql_str(v) for v in self.values if v is not None)
+        any_of = ([f"{self.column} IN ({named})"] if named else []) + (
+            [f"NULLIF({self.column}, '') IS NULL"] if None in self.values else [])
+        return f"({' OR '.join(any_of)})" + (
+            "" if self.column == "county_code" else " AND NULLIF(county_code, '') IS NULL")
+
+    def halves(self):
+        mid = len(self.codes) // 2
+        return [Batch(self.codes[s], self.column, self.values[s], self.rows[s])
+                for s in (slice(mid), slice(mid, None))]
+
+
+def county_batches(con, path, region_code, max_rows, already_done=()):
+    """Group a region's counties into batches of at most max_rows rows (a bigger
+    county is one on its own), leaving out those in already_done. Rows without a
+    county are grouped by state instead, as "<state>-unknown".
+
+    Each batch reads the region's files and skips the other counties' rows.
+    Vermont took 18 s this way; writing it out by county first took 20 s before
+    any processing."""
+    rows = con.execute(f"""
+        SELECT NULLIF(county_code, '') AS county, NULLIF(state_code, '') AS state, COUNT(*)
+        FROM read_parquet('{path}/**/*.parquet') GROUP BY ALL ORDER BY 1, 2
+    """).fetchall()
+    counties: dict[str | None, tuple[str, int]] = {}
+    stateless: dict[str | None, tuple[str, int]] = {}
+    for county, state, n in rows:
+        if state in already_done:  # a whole state, by an older version
+            continue
+        if county:
+            counties[county] = (county, counties.get(county, (county, 0))[1] + n)
+        else:
+            stateless[state] = (f"{state or region_code}-unknown", n)
+    batches = []
+    for column, found in (("county_code", counties), ("state_code", stateless)):
+        left = sorted(((n, code, value) for value, (code, n) in found.items()
+                       if code not in already_done), key=lambda u: (-u[0], u[1]))
+        groups = [[u] for u in left if u[0] > max_rows]
+        left = left[len(groups):]
+        groups += _even_groups(left, max_rows)
+        batches += [Batch(tuple(code for _, code, _ in g), column,
+                          tuple(value for *_, value in g), tuple(n for n, *_ in g))
+                    for g in groups]
+    return batches
+
+
+def _even_groups(units, max_rows):
+    """(rows, ...) tuples, biggest first, in as few groups of at most max_rows rows
+    as putting each into the emptiest group allows."""
+    bins = math.ceil(sum(u[0] for u in units) / max_rows)
+    while True:
+        groups: list[list[tuple]] = [[] for _ in range(bins)]
+        heap = [(0, i) for i in range(bins)]
+        for unit in units:
+            size, i = heapq.heappop(heap)
+            groups[i].append(unit)
+            heapq.heappush(heap, (size + unit[0], i))
+        if all(size <= max_rows for size, _ in heap):
+            return groups
+        bins += 1
 
 
 class RegionFormatter(logging.Formatter):
@@ -623,9 +700,50 @@ def process_side_by_side(regions, memory_limit, parallel, options):
     return totals, [r for r, stats in zip(regions, results, strict=True) if not stats]
 
 
+def process_in_batches(region_code, path, memory_limit, max_rows, options, already_done,
+                       indent=""):
+    """Process a region too large to do in one go, a few counties at a time. A
+    batch that fails is tried again in halves, down to single counties.
+    Returns (stats, failed codes)."""
+    con = _duckdb_scratch(memory_limit)
+    try:
+        batches = county_batches(con, path, region_code, max_rows, already_done)
+    finally:
+        con.close()
+    totals = {"hotspots": 0, "wilson_rows": 0}
+    failed = []
+    queue = deque(batches)
+    done = 0
+    while queue:
+        batch = queue.popleft()
+        done += 1
+        label = batch.codes[0] if len(batch.codes) == 1 else f"{region_code} batch {done}"
+        log.info(f"{indent}[{done}/{done + len(queue)}] {label} ({len(batch.codes)} "
+                 f"{'county' if len(batch.codes) == 1 else 'counties'}, "
+                 f"{sum(batch.rows):,} rows): processing...")
+        start = time.time()
+        stats = process_region(label.replace(" ", "-"), path, memory_limit,
+                               {**(options or {}), "where": batch.where()})
+        elapsed = time.time() - start
+        if stats:
+            record_success(COMBINED_STAGING, ",".join(batch.codes), stats)
+            for k in totals:
+                totals[k] += stats[k]
+            log.info(f"{indent}  {label}: {stats['hotspots']} hotspots, "
+                     f"{stats['wilson_rows']:,} count rows ({elapsed:.0f}s)")
+        elif len(batch.codes) > 1:
+            log.warning(f"{indent}  {label} failed ({elapsed:.0f}s): trying it in halves")
+            queue.extendleft(reversed(batch.halves()))
+        else:
+            log_failure(label, "pipeline_failed")
+            failed.append(label)
+            log.error(f"{indent}  {label}: FAILED ({elapsed:.0f}s)")
+    return totals, failed
+
+
 def process_regions(regions, memory_limit, max_rows, depth=0, options=None,
                     parallel=DEFAULT_PARALLEL_REGIONS):
-    """Process [(code, partition_dir, rows)], subdividing oversized regions.
+    """Process [(code, partition_dir, rows)], oversized ones in parts.
 
     Small regions go first, several at a time; one that fails there is tried
     again on its own, with all the memory.
@@ -638,7 +756,13 @@ def process_regions(regions, memory_limit, max_rows, depth=0, options=None,
     failed = []
     indent = "  " * (depth + 1)
 
-    small = [r for r in regions if r[0] not in already_done and r[2] <= max_rows // parallel]
+    def started(code):
+        """Whether an earlier run did some of this region's states or counties: the
+        rest then has to be done in parts too, whatever max_rows is now."""
+        return any(d.startswith(f"{code}-") for d in already_done)
+
+    small = [r for r in regions if r[0] not in already_done and r[2] <= max_rows // parallel
+             and not started(r[0])]
     if parallel > 1 and len(small) > 1:
         log.info(f"{indent}{len(small)} small regions, {parallel} at a time...")
         totals, retry = process_side_by_side(small, memory_limit, parallel, options)
@@ -653,13 +777,13 @@ def process_regions(regions, memory_limit, max_rows, depth=0, options=None,
             continue
 
         start = time.time()
-        presplit = (depth < len(SUBDIVISION_COLUMNS) and Path(path).is_dir()
-                    and any(Path(path).glob(f"{SUBDIVISION_COLUMNS[depth]}=*")))
-        if rows > max_rows and presplit:
+        presplit = depth == 0 and any(Path(path).glob("state_code=*"))
+        in_parts = rows > max_rows or started(code)
+        if in_parts and presplit:
             # The world split already wrote this country by state: process its
-            # states (and split those further if needed) without rewriting it.
-            column = SUBDIVISION_COLUMNS[depth]
-            log.info(f"{prefix}: exceeds {max_rows:,} rows, already split by {column}")
+            # states, each from its own files.
+            column = "state_code"
+            log.info(f"{prefix}: processing it by state")
             con = duckdb.connect()
             try:
                 sub_regions = list_partitions(con, path, column, parent_code=code)
@@ -673,31 +797,18 @@ def process_regions(regions, memory_limit, max_rows, depth=0, options=None,
             totals["wilson_rows"] += sub_stats["wilson_rows"]
             failed.extend(sub_failed)
             continue
-        if rows > max_rows and depth < len(SUBDIVISION_COLUMNS):
-            column = SUBDIVISION_COLUMNS[depth]
-            log.info(f"{prefix}: exceeds {max_rows:,} rows, splitting by {column}...")
-            sub_dir = TEMP_DIR / f"{code}_by_{column}"
+        if in_parts:
+            log.info(f"{prefix}: processing it in batches of counties")
             try:
-                con = _duckdb_scratch(memory_limit)
-                try:
-                    source = f"SELECT * FROM read_parquet('{path}/*.parquet')"
-                    # Parquet input, so finding the large values is a cheap scan
-                    partition_to_parquet(
-                        con, source, column, sub_dir,
-                        own_partitions=large_values(con, source, column),
-                    )
-                    sub_regions = list_partitions(con, sub_dir, column, parent_code=code)
-                finally:
-                    con.close()
+                sub_stats, sub_failed = process_in_batches(
+                    code, path, memory_limit, max_rows, options, already_done, indent + "  ")
             except Exception as e:
-                log.error(f"{indent}Failed to split {code}: {e}")
-                log_failure(code, f"split_by_{column}_failed")
+                log.error(f"{indent}Failed to list the counties of {code}: {e}")
+                log_failure(code, "listing_counties_failed")
                 failed.append(code)
                 continue
-            shutil.rmtree(path, ignore_errors=True)
-            sub_stats, sub_failed = process_regions(sub_regions, memory_limit, max_rows,
-                                                    depth + 1, options, parallel)
-            shutil.rmtree(sub_dir, ignore_errors=True)
+            if not sub_failed:
+                shutil.rmtree(path, ignore_errors=True)
             totals["hotspots"] += sub_stats["hotspots"]
             totals["wilson_rows"] += sub_stats["wilson_rows"]
             failed.extend(sub_failed)
@@ -797,7 +908,7 @@ def swap_databases(live_dir=None):
     log.info(f"  {COMBINED_NEW} -> {live}")
     # Staging is only needed to re-run finalize; once swapped, drop it so the
     # next release starts clean.
-    COMBINED_STAGING.unlink(missing_ok=True)
+    fdp.remove_staging(COMBINED_STAGING)
     log.info("Swap complete. Restart the Docker container to pick up the new DB.")
     log.info(f"Once verified, delete {old} to reclaim disk space.")
 

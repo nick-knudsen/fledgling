@@ -416,16 +416,6 @@ def name_is_agreed(top_observers: int, total_observers: int, config: SyntheticCo
             and top_observers >= config.name_min_share * total_observers)
 
 
-def agreed_name(names: Iterable[str | None], observers: Iterable[Iterable[int]],
-                total_observers: int, config: SyntheticConfig) -> str | None:
-    """The typed name enough of a cluster's observers agree on, or None.
-
-    names[i] is the name of a member location and observers[i] its observers.
-    """
-    name, top = name_votes(names, observers)
-    return name if name is not None and name_is_agreed(top, total_observers, config) else None
-
-
 def naming_summary(clusters: pd.DataFrame, config: SyntheticConfig) -> dict[str, pd.DataFrame]:
     """How the clusters that become synthetic hotspots get their names: from
     the typed names of their personal locations, or from the geocoder
@@ -475,6 +465,8 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
         return_inverse=True)
     counted = "observer_solo_checklists" if config.solo_observer_share else "observer_checklists"
     each = np.concatenate([np.asarray(n, dtype=np.int64) for n in members[counted]])
+    top_name, top_name_observers = name_votes(members["locality"], members["observers"])
+    agreed = top_name is not None and name_is_agreed(top_name_observers, len(observers), config)
     first = members.iloc[0]
     return {
         "locality_id": -int(members["locality_id"].min()),
@@ -490,12 +482,11 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
         # The most by one observer that count towards max_observer_share.
         "top_observer_checklists": int(np.bincount(who, weights=each).max(initial=0)),
         "radius_km": float(np.quantile(dist, 0.9)),
-        "typed_name": agreed_name(members["locality"], members["observers"], len(observers),
-                                  config),
+        "typed_name": top_name if agreed else None,
         # The best candidate even when it falls short of the rule, so the EDA
         # can show how many clusters a looser rule would name.
-        **dict(zip(("top_name", "top_name_observers"),
-                   name_votes(members["locality"], members["observers"]), strict=True)),
+        "top_name": top_name,
+        "top_name_observers": top_name_observers,
     }
 
 
@@ -689,6 +680,39 @@ def _process_tile(args: tuple[pd.DataFrame, pd.DataFrame, SyntheticConfig]
     return joined, clusters
 
 
+_LIST_COLUMNS = ("observers", "observer_checklists", "observer_solo_checklists")
+
+
+def _pack(job: tuple[pd.DataFrame, pd.DataFrame, SyntheticConfig]) -> tuple:
+    """_process_tile's arguments with each list column as one array and where to
+    cut it. Pickled as an array per location, they took as long to hand to the
+    workers as some tiles to cluster, all of it in this one process."""
+    locations, hotspots, config = job
+    lists = {c: (np.concatenate(locations[c].to_list()),
+                 np.cumsum([len(x) for x in locations[c]])[:-1]) for c in _LIST_COLUMNS}
+    return locations.drop(columns=list(_LIST_COLUMNS)), lists, hotspots, config
+
+
+def _process_packed_tile(packed: tuple) -> tuple[pd.DataFrame, list[tuple[dict, np.ndarray]]]:
+    locations, lists, hotspots, config = packed
+    return _process_tile((
+        locations.assign(**{c: pd.Series(np.split(values, cuts), index=locations.index,
+                                         dtype=object)
+                            for c, (values, cuts) in lists.items()}), hotspots, config))
+
+
+def _process_tiles(jobs: list[tuple[pd.DataFrame, pd.DataFrame, SyntheticConfig]],
+                   pool: ProcessPoolExecutor | None
+                   ) -> list[tuple[pd.DataFrame, list[tuple[dict, np.ndarray]]]]:
+    """_process_tile for each job, in order. The biggest start first, so none is
+    left running alone at the end."""
+    if pool is None:
+        return [_process_tile(job) for job in jobs]
+    running = {i: pool.submit(_process_packed_tile, _pack(jobs[i]))
+               for i in sorted(range(len(jobs)), key=lambda i: -len(jobs[i][0]))}
+    return [running[i].result() for i in range(len(jobs))]
+
+
 # ---------------------------------------------------------------------------
 # Naming fallback
 # ---------------------------------------------------------------------------
@@ -839,8 +863,7 @@ def cluster_tiles(con, config: SyntheticConfig, hotspots: pd.DataFrame,
         jobs = [(g, tile_hotspots.get(tile, hotspots.iloc[:0]), config)
                 for tile, g in df.groupby("tile", sort=False)]
         member_ids, joined = [], []
-        results = pool.map(_process_tile, jobs) if pool else map(_process_tile, jobs)
-        for tile_joined, tile_clusters in results:
+        for tile_joined, tile_clusters in _process_tiles(jobs, pool):
             if len(tile_joined):
                 joined.append(tile_joined)
             for summary, ids in tile_clusters:
