@@ -18,7 +18,7 @@ ROUTES += ["ATL-SAV", "MIA-EYW", "TPA-MCO", "DEN-SLC", "PHX-TUS", "TUS-SVC", "AB
 DONE = OUT / "curves"; DONE.mkdir(exist_ok=True)
 def between_for(route, d):  # reads times only at this route's hotspots
     if route not in BETWEEN:
-        graph, ids, access = api._get_hotspot_positions(api.driving_region(*P[route.split("-")[0]])); near = np.flatnonzero(np.isin(ids, d["ids"]))
+        graph, ids, access = api._get_hotspot_positions(api.driving_region(*P[route.split("-")[0]])); near = np.flatnonzero(np.isin(ids, np.concatenate([load(route, w)["ids"] for w in DATES])))
         BETWEEN[route] = (api.DriveBetweenHotspots(graph, ids[near], access.subset(near)), {})
     return BETWEEN[route]
 SHARED = 0.525
