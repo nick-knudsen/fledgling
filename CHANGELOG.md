@@ -16,6 +16,7 @@ Entries from before 1.0.0 are grouped by date only.
   shows, and leave out unofficial hotspots.
 
 ### Changed
+- The Confidence setting is now in Advanced Settings.
 - Only complete checklists of the Traveling, Stationary, pelagic and nocturnal flight call protocols count, in every
   table and in synthetic hotspot clustering. Complete Incidental, Historical, Area and project-protocol checklists are
   dropped.
