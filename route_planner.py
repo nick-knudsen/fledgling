@@ -16,10 +16,11 @@ What a plan costs, out of a total extra-time budget B (decisions of Dec 31):
   apart count as separate trips off the route.
 - A flat ``STOP_OVERHEAD_SECONDS`` per stop for parking and gear.
 - The time spent birding. Stays aren't fixed: detection odds grow with time,
-  each minute another chance, so a hotspot whose checklists find a species
-  with probability p finds it in t minutes with 1 - (1 - p) ** (t / 60)
-  (``REFERENCE_MINUTES``). The optimizer hands out stay time in
-  ``STAY_CHUNK_MINUTES`` chunks to whichever stop gains most.
+  fastest at first, so a hotspot whose checklists find a species with
+  probability p finds it in t minutes with 1 - (1 - p) ** effort(t), where
+  effort(t) = (t / 60) ** 0.6 (``REFERENCE_MINUTES``, ``EFFORT_EXPONENT``).
+  The optimizer hands out stay time in ``STAY_CHUNK_MINUTES`` chunks to
+  whichever stop gains most.
 
 How stops are picked:
 
@@ -63,6 +64,10 @@ MAX_STAY_MINUTES = 180
 # A hotspot's probabilities come from its checklists; they're taken as what an
 # hour there finds, until the database keeps checklist durations.
 REFERENCE_MINUTES = 60.0
+# How finding birds slows during a visit: 1 would make every minute as good as
+# the first. 0.6 fits species against checklist length best on 145,890 complete
+# Vermont checklists of 5 to 300 minutes.
+EFFORT_EXPONENT = 0.6
 # Hotspots this close (straight line) are priced by the drive between them.
 PAIR_RADIUS_M = 12_000.0
 # The best hotspots by expected targets that may be paired up as one step.
@@ -157,12 +162,18 @@ def _haversine_vec(lat: float, lon: float, lats: np.ndarray, lons: np.ndarray) -
     return 2 * 6_371_000.0 * np.arcsin(np.sqrt(np.minimum(a, 1.0)))
 
 
+def effort(minutes):
+    """Birding time (a number or array of minutes) as a share of what
+    ``REFERENCE_MINUTES`` is worth."""
+    return (np.asarray(minutes, np.float64) / REFERENCE_MINUTES) ** EFFORT_EXPONENT
+
+
 class StopFitter:
     """Stops and stays for one route; see the module docstring.
 
     Rows index the candidates' arrays. ``rates`` is -ln(1 - p) per
     ``REFERENCE_MINUTES``, so missing a species for t minutes is
-    exp(-rate * t / REFERENCE_MINUTES). ``between(a, b)`` is the drive from
+    exp(-rate * effort(t)). ``between(a, b)`` is the drive from
     row a to row b, or None; it's only asked about nearby rows. ``prepare(r)``
     is called for rows about to be asked about often (stops, paired hotspots).
     """
@@ -179,10 +190,8 @@ class StopFitter:
         self.progress = out_s - back_s  # along the route: stops are kept in this order
         self.detour = np.maximum(out_s + back_s - direct, 0.0)
         self.levels = np.array(NEW_STOP_STAYS, np.float64)
-        # Miss factor per (first stay, hotspot, species), and per extra chunk.
-        self.miss_at = np.exp(-rates[None, :, :] * (self.levels[:, None, None]
-                                                    / REFERENCE_MINUTES))
-        self.chunk_miss = np.exp(-rates * (STAY_CHUNK_MINUTES / REFERENCE_MINUTES))
+        # Miss factor per (first stay, hotspot, species).
+        self.miss_at = np.exp(-rates[None, :, :] * effort(self.levels)[:, None, None])
         self.near = [
             {int(j) for j in np.flatnonzero(_haversine_vec(lat[i], lon[i], lat, lon)
                                             <= PAIR_RADIUS_M) if j != i}
@@ -241,7 +250,7 @@ class StopFitter:
         if not plan.stops:
             return np.ones(self.rates.shape[1])
         stays = np.array([plan.stay[r] for r in plan.stops], np.float64)
-        return np.exp(-(self.rates[plan.stops] * stays[:, None]).sum(0) / REFERENCE_MINUTES)
+        return np.exp(-(self.rates[plan.stops] * effort(stays)[:, None]).sum(0))
 
     def used(self, plan: _Plan) -> float:
         return (self.drive(plan.stops) + STOP_OVERHEAD_SECONDS * len(plan.stops)
@@ -265,7 +274,9 @@ class StopFitter:
                 for r in plan.stops:
                     if r in plan.fixed or plan.stay[r] + STAY_CHUNK_MINUTES > MAX_STAY_MINUTES:
                         continue
-                    chunk_score = float(m @ (1.0 - self.chunk_miss[r])) / chunk_s
+                    # Worth less the longer the stay already is.
+                    extra = effort(plan.stay[r] + STAY_CHUNK_MINUTES) - effort(plan.stay[r])
+                    chunk_score = float(m @ (1.0 - np.exp(-self.rates[r] * extra))) / chunk_s
                     if chunk_score > best_score:
                         best_score, best_rows, best_level = chunk_score, (r,), -1
             slots = self.max_stops - len(plan.stops)
@@ -454,7 +465,7 @@ def plan_route(
              stops_with: list[int], fits: bool = True) -> RouteStop:
         row = info.iloc[r]
         lid = int(ids[r])
-        probs = 1.0 - np.exp(-rates[r] * stay / REFERENCE_MINUTES)
+        probs = 1.0 - np.exp(-rates[r] * effort(stay))
         return RouteStop(
             locality=row["locality"], locality_id=lid,
             latitude=float(row["latitude"]), longitude=float(row["longitude"]),

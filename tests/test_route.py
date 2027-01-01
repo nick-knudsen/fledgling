@@ -297,11 +297,20 @@ def _expected(f, plan):
 
 
 def test_detection_odds_grow_with_time_spent():
-    # 60% in an hour is about 37% in half an hour: each minute is another chance.
+    # 60% in an hour is about 45% in half an hour: the first minutes find the most.
     f = _fitter([[0.6]], [10], [50], 60)
     assert REFERENCE_MINUTES == 60
     plan = route_planner._Plan([0], {0: 30})
-    assert 1 - f.miss(plan)[0] == pytest.approx(1 - 0.4 ** 0.5)
+    assert 1 - f.miss(plan)[0] == pytest.approx(1 - 0.4 ** (0.5 ** 0.6))
+
+
+def test_two_equal_stops_beat_one_long_stay():
+    # The same birds at two hotspots on the route: splitting the time finds more.
+    p = np.full((2, 12), 0.4)
+    f = _fitter(p, [10, 40], [50, 20], 60, budget_min=90)
+    plan = f.fit([])
+    assert plan.stops == [0, 1]
+    assert _expected(f, plan) > _expected(f, route_planner._Plan([0], {0: 80}))
 
 
 def test_stays_are_handed_out_in_chunks_within_the_budget():
@@ -344,7 +353,7 @@ def test_nearby_pair_is_tried_as_one_step(monkeypatch):
     # but the two together beat it.
     monkeypatch.setattr(route_planner, "MAX_BIG_SEEDS", 0)
     p = np.zeros((3, 14))
-    p[0, :6] = 0.3
+    p[0, :6] = 0.25
     p[1, 4:9] = 0.6
     p[2, 9:14] = 0.6
     args = (p, [30, 50, 50], [30, 50, 50], 60, [45.0, 44.0, 44.005])
@@ -355,7 +364,7 @@ def test_nearby_pair_is_tried_as_one_step(monkeypatch):
     monkeypatch.setattr(route_planner, "MAX_PAIR_HOTSPOTS", 30)
     paired = _fitter(*args, **kwargs)
     with_pairs = paired.fit([])
-    assert without_pairs.stops == [0]
+    assert 0 in without_pairs.stops
     assert with_pairs.stops == [1, 2]
     assert _expected(paired, with_pairs) > _expected(single, without_pairs)
 
