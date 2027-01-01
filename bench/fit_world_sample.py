@@ -8,6 +8,8 @@ import csv, json, sys, time
 from multiprocessing import Pool
 from pathlib import Path
 import duckdb, numpy as np
+SOUTH = ("Australia", "New Zealand and Pacific", "Southern Africa", "Southern South America")  # seasons turned round
+TROPICS = ("Brazil and Guianas", "Caribbean", "Central America", "East Africa", "Northern Andes", "Southeast Asia", "West and Central Africa", "Elsewhere")  # one season
 BS = np.round(np.arange(.05, 2.0, .1), 2); MIN_K = 3
 
 def cell_ll(job):
@@ -81,7 +83,7 @@ def main():
         for c, sp, ll, k in pool.imap(cell_ll, jobs(path, names), chunksize=8): C.append(np.full(len(sp), c)); S.append(sp); LL.append(ll); K.append(k)
     # the generator runs in this process, so its list of cells is here
     cells = jobs.cells; C, S, LL, K = np.concatenate(C), np.concatenate(S), np.concatenate(LL), np.concatenate(K)
-    region = np.array([c[0] for c in cells])[C]; loc = np.array([c[2] for c in cells])[C]; season = np.array([c[3] for c in cells])[C]; rnd = np.array([c[4] == "random" for c in cells])[C]
+    region = np.array([c[0] for c in cells])[C]; loc = np.array([c[2] for c in cells])[C]; season = np.array(["tropics" if c[0] in TROPICS else ("winter", "spring", "summer", "autumn")[(c[3] + 2 * (c[0] in SOUTH)) % 4] for c in cells])[C]; rnd = np.array([c[4] == "random" for c in cells])[C]
     fam = np.array([x.get("familyComName", "?") for x in tax])[S]; order = np.array([x.get("order", "?") for x in tax])[S]
     print(f"{len(cells)} hotspot-seasons, {len(S)} hotspot-species, {len(set(S))} species, {K.sum()} detections, {time.time()-t0:.0f}s", flush=True)
     R = rnd
@@ -91,20 +93,24 @@ def main():
         rows = sorted(est.items(), key=lambda x: x[1][0])
         for g, (b, s, n) in rows: print(f"  {str(g)[:44]:44} {b:.2f} +-{s:.2f} {n:5d}")
         return sd
-    show("BY REGION", levels(LL[R], loc[R], region[R])); show("BY SEASON (0 = Dec-Feb)", levels(LL[R], loc[R], season[R])); show("BY ORDER", levels(LL, loc, order))
+    show("BY REGION", levels(LL[R], loc[R], region[R])); show("BY LOCAL SEASON", levels(LL[R], loc[R], season[R])); show("BY ORDER", levels(LL, loc, order))
     F = levels(LL, loc, fam); sdF = show("BY FAMILY (b, se, hotspots)", F); Fp = pull(F, b0, sdF)
     # Does place change a family's curve? Same family, two halves of the world's regions, and by season.
     def agree(mask, label):
         a, b = levels(LL[mask], loc[mask], fam[mask]), levels(LL[~mask], loc[~mask], fam[~mask]); g = [x for x in a if x in b and a[x][1] < .08 and b[x][1] < .08]
         if len(g) > 4: print(f"  {label}: families correlate {np.corrcoef([a[x][0] for x in g], [b[x][0] for x in g])[0,1]:.2f}, typical gap {np.median([abs(a[x][0]-b[x][0]) for x in g]):.2f} (n {len(g)})")
     print("\nDO FAMILIES AGREE ACROSS PLACES AND SEASONS"); regs = sorted(set(region)); america = np.array([r.startswith(("US", "Alaska", "Canada", "Mexico", "Caribbean", "Central Am", "Northern Andes", "Brazil", "Southern South")) for r in region])
-    agree(america, "Americas against the rest"); agree(np.isin(region, regs[::2]), "every other region"); agree(loc % 2 == 0, "two random halves of hotspots"); agree(np.isin(season, (0, 1)), "Dec-May against Jun-Nov")
+    agree(america, "Americas against the rest"); agree(np.isin(region, regs[::2]), "every other region"); agree(loc % 2 == 0, "two random halves of hotspots"); 
+    for a, b in (("winter", "summer"), ("winter", "spring"), ("spring", "autumn"), ("spring", "summer")):
+        for what, lab in (("families", fam), ("species", S)):
+            x, y = (levels(LL[season == q], loc[season == q], lab[season == q]) for q in (a, b)); g = [i for i in x if i in y and x[i][1] < .1 and y[i][1] < .1]
+            if len(g) > 4: print(f"  {a} against {b}: {what} correlate {np.corrcoef([x[i][0] for i in g], [y[i][0] for i in g])[0,1]:.2f}, typical gap {np.median([abs(x[i][0]-y[i][0]) for i in g]):.2f}, {b} higher by {np.mean([y[i][0]-x[i][0] for i in g]):+.2f} (n {len(g)})")
     Sp = levels(LL, loc, S); fam_of = {s: f for s, f in zip(S, fam)}
     dev = [(b - Fp[fam_of[s]], e, n) for s, (b, e, n) in Sp.items() if np.isfinite(e)]; sdS = spread(dev)[0]; Spp = pull(Sp, {s: Fp[fam_of[s]] for s in Sp}, sdS)
     sdall = spread(Sp.values())[0]; print(f"\nSPECIES: {len(Sp)}; real spread between all species {sdall:.3f}, within families {sdS:.3f}; so family explains about {100 * max(0, 1 - sdS**2 / sdall**2):.0f}% of it")
-    nest = lambda a, b: np.char.add(a.astype(str), np.char.add("|", b.astype(str))); SR, FR, FS = nest(S, region), nest(fam, region), nest(fam, season)
+    nest = lambda a, b: np.char.add(a.astype(str), np.char.add("|", b.astype(str))); SR, FR, FS = nest(S, region), nest(fam, region), nest(fam, season); SS, SRS = nest(S, season), nest(SR, season)
     print("\nHOW MANY STAND ON THEIR OWN (+-0.10 or better; +-0.05 or better; of all with any usable data)")
-    for label, lab, mask in (("families", fam, slice(None)), ("species", S, slice(None)), ("family and region pairs", FR, slice(None)), ("species and region pairs", SR, slice(None))):
+    for label, lab, mask in (("families", fam, slice(None)), ("species", S, slice(None)), ("family and region pairs", FR, slice(None)), ("species and region pairs", SR, slice(None)), ("species and season pairs", SS, slice(None)), ("species, region and season", SRS, slice(None))):
         e = np.array([x[1] for x in levels(LL[mask], loc[mask], lab[mask]).values()]); print(f"  {label:26} {np.sum(e <= .1):6d} {np.sum(e <= .05):6d} {len(e):6d}")
     # Hotspots held out in fifths: which set of curves predicts new hotspots best?
     u, inv = np.unique(loc, return_inverse=True); fold = np.random.default_rng(0).permutation(len(u))[inv] % 5; gain = {}
@@ -118,17 +124,24 @@ def main():
         shift = rb - m
         def pairs(lab, parent_of, fallback):
             """Curves for pairs such as species|region, each pulled toward parent_of(first, second)."""
-            e = levels(LL[tr], loc[tr], lab[tr]); par = {x: parent_of(*x.split("|")) for x in e}; d = spread([(b - par[s], q, n) for s, (b, q, n) in e.items()])[0]
-            return fill(get(pull(e, par, d), lab[te]), fallback), d
+            e = levels(LL[tr], loc[tr], lab[tr]); par = {x: parent_of(*x.rsplit("|", 1)) for x in e}; d = spread([(b - par[s], q, n) for s, (b, q, n) in e.items()])[0]; c = pull(e, par, d)
+            return fill(get(c, lab[te]), fallback), d, c
         rs = dict(zip(region[te], shift)); sps = pull(e, par, d)
-        fsb, d1 = pairs(FS, lambda f, _: ff[f], fb); frb, d2 = pairs(FR, lambda f, g: ff[f] + rs.get(g, 0), fb + shift); srb, d3 = pairs(SR, lambda s, g: sps[int(s)] + rs.get(g, 0), spb + shift)
-        if k == 0: print(f"\nreal spread left: species within family {d:.3f}, family by season {d1:.3f}, family by region {d2:.3f}, species by region {d3:.3f}")
+        ses = dict(zip(season[te], sb - m)); fsb, d1, _ = pairs(FS, lambda f, q: ff[f] + ses.get(q, 0), fb + sb - m); frb, d2, _ = pairs(FR, lambda f, g: ff[f] + rs.get(g, 0), fb + shift); srb, d3, src = pairs(SR, lambda s, g: sps[int(s)] + rs.get(g, 0), spb + shift)
+        ssb, d4, ssc = pairs(SS, lambda s, q: sps[int(s)] + ses.get(q, 0), spb + sb - m)
+        seasonal = lambda s, q: ssc[f"{s}|{q}"] - sps[int(s)]  # how this species' curve moves in this season, worldwide
+        srsb, d5, _ = pairs(SRS, lambda x, q: src[x] + seasonal(x.split("|")[0], q), srb + ssb - spb)
+        if k == 0: print(f"\nreal spread left: species within family {d:.3f}, family by season {d1:.3f}, family by region {d2:.3f}, species by region {d3:.3f}, species by season {d4:.3f}, species by region and season {d5:.3f}")
         one = np.full(te.sum(), m)
-        for name, b in {"1.0, every minute alike": one * 0 + 1, "0.6 (PR 24)": one * 0 + .6, "one shared": one, "by season": sb, "by region": rb, "by order": ob, "by family": fb, "family + region shift": fb + shift, "family by season": fsb, "family by region": frb, "by species": spb, "species + region shift": spb + shift, "species by region": srb}.items():
+        for name, b in {"1.0, every minute alike": one * 0 + 1, "0.6 (PR 24)": one * 0 + .6, "one shared": one, "by season": sb, "by region": rb, "by order": ob, "by family": fb, "family + region shift": fb + shift, "family by season": fsb, "family by region": frb, "by species": spb, "species + region shift": spb + shift, "species by region": srb, "species + season shift": spb + sb - m, "species by season": ssb, "species by region + season": srb + ssb - spb, "species by region by season": srsb}.items():
             g = gain.setdefault(name, np.zeros(len(u))); np.add.at(g, inv[te], at(LL[te], b))
     base = gain["one shared"]; used = base != 0; best = gain["1.0, every minute alike"]
     print(f"\nPREDICTING HELD-OUT HOTSPOTS: log likelihood against one shared curve, +-se over {used.sum()} hotspots; share of hotspots improved")
-    for name, g in gain.items(): d = (g - base)[used]; print(f"  {name:26} {d.sum():+10.0f} +-{d.std() * np.sqrt(len(d)):.0f}   {np.mean(d > 0):.0%}")
+    temperate = np.zeros(len(u), bool); temperate[inv[season != "tropics"]] = True
+    for a, b in (("by season", "one shared"), ("family by season", "by family"), ("species by season", "by species"), ("species by region + season", "species by region"), ("species by region by season", "species by region"), ("species by region by season", "species by region + season"), ("species by region", "by species"), ("by species", "by family")):
+        d = (gain[a] - gain[b])[used]; dt = (gain[a] - gain[b])[used & temperate]; print(f"  {a} over {b}: {d.sum():+.0f} +-{d.std() * np.sqrt(len(d)):.0f}; outside the tropics {dt.sum():+.0f} +-{dt.std() * np.sqrt(len(dt)):.0f}")
+    print()
+    for name, g in gain.items(): d = (g - base)[used]; print(f"  {name:28} {d.sum():+10.0f} +-{d.std() * np.sqrt(len(d)):.0f}   {np.mean(d > 0):.0%}")
     with open(out / "family_curves.csv", "w", newline="", encoding="utf-8") as f: w = csv.writer(f); w.writerow(["family", "b", "se", "hotspots", "pulled_b"]); w.writerows([g, round(b, 3), round(s, 3), n, round(Fp[g], 3)] for g, (b, s, n) in sorted(F.items()))
     with open(out / "species_curves.csv", "w", newline="", encoding="utf-8") as f: w = csv.writer(f); w.writerow(["species", "family", "b", "se", "hotspots", "pulled_b"]); w.writerows([names[g], fam_of[g], round(b, 3), round(s, 3), n, round(Spp[g], 3)] for g, (b, s, n) in Sp.items())
     print(f"\n{time.time()-t0:.0f}s")
