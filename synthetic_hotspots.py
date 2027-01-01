@@ -446,8 +446,9 @@ def naming_summary(clusters: pd.DataFrame, config: SyntheticConfig) -> dict[str,
     """How the clusters that become synthetic hotspots get their names: from
     the typed names of their personal locations, or from the geocoder
     (Nominatim) because those don't agree. Also how a stricter rule, such as
-    also asking for a share of the cluster's observers, would change the split, and examples of each. Needs the top_name and
-    top_name_observers columns; calls no geocoder."""
+    also asking for a share of the cluster's observers, would change
+    the split, and examples of each. Needs the top_name and top_name_observers
+    columns; calls no geocoder."""
     kept = clusters[clusters["action"] == "keep"] if "action" in clusters else clusters
     top = kept["top_name_observers"].fillna(0).astype(int)
     total = kept["n_observers"].astype(int)
