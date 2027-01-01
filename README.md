@@ -119,6 +119,14 @@ Serving schema (`combined.duckdb`):
 | `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
 | `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name and parent, from the eBird data and `subnational1.csv` |
 | `major_regions`, `major_region_members` | regions above countries (Lower 48, ABA Area, ABA Continental, AOU Area, the continents, Eurasia, Middle East, Western Palearctic) and the countries or states in each, from `region_data/major_regions.csv` |
+| `region_checklists` | `(region_code, window_years, week, n)`: complete checklists per eBird bar chart week (1-48) |
+| `region_detections` | `(region_code, window_years, common_name, week, k)`: checklists reporting the species |
+| `region_years` | `(region_code, window_years, year_mask, years_with_data)`: distinct years with any checklist |
+| `region_species_years` | `(region_code, window_years, common_name, year_mask, years_present)`: distinct years the species was reported, for a vagrant cutoff |
+
+The region tables count every complete checklist in the region, personal locations included,
+as eBird's bar charts do; the hotspot tables count hotspot checklists only. Birdbrain will read them
+through a Fledgling API endpoint (planned once this lands), not through files.
 
 ### Drive-time graph (driving-time filtering)
 
