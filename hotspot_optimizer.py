@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from statistics import NormalDist
@@ -81,6 +82,12 @@ MAX_HOTSPOTS: Final = 5000
 MAX_HOTSPOTS_EXPANDED: Final = 20000
 
 
+# The database groups detections by hotspot and species for this many hotspots
+# times days at once. All of them together for a cross-country route and a month
+# of dates took over 2 GB.
+HOTSPOT_DAYS_PER_QUERY: Final = 200_000
+
+
 @dataclass
 class Candidates:
     hotspot_info: pd.DataFrame
@@ -118,6 +125,52 @@ def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
     return days
 
 
+class _BestHotspots:
+    """Detection rows of the hotspots with the highest solo expected gain (the
+    sum of their species' probabilities, not the most checklists), from rows
+    that arrive a few hotspots at a time."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.num_qualifying = 0
+        self.best_excluded_gain: float | None = None
+        self._parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        self._kept = 0
+
+    def add(self, hotspots: np.ndarray, species: np.ndarray, probs: np.ndarray) -> None:
+        """Rows for hotspots that come after all the earlier ones."""
+        if not len(hotspots):
+            return
+        count = len(np.flatnonzero(np.bincount(hotspots - hotspots.min())))
+        self.num_qualifying += count
+        self._kept += count
+        self._parts.append((hotspots.astype(np.int32), species.astype(np.int32), probs))
+        if self._kept > 2 * self.limit:  # not every time: it goes over all the rows
+            self._trim()
+
+    def rows(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self._trim()
+        return self._parts[0]
+
+    def _trim(self) -> None:
+        none = (np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0))
+        hotspots, species, probs = (np.concatenate(x) for x in
+                                    zip(none, *self._parts, strict=True))
+        if self._kept > self.limit:
+            first = int(hotspots.min())
+            gain = np.bincount(hotspots - first, probs)
+            # Highest first, then in order of hotspot_idx. Every row's chance is over 0.
+            ranked = np.argsort(-gain, kind="stable")[:self._kept]
+            left_out = float(gain[ranked[self.limit]])
+            self.best_excluded_gain = max(left_out, self.best_excluded_gain or 0.0)
+            keep = np.zeros(len(gain), bool)
+            keep[ranked[:self.limit]] = True
+            rows = keep[hotspots - first]
+            hotspots, species, probs = hotspots[rows], species[rows], probs[rows]
+            self._kept = self.limit
+        self._parts = [(hotspots, species, probs)]
+
+
 def load_candidates(
     con: duckdb.DuckDBPyConnection,
     days_of_year: list[int],
@@ -125,7 +178,7 @@ def load_candidates(
     state_counties: list[tuple[str, str]] | None = None,
     states: list[str] | None = None,
     countries: list[str] | None = None,
-    locality_ids: list[int] | None = None,
+    locality_ids: Sequence[int] | np.ndarray | None = None,
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
@@ -149,15 +202,16 @@ def load_candidates(
         # Always include the last day so the range endpoints are represented
         if days_of_year[-1] not in sampled_days:
             sampled_days.append(days_of_year[-1])
-        day_list = ", ".join(str(d) for d in sampled_days)
-    else:
-        day_list = ", ".join(str(d) for d in days_of_year)
+        days_of_year = sampled_days
+    day_list = ", ".join(str(d) for d in days_of_year)
 
     geo_filter = "1=1"
     params: list = []
-    if locality_ids:
-        geo_filter = "h.locality_id IN (SELECT unnest(?::BIGINT[]))"
-        params.append([int(i) for i in locality_ids])
+    views = {}
+    if locality_ids is not None and len(locality_ids):
+        geo_filter = "h.locality_id IN (SELECT locality_id FROM locality_ids_view)"
+        views["locality_ids_view"] = pd.DataFrame(
+            {"locality_id": np.asarray(locality_ids, np.int64)})
     elif state_counties:
         pairs = " OR ".join("(h.state = ? AND h.county = ?)" for _ in state_counties)
         geo_filter = f"({pairs})"
@@ -179,8 +233,17 @@ def load_candidates(
         geo_filter += f" AND h.locality_id NOT IN ({exclude_placeholders})"
         params.extend(exclude_locality_ids)
 
+    for name, view in views.items():
+        con.register(name, view)
+    region = np.asarray(con.execute(
+        f"SELECT h.hotspot_idx FROM hotspots h WHERE {geo_filter} ORDER BY 1", params,
+    ).fetchnumpy()["hotspot_idx"], np.int64)
+    for name in views:
+        con.unregister(name)
+
     # Species are stored as integer ids (see taxa table); filters translate
     # names to ids up front so the big scan never touches strings.
+    params = []
     if target_species:
         species_placeholders = ", ".join("?" for _ in target_species)
         species_filter = (
@@ -202,67 +265,46 @@ def load_candidates(
 
     # Species first: only (hotspot, species) pairs with a detection of a
     # wanted species in the window are kept, so the limit below never spends a
-    # slot on a hotspot that can't add anything. When more than max_hotspots
-    # hotspots qualify, keep the ones with the highest solo expected gain (the
-    # sum of their wanted-species probabilities), not the most checklists.
+    # slot on a hotspot that can't add anything.
     #
     # hotspot_idx is assigned in geographic order and detection_counts is
-    # sorted by (day_of_year, hotspot_idx), so a regional filter covers a
-    # narrow hotspot_idx range and the scan skips most row groups.
+    # sorted by (day_of_year, hotspot_idx), so each part covers a narrow
+    # hotspot_idx range and the scan skips most row groups.
     #
     # Only numbers come back here: names repeated on every row are slow to
     # turn into Python strings, so they're looked up once each below.
     query = f"""
-    WITH region_hotspots AS (
-        SELECT h.hotspot_idx FROM hotspots h WHERE {geo_filter}
-    ),
-    filtered_freq AS MATERIALIZED (
-        SELECT
-            r.hotspot_idx,
-            r.species_idx,
-            MAX(GREATEST({detection_prob}, 0)) AS detection_prob
-        FROM detection_counts r
-        WHERE r.day_of_year IN ({day_list})
-          AND {species_filter}
-          AND r.hotspot_idx IN (SELECT hotspot_idx FROM region_hotspots)
-        GROUP BY r.hotspot_idx, r.species_idx
-        HAVING MAX(GREATEST({detection_prob}, 0)) > 0
-    ),
-    ranked AS MATERIALIZED (
-        SELECT
-            hotspot_idx,
-            SUM(detection_prob) AS solo_gain,
-            ROW_NUMBER() OVER (ORDER BY SUM(detection_prob) DESC, hotspot_idx) AS solo_rank
-        FROM filtered_freq
-        GROUP BY hotspot_idx
-    )
     SELECT
-        f.hotspot_idx,
-        f.species_idx,
-        f.detection_prob,
-        (SELECT COUNT(*) FROM ranked) AS num_qualifying,
-        (SELECT MAX(solo_gain) FROM ranked WHERE solo_rank > {int(max_hotspots)})
-            AS best_excluded_gain
-    FROM filtered_freq f
-    JOIN ranked USING (hotspot_idx)
-    WHERE ranked.solo_rank <= {int(max_hotspots)}
+        r.hotspot_idx,
+        r.species_idx,
+        MAX(GREATEST({detection_prob}, 0)) AS detection_prob
+    FROM detection_counts r
+    WHERE r.day_of_year IN ({day_list})
+      AND {species_filter}
+      AND r.hotspot_idx BETWEEN ? AND ?
+      AND r.hotspot_idx IN (SELECT hotspot_idx FROM region_part_view)
+    GROUP BY r.hotspot_idx, r.species_idx
+    HAVING MAX(GREATEST({detection_prob}, 0)) > 0
     """
-
-    got: dict[str, Any] = con.execute(query, params).fetchnumpy()
+    part_size = max(1, HOTSPOT_DAYS_PER_QUERY // len(days_of_year))
+    best = _BestHotspots(max_hotspots)
+    for start in range(0, len(region), part_size):
+        part = region[start:start + part_size]
+        con.register("region_part_view", pd.DataFrame({"hotspot_idx": part}))
+        got: dict[str, Any] = con.execute(
+            query, [*params, int(part[0]), int(part[-1])]).fetchnumpy()
+        con.unregister("region_part_view")
+        best.add(*(np.asarray(got[k]) for k in ("hotspot_idx", "species_idx", "detection_prob")))
 
     if not target_species and life_list_names:
         con.unregister("life_list_view")
 
-    if not len(got["hotspot_idx"]):
+    got_hotspots, got_species, got_probs = best.rows()
+    if not len(got_hotspots):
         empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state"]
         empty_info = pd.DataFrame(columns=empty_columns)
         return Candidates(empty_info, np.empty((0, 0)), [], 0, None)
 
-    num_qualifying = int(got["num_qualifying"][0])
-    best_excluded = np.ma.filled(got["best_excluded_gain"][:1].astype(np.float64), np.nan)[0]
-    best_excluded_gain = None if np.isnan(best_excluded) else float(best_excluded)
-
-    got_hotspots, got_species = np.asarray(got["hotspot_idx"]), np.asarray(got["species_idx"])
     hotspot_idx = np.flatnonzero(np.bincount(got_hotspots))
     species_idx = np.flatnonzero(np.bincount(got_species))
     hotspot_info = con.execute(
@@ -282,9 +324,10 @@ def load_candidates(
     col_of = np.zeros(int(species_idx[-1]) + 1, np.int64)
     col_of[[i for _, i in species]] = np.arange(len(species))
     prob_matrix = np.zeros((len(hotspot_idx), len(species)), dtype=np.float64)
-    prob_matrix[row_of[got_hotspots], col_of[got_species]] = got["detection_prob"]
+    prob_matrix[row_of[got_hotspots], col_of[got_species]] = got_probs
 
-    return Candidates(hotspot_info, prob_matrix, species_list, num_qualifying, best_excluded_gain)
+    return Candidates(hotspot_info, prob_matrix, species_list, best.num_qualifying,
+                      best.best_excluded_gain)
 
 
 def load_probability_matrix(
@@ -347,7 +390,7 @@ def optimize_hotspots(
     state_counties: list[tuple[str, str]] | None = None,
     states: list[str] | None = None,
     countries: list[str] | None = None,
-    locality_ids: list[int] | None = None,
+    locality_ids: Sequence[int] | np.ndarray | None = None,
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,

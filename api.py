@@ -8,7 +8,7 @@ import os
 import re
 import threading
 import tomllib
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -451,7 +451,7 @@ def drive_time_filter_hotspots(
     center_lat: float,
     center_lon: float,
     max_minutes: int,
-) -> dict[int, DriveInfo]:
+) -> Mapping[int, DriveInfo]:
     """Hotspots within ``max_minutes`` drive of the center, by locality_id.
 
     One time-bounded Dijkstra search over the precomputed road graph (see
@@ -467,22 +467,36 @@ def drive_time_filter_hotspots(
     if reach is None:
         return {}
     found = np.flatnonzero(np.isfinite(reach.seconds))
-    return dict(zip(ids[found].tolist(), _drive_infos(reach.seconds, reach, found), strict=True))
+    return ByHotspot({i: int(row) for i, row in zip(ids[found].tolist(), found, strict=True)},
+                     lambda row: _drive_info(reach.seconds, reach, row))
 
 
-def _drive_infos(seconds: np.ndarray, reach: Reach | RouteReach,
-                 rows: np.ndarray) -> Iterator[DriveInfo]:
-    """How each of these hotspots is reached, ``seconds`` from the start."""
-    for s, m, ferry, landing in zip(seconds[rows].tolist(), reach.off_road_m[rows].tolist(),
-                                    reach.by_ferry[rows].tolist(),
-                                    reach.via_landing[rows].tolist(), strict=True):
-        km = m / 1000
-        yield DriveInfo(
-            minutes=max(1, round(s / 60)),
-            off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
-            by_ferry=ferry,
-            from_landing=landing,
-        )
+class ByHotspot[T](Mapping[int, T]):
+    """What a search found per locality_id, worked out from its arrays only for
+    the hotspots asked about: a long search reaches over 100,000."""
+
+    def __init__(self, index: dict[int, int], make: Callable[[int], T]):
+        self.index, self.make = index, make  # locality_id -> row, row -> value
+
+    def __getitem__(self, locality_id: int) -> T:
+        return self.make(self.index[locality_id])
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.index)
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+
+def _drive_info(seconds: np.ndarray, reach: Reach | RouteReach, row: int) -> DriveInfo:
+    """How a hotspot is reached, ``seconds`` from the start."""
+    km = float(reach.off_road_m[row]) / 1000
+    return DriveInfo(
+        minutes=max(1, round(float(seconds[row]) / 60)),
+        off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
+        by_ferry=bool(reach.by_ferry[row]),
+        from_landing=bool(reach.via_landing[row]),
+    )
 
 
 def _drive_fields(info: DriveInfo | None) -> dict:
@@ -501,7 +515,7 @@ def run_optimization(req: OptimizeRequest):
     the search parameters. No user data is stored on the server.
     """
     locality_ids = None
-    drive_info: dict[int, DriveInfo] = {}
+    drive_info: Mapping[int, DriveInfo] = {}
     if (
         req.center_lat is not None
         and req.center_lon is not None
@@ -522,8 +536,8 @@ def run_optimization(req: OptimizeRequest):
                 status_code=503,
                 detail="Driving-time search is temporarily unavailable.",
             ) from None
-        locality_ids = list(drive_info)
-        if not locality_ids:
+        locality_ids = np.fromiter(drive_info, np.int64, len(drive_info))
+        if not len(locality_ids):
             return {
                 "total_expected_lifers": 0,
                 "num_candidate_hotspots": 0,
@@ -640,7 +654,7 @@ PAIR_SEARCH_SECONDS = 25 * 60.0
 class RouteDetours:
     direct_seconds: float
     # locality_id -> (drive times, how it's reached)
-    hotspots: dict[int, tuple[RouteCandidate, DriveInfo]]
+    hotspots: Mapping[int, tuple[RouteCandidate, DriveInfo]]
     direct_by_ferry: bool = False
     # (from, to) locality_id -> (seconds, by ferry) for nearby hotspots, or None
     drive_between: "DriveBetweenHotspots | None" = None
@@ -659,9 +673,9 @@ class DriveBetweenHotspots:
     about the same hotspots, which shares the times found so far.
     """
 
-    def __init__(self, graph: DriveTimeGraph, ids: np.ndarray, access: HotspotAccess):
+    def __init__(self, graph: DriveTimeGraph, index: dict[int, int], access: HotspotAccess):
         self.graph, self.access = graph, access
-        self.index = {int(i): k for k, i in enumerate(ids)}
+        self.index = index  # locality_id -> row of access
         self._nearby: dict[int, list[int]] = {}
         # Hotspot -> the others' (seconds, by ferry), out from it and back to it.
         self._out: dict[int, dict[int, tuple[float, bool]]] = {}
@@ -716,10 +730,10 @@ class RouteMemory:
     process's memory: never on disk, in the database or in the logs. Each
     route is deleted ``seconds`` after its search, whether or not another
     request comes in. The oldest go sooner if there are more than
-    ``max_hotspots`` in all (roughly 1 KB each).
+    ``max_hotspots`` in all (roughly 0.3 KB each).
     """
 
-    def __init__(self, seconds: float = 300, max_hotspots: int = 100_000):
+    def __init__(self, seconds: float = 300, max_hotspots: int = 300_000):
         self.seconds, self.max_hotspots = seconds, max_hotspots
         self._lock = threading.Lock()
         self._routes: dict[tuple, tuple[RouteDetours, threading.Timer]] = {}
@@ -779,19 +793,40 @@ def route_detour_hotspots(
     if reach is None:
         return None
     near = np.flatnonzero(np.isfinite(reach.detour_seconds))
-    out = {}
-    for lid, there, back, info in zip(
-        ids[near].tolist(), reach.from_origin_seconds[near].tolist(),
-        reach.to_destination_seconds[near].tolist(),
-        _drive_infos(reach.from_origin_seconds, reach, near), strict=True,
-    ):
+    reach = reach.subset(near)
+
+    def values(row: int) -> tuple[RouteCandidate, DriveInfo]:
+        info = _drive_info(reach.from_origin_seconds, reach, row)
         # A stop's own ferry flag is for a ferry the direct drive doesn't
         # already cross (that one gets the trip's ferry note).
-        out[lid] = (RouteCandidate(there, back, info.by_ferry and not reach.direct_by_ferry), info)
-    found = RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
-                         DriveBetweenHotspots(graph, ids[near], access.subset(near)))
+        return RouteCandidate(float(reach.from_origin_seconds[row]),
+                              float(reach.to_destination_seconds[row]),
+                              info.by_ferry and not reach.direct_by_ferry), info
+
+    index = {i: row for row, i in enumerate(ids[near].tolist())}
+    found = RouteDetours(reach.direct_seconds, ByHotspot(index, values), reach.direct_by_ferry,
+                         DriveBetweenHotspots(graph, index, access.subset(near)))
     _route_memory.put(key, found)
     return found
+
+
+class _Candidates(Mapping[int, RouteCandidate]):
+    """A route's hotspots for the planner, without the ones left out."""
+
+    def __init__(self, hotspots: Mapping[int, tuple[RouteCandidate, DriveInfo]],
+                 excluded: set[int]):
+        self.hotspots, self.excluded = hotspots, excluded
+
+    def __getitem__(self, locality_id: int) -> RouteCandidate:
+        if locality_id in self.excluded:
+            raise KeyError(locality_id)
+        return self.hotspots[locality_id][0]
+
+    def __iter__(self) -> Iterator[int]:
+        return (i for i in self.hotspots if i not in self.excluded)
+
+    def __len__(self) -> int:
+        return len(self.hotspots) - sum(i in self.hotspots for i in self.excluded)
 
 
 def _species_fields(species) -> list[dict]:
@@ -857,7 +892,7 @@ def run_route_plan(req: RoutePlanRequest):
 
     pinned = {p.locality_id: p.stay_minutes for p in req.pinned_stops}
     excluded = set(req.exclude_locality_ids) - set(pinned)
-    candidates = {lid: c for lid, (c, _) in found.hotspots.items() if lid not in excluded}
+    candidates = _Candidates(found.hotspots, excluded)
     result = None
     if candidates:
         con = get_cursor()

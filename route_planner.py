@@ -38,7 +38,7 @@ How stops are picked:
 kept, at the stay they set if they set one; stops they removed are left out.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from itertools import combinations
@@ -393,7 +393,7 @@ def plan_route(
     life_list_names: list[str],
     start_date: date,
     end_date: date,
-    candidates: dict[int, RouteCandidate],
+    candidates: Mapping[int, RouteCandidate],
     direct_seconds: float,
     budget_seconds: float,
     max_stops: int,
@@ -414,8 +414,9 @@ def plan_route(
     """
     pinned = pinned or {}
     days_of_year = date_range_to_days_of_year(start_date, end_date)
+    candidate_ids = np.fromiter(candidates, np.int64, len(candidates))
     hotspot_info, prob_matrix, species_list = load_probability_matrix(
-        db, days_of_year, life_list_names, locality_ids=list(candidates),
+        db, days_of_year, life_list_names, locality_ids=candidate_ids,
         target_species=target_species, confidence=confidence,
     )
     if prob_matrix.size == 0:
@@ -423,8 +424,9 @@ def plan_route(
                          ferry_on_route=direct_by_ferry)
 
     all_ids = hotspot_info["locality_id"].to_numpy(dtype=np.int64)
-    out_all = np.array([candidates[int(i)].from_origin_seconds for i in all_ids])
-    back_all = np.array([candidates[int(i)].to_destination_seconds for i in all_ids])
+    drives = [candidates[i] for i in all_ids.tolist()]
+    out_all = np.array([d.from_origin_seconds for d in drives])
+    back_all = np.array([d.to_destination_seconds for d in drives])
     rows = _keep_candidates(prob_matrix, np.maximum(out_all + back_all - direct_seconds, 0.0),
                             {r for r, i in enumerate(all_ids) if int(i) in pinned})
     info = hotspot_info.iloc[rows].reset_index(drop=True)

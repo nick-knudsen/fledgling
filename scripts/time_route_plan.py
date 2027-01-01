@@ -44,6 +44,7 @@ def main() -> None:
     t = time.perf_counter()
     access = graph.hotspot_positions(ids, np.array([r[1] for r in rows]),
                                      np.array([r[2] for r in rows]))
+    graph.prepare(access)
     print(f"hotspot positions ({len(ids):,}, once per process): {time.perf_counter() - t:.2f}s")
 
     for run in (1, 2):
@@ -57,10 +58,11 @@ def main() -> None:
         candidates = {int(ids[i]): RouteCandidate(float(reach.from_origin_seconds[i]),
                                                   float(reach.to_destination_seconds[i]),
                                                   bool(reach.by_ferry[i])) for i in ok}
+        index = {int(i): row for row, i in enumerate(ids)}
         t2 = time.perf_counter()
         plan = plan_route(con, [], args.date, args.date, candidates, reach.direct_seconds,
                           args.minutes * 60, args.max_stops,
-                          drive_between=DriveBetweenHotspots(graph, ids, access),
+                          drive_between=DriveBetweenHotspots(graph, index, access),
                           direct_by_ferry=reach.direct_by_ferry)
         t3 = time.perf_counter()
         print(f"run {run}: direct drive {reach.direct_seconds / 3600:.2f}h, "

@@ -118,6 +118,11 @@ class RouteReach:
     to_destination_seconds: np.ndarray = field(default_factory=lambda: np.zeros(0))
     direct_by_ferry: bool = False  # the direct drive itself crosses a ferry
 
+    def subset(self, rows: np.ndarray) -> "RouteReach":
+        values = {f.name: getattr(self, f.name) for f in fields(self)}
+        return RouteReach(**{k: v[rows] if isinstance(v, np.ndarray) else v
+                             for k, v in values.items()})
+
 
 @dataclass
 class _Boarding:

@@ -289,7 +289,13 @@ def test_optimize_hotspots_no_data_returns_empty_result(sample_db_path):
 # busiest hotspots before looking at species, would have kept it first.
 
 
-def test_candidate_limit_skips_hotspots_without_target_species(sample_con):
+@pytest.fixture(params=["one query", "one per hotspot"])
+def queries(request, monkeypatch):
+    if request.param != "one query":
+        monkeypatch.setattr(hotspot_optimizer, "HOTSPOT_DAYS_PER_QUERY", 1)
+
+
+def test_candidate_limit_skips_hotspots_without_target_species(sample_con, queries):
     # Only B and C have Cedar Waxwing; A must not take the one slot.
     cands = load_candidates(
         sample_con, [100], [], target_species=["Cedar Waxwing"], max_hotspots=1
@@ -299,7 +305,7 @@ def test_candidate_limit_skips_hotspots_without_target_species(sample_con):
     assert cands.best_excluded_gain == pytest.approx(expected_prob(3, "Cedar Waxwing"))
 
 
-def test_candidate_limit_ranks_by_solo_gain_not_checklists(sample_con):
+def test_candidate_limit_ranks_by_solo_gain_not_checklists(sample_con, queries):
     # With American Robin seen, B (Cedar Waxwing 8/10) beats A (Blue Jay 5/10)
     # and C (Blue Jay 6/10 + Cedar Waxwing 2/10), despite fewer checklists.
     cands = load_candidates(sample_con, [100], ["American Robin"], max_hotspots=1)
@@ -310,7 +316,7 @@ def test_candidate_limit_ranks_by_solo_gain_not_checklists(sample_con):
     )
 
 
-def test_candidate_limit_not_hit_reports_nothing_excluded(sample_con):
+def test_candidate_limit_not_hit_reports_nothing_excluded(sample_con, queries):
     cands = load_candidates(sample_con, [100], [], max_hotspots=10)
     assert cands.num_qualifying == 3
     assert cands.best_excluded_gain is None
