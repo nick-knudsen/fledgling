@@ -72,10 +72,11 @@ DEFAULT_MEMORY_LIMIT = "2GB"
 # limit. Roughly matches the old 7 GB-of-raw-TSV threshold.
 DEFAULT_MAX_REGION_ROWS = 10_000_000
 # Small regions run this many at a time: DuckDB can't keep every core busy on one
-# county, so Vermont's took 11 s four at a time instead of 18 s in turn. They
+# county, so Vermont's took 11 s four at a time instead of 18 s in turn, and eight
+# small regions on 3 cores 4.4 s two at a time instead of 6.5 s. They
 # share --memory and the cores, so only regions with at most this fraction of
 # --max-region-rows qualify.
-DEFAULT_PARALLEL_REGIONS = max(1, min(4, (os.cpu_count() or 2) // 2))
+DEFAULT_PARALLEL_REGIONS = max(1, min(4, ((os.cpu_count() or 2) + 1) // 2))
 # Partitioned writes go through this many hash buckets first (see
 # partition_to_parquet): DuckDB buffers per open partition per thread, and
 # that memory isn't all under memory_limit, so ~250 countries at once ran a
@@ -526,7 +527,7 @@ def split_world_file(world_file, memory_limit):
     con = _duckdb_scratch(memory_limit)
     try:
         partition_to_parquet(
-            con, fdp.open_ebd(world_file), "country_code", SPLIT_DIR,
+            con, fdp.open_ebd(con, world_file), "country_code", SPLIT_DIR,
             resume=True, own_partitions=LARGE_COUNTRIES, own_by="state_code",
         )
         SPLIT_DONE_MARKER.touch()

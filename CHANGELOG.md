@@ -55,8 +55,9 @@ Entries from before 1.0.0 are grouped by date only.
   copying about 200 GB and nearly halves the disk space needed. The tar is no longer deleted automatically; the log
   says when it can be. Without isal it is extracted as before.
 - The world split reads the `.gz` through `world_reader.py`, which unpacks it with isal (new in the `pipeline`
-  dependency group) and drops unused columns before DuckDB parses them. It takes about a quarter less time, and a
-  damaged or cut-off file stops the split. Without isal it reads as before.
+  dependency group), finds the columns it needs, and hands them to DuckDB in memory. It takes about a third less time,
+  and a damaged or cut-off file stops the split. Without isal it reads as before.
+- Computers with 3 cores, like the VPS, process two small regions at a time.
 - The rolling seven-day counts are computed by compiled array code (`rolling_counts.py`) instead of SQL, and each
   region's names and positions are read once, per location. A Vermont-sized region takes about 5 s instead of 12-17 s
   and uses less memory. The first run after a change to that file compiles it, for about 10-20 s. Every table is
