@@ -1,0 +1,590 @@
+From 86216202ad16820691c49c8aebc15112da51f1af Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 23:07:17 +0000
+Subject: [PATCH] Load detection chances in parts, and look up only the
+ hotspots a plan uses
+
+A cross-country route and 30 days of dates took over 2 GB, more than the
+server has free: the database grouped every hotspot's rows at once.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CgHo9dC953txie7PCzKBWn
+---
+ CHANGELOG.md                    |   2 +
+ api.py                          | 107 ++++++++++++++--------
+ drive_time.py                   |   5 ++
+ hotspot_optimizer.py            | 153 ++++++++++++++++++++------------
+ route_planner.py                |  12 +--
+ scripts/time_route_plan.py      |   4 +-
+ tests/test_hotspot_optimizer.py |  12 ++-
+ 7 files changed, 195 insertions(+), 100 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 2f54aba..7175a06 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -48,6 +48,8 @@ Entries from before 1.0.0 are grouped by date only.
+ - Driving-time and along-route searches go through shortcuts worked out ahead of time (`road_shortcuts.py`), so a
+   cross-country search no longer covers every road on the way. `scripts/prepare_shortcuts.py` adds them to an existing
+   graph, and graph builds run it at the end. Without them, searches work as before, only slower.
++- Searches over many hotspots and dates load their detection chances in parts, so a cross-country route and a month of
++  dates no longer takes over 2 GB of memory.
+ - Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
+   reports its ferries. Older graphs still load and report none on the way back until rebuilt.
+ 
+diff --git a/api.py b/api.py
+index 7b38504..b530876 100644
+--- a/api.py
++++ b/api.py
+@@ -8,7 +8,7 @@ import os
+ import re
+ import threading
+ import tomllib
+-from collections.abc import AsyncIterator, Iterator
++from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass, replace
+@@ -451,7 +451,7 @@ def drive_time_filter_hotspots(
+     center_lat: float,
+     center_lon: float,
+     max_minutes: int,
+-) -> dict[int, DriveInfo]:
++) -> Mapping[int, DriveInfo]:
+     """Hotspots within ``max_minutes`` drive of the center, by locality_id.
+ 
+     One time-bounded Dijkstra search over the precomputed road graph (see
+@@ -467,22 +467,36 @@ def drive_time_filter_hotspots(
+     if reach is None:
+         return {}
+     found = np.flatnonzero(np.isfinite(reach.seconds))
+-    return dict(zip(ids[found].tolist(), _drive_infos(reach.seconds, reach, found), strict=True))
+-
+-
+-def _drive_infos(seconds: np.ndarray, reach: Reach | RouteReach,
+-                 rows: np.ndarray) -> Iterator[DriveInfo]:
+-    """How each of these hotspots is reached, ``seconds`` from the start."""
+-    for s, m, ferry, landing in zip(seconds[rows].tolist(), reach.off_road_m[rows].tolist(),
+-                                    reach.by_ferry[rows].tolist(),
+-                                    reach.via_landing[rows].tolist(), strict=True):
+-        km = m / 1000
+-        yield DriveInfo(
+-            minutes=max(1, round(s / 60)),
+-            off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
+-            by_ferry=ferry,
+-            from_landing=landing,
+-        )
++    return ByHotspot({i: int(row) for i, row in zip(ids[found].tolist(), found, strict=True)},
++                     lambda row: _drive_info(reach.seconds, reach, row))
++
++
++class ByHotspot[T](Mapping[int, T]):
++    """What a search found per locality_id, worked out from its arrays only for
++    the hotspots asked about: a long search reaches over 100,000."""
++
++    def __init__(self, index: dict[int, int], make: Callable[[int], T]):
++        self.index, self.make = index, make  # locality_id -> row, row -> value
++
++    def __getitem__(self, locality_id: int) -> T:
++        return self.make(self.index[locality_id])
++
++    def __iter__(self) -> Iterator[int]:
++        return iter(self.index)
++
++    def __len__(self) -> int:
++        return len(self.index)
++
++
++def _drive_info(seconds: np.ndarray, reach: Reach | RouteReach, row: int) -> DriveInfo:
++    """How a hotspot is reached, ``seconds`` from the start."""
++    km = float(reach.off_road_m[row]) / 1000
++    return DriveInfo(
++        minutes=max(1, round(float(seconds[row]) / 60)),
++        off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
++        by_ferry=bool(reach.by_ferry[row]),
++        from_landing=bool(reach.via_landing[row]),
++    )
+ 
+ 
+ def _drive_fields(info: DriveInfo | None) -> dict:
+@@ -501,7 +515,7 @@ def run_optimization(req: OptimizeRequest):
+     the search parameters. No user data is stored on the server.
+     """
+     locality_ids = None
+-    drive_info: dict[int, DriveInfo] = {}
++    drive_info: Mapping[int, DriveInfo] = {}
+     if (
+         req.center_lat is not None
+         and req.center_lon is not None
+@@ -522,8 +536,8 @@ def run_optimization(req: OptimizeRequest):
+                 status_code=503,
+                 detail="Driving-time search is temporarily unavailable.",
+             ) from None
+-        locality_ids = list(drive_info)
+-        if not locality_ids:
++        locality_ids = np.fromiter(drive_info, np.int64, len(drive_info))
++        if not len(locality_ids):
+             return {
+                 "total_expected_lifers": 0,
+                 "num_candidate_hotspots": 0,
+@@ -640,7 +654,7 @@ PAIR_SEARCH_SECONDS = 25 * 60.0
+ class RouteDetours:
+     direct_seconds: float
+     # locality_id -> (drive times, how it's reached)
+-    hotspots: dict[int, tuple[RouteCandidate, DriveInfo]]
++    hotspots: Mapping[int, tuple[RouteCandidate, DriveInfo]]
+     direct_by_ferry: bool = False
+     # (from, to) locality_id -> (seconds, by ferry) for nearby hotspots, or None
+     drive_between: "DriveBetweenHotspots | None" = None
+@@ -659,9 +673,9 @@ class DriveBetweenHotspots:
+     about the same hotspots, which shares the times found so far.
+     """
+ 
+-    def __init__(self, graph: DriveTimeGraph, ids: np.ndarray, access: HotspotAccess):
++    def __init__(self, graph: DriveTimeGraph, index: dict[int, int], access: HotspotAccess):
+         self.graph, self.access = graph, access
+-        self.index = {int(i): k for k, i in enumerate(ids)}
++        self.index = index  # locality_id -> row of access
+         self._nearby: dict[int, list[int]] = {}
+         # Hotspot -> the others' (seconds, by ferry), out from it and back to it.
+         self._out: dict[int, dict[int, tuple[float, bool]]] = {}
+@@ -716,10 +730,10 @@ class RouteMemory:
+     process's memory: never on disk, in the database or in the logs. Each
+     route is deleted ``seconds`` after its search, whether or not another
+     request comes in. The oldest go sooner if there are more than
+-    ``max_hotspots`` in all (roughly 1 KB each).
++    ``max_hotspots`` in all (roughly 0.3 KB each).
+     """
+ 
+-    def __init__(self, seconds: float = 300, max_hotspots: int = 100_000):
++    def __init__(self, seconds: float = 300, max_hotspots: int = 300_000):
+         self.seconds, self.max_hotspots = seconds, max_hotspots
+         self._lock = threading.Lock()
+         self._routes: dict[tuple, tuple[RouteDetours, threading.Timer]] = {}
+@@ -779,21 +793,42 @@ def route_detour_hotspots(
+     if reach is None:
+         return None
+     near = np.flatnonzero(np.isfinite(reach.detour_seconds))
+-    out = {}
+-    for lid, there, back, info in zip(
+-        ids[near].tolist(), reach.from_origin_seconds[near].tolist(),
+-        reach.to_destination_seconds[near].tolist(),
+-        _drive_infos(reach.from_origin_seconds, reach, near), strict=True,
+-    ):
++    reach = reach.subset(near)
++
++    def values(row: int) -> tuple[RouteCandidate, DriveInfo]:
++        info = _drive_info(reach.from_origin_seconds, reach, row)
+         # A stop's own ferry flag is for a ferry the direct drive doesn't
+         # already cross (that one gets the trip's ferry note).
+-        out[lid] = (RouteCandidate(there, back, info.by_ferry and not reach.direct_by_ferry), info)
+-    found = RouteDetours(reach.direct_seconds, out, reach.direct_by_ferry,
+-                         DriveBetweenHotspots(graph, ids[near], access.subset(near)))
++        return RouteCandidate(float(reach.from_origin_seconds[row]),
++                              float(reach.to_destination_seconds[row]),
++                              info.by_ferry and not reach.direct_by_ferry), info
++
++    index = {i: row for row, i in enumerate(ids[near].tolist())}
++    found = RouteDetours(reach.direct_seconds, ByHotspot(index, values), reach.direct_by_ferry,
++                         DriveBetweenHotspots(graph, index, access.subset(near)))
+     _route_memory.put(key, found)
+     return found
+ 
+ 
++class _Candidates(Mapping[int, RouteCandidate]):
++    """A route's hotspots for the planner, without the ones left out."""
++
++    def __init__(self, hotspots: Mapping[int, tuple[RouteCandidate, DriveInfo]],
++                 excluded: set[int]):
++        self.hotspots, self.excluded = hotspots, excluded
++
++    def __getitem__(self, locality_id: int) -> RouteCandidate:
++        if locality_id in self.excluded:
++            raise KeyError(locality_id)
++        return self.hotspots[locality_id][0]
++
++    def __iter__(self) -> Iterator[int]:
++        return (i for i in self.hotspots if i not in self.excluded)
++
++    def __len__(self) -> int:
++        return len(self.hotspots) - sum(i in self.hotspots for i in self.excluded)
++
++
+ def _species_fields(species) -> list[dict]:
+     return [{"common_name": sp.common_name, "probability": round(sp.probability, 4)}
+             for sp in species]
+@@ -857,7 +892,7 @@ def run_route_plan(req: RoutePlanRequest):
+ 
+     pinned = {p.locality_id: p.stay_minutes for p in req.pinned_stops}
+     excluded = set(req.exclude_locality_ids) - set(pinned)
+-    candidates = {lid: c for lid, (c, _) in found.hotspots.items() if lid not in excluded}
++    candidates = _Candidates(found.hotspots, excluded)
+     result = None
+     if candidates:
+         con = get_cursor()
+diff --git a/drive_time.py b/drive_time.py
+index ee3818d..de3302e 100644
+--- a/drive_time.py
++++ b/drive_time.py
+@@ -118,6 +118,11 @@ class RouteReach:
+     to_destination_seconds: np.ndarray = field(default_factory=lambda: np.zeros(0))
+     direct_by_ferry: bool = False  # the direct drive itself crosses a ferry
+ 
++    def subset(self, rows: np.ndarray) -> "RouteReach":
++        values = {f.name: getattr(self, f.name) for f in fields(self)}
++        return RouteReach(**{k: v[rows] if isinstance(v, np.ndarray) else v
++                             for k, v in values.items()})
++
+ 
+ @dataclass
+ class _Boarding:
+diff --git a/hotspot_optimizer.py b/hotspot_optimizer.py
+index 1d789f7..4d44b7f 100644
+--- a/hotspot_optimizer.py
++++ b/hotspot_optimizer.py
+@@ -1,4 +1,5 @@
+ import logging
++from collections.abc import Sequence
+ from dataclasses import dataclass
+ from datetime import date, timedelta
+ from statistics import NormalDist
+@@ -81,6 +82,12 @@ MAX_HOTSPOTS: Final = 5000
+ MAX_HOTSPOTS_EXPANDED: Final = 20000
+ 
+ 
++# The database groups detections by hotspot and species for this many hotspots
++# times days at once. All of them together for a cross-country route and a month
++# of dates took over 2 GB.
++HOTSPOT_DAYS_PER_QUERY: Final = 200_000
++
++
+ @dataclass
+ class Candidates:
+     hotspot_info: pd.DataFrame
+@@ -118,6 +125,52 @@ def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
+     return days
+ 
+ 
++class _BestHotspots:
++    """Detection rows of the hotspots with the highest solo expected gain (the
++    sum of their species' probabilities, not the most checklists), from rows
++    that arrive a few hotspots at a time."""
++
++    def __init__(self, limit: int):
++        self.limit = limit
++        self.num_qualifying = 0
++        self.best_excluded_gain: float | None = None
++        self._parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
++        self._kept = 0
++
++    def add(self, hotspots: np.ndarray, species: np.ndarray, probs: np.ndarray) -> None:
++        """Rows for hotspots that come after all the earlier ones."""
++        if not len(hotspots):
++            return
++        count = len(np.flatnonzero(np.bincount(hotspots - hotspots.min())))
++        self.num_qualifying += count
++        self._kept += count
++        self._parts.append((hotspots.astype(np.int32), species.astype(np.int32), probs))
++        if self._kept > 2 * self.limit:  # not every time: it goes over all the rows
++            self._trim()
++
++    def rows(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++        self._trim()
++        return self._parts[0]
++
++    def _trim(self) -> None:
++        none = (np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0))
++        hotspots, species, probs = (np.concatenate(x) for x in
++                                    zip(none, *self._parts, strict=True))
++        if self._kept > self.limit:
++            first = int(hotspots.min())
++            gain = np.bincount(hotspots - first, probs)
++            # Highest first, then in order of hotspot_idx. Every row's chance is over 0.
++            ranked = np.argsort(-gain, kind="stable")[:self._kept]
++            left_out = float(gain[ranked[self.limit]])
++            self.best_excluded_gain = max(left_out, self.best_excluded_gain or 0.0)
++            keep = np.zeros(len(gain), bool)
++            keep[ranked[:self.limit]] = True
++            rows = keep[hotspots - first]
++            hotspots, species, probs = hotspots[rows], species[rows], probs[rows]
++            self._kept = self.limit
++        self._parts = [(hotspots, species, probs)]
++
++
+ def load_candidates(
+     con: duckdb.DuckDBPyConnection,
+     days_of_year: list[int],
+@@ -125,7 +178,7 @@ def load_candidates(
+     state_counties: list[tuple[str, str]] | None = None,
+     states: list[str] | None = None,
+     countries: list[str] | None = None,
+-    locality_ids: list[int] | None = None,
++    locality_ids: Sequence[int] | np.ndarray | None = None,
+     target_species: list[str] | None = None,
+     exclude_locality_ids: list[int] | None = None,
+     confidence: int = DEFAULT_CONFIDENCE,
+@@ -149,15 +202,16 @@ def load_candidates(
+         # Always include the last day so the range endpoints are represented
+         if days_of_year[-1] not in sampled_days:
+             sampled_days.append(days_of_year[-1])
+-        day_list = ", ".join(str(d) for d in sampled_days)
+-    else:
+-        day_list = ", ".join(str(d) for d in days_of_year)
++        days_of_year = sampled_days
++    day_list = ", ".join(str(d) for d in days_of_year)
+ 
+     geo_filter = "1=1"
+     params: list = []
+-    if locality_ids:
+-        geo_filter = "h.locality_id IN (SELECT unnest(?::BIGINT[]))"
+-        params.append([int(i) for i in locality_ids])
++    views = {}
++    if locality_ids is not None and len(locality_ids):
++        geo_filter = "h.locality_id IN (SELECT locality_id FROM locality_ids_view)"
++        views["locality_ids_view"] = pd.DataFrame(
++            {"locality_id": np.asarray(locality_ids, np.int64)})
+     elif state_counties:
+         pairs = " OR ".join("(h.state = ? AND h.county = ?)" for _ in state_counties)
+         geo_filter = f"({pairs})"
+@@ -179,8 +233,17 @@ def load_candidates(
+         geo_filter += f" AND h.locality_id NOT IN ({exclude_placeholders})"
+         params.extend(exclude_locality_ids)
+ 
++    for name, view in views.items():
++        con.register(name, view)
++    region = np.asarray(con.execute(
++        f"SELECT h.hotspot_idx FROM hotspots h WHERE {geo_filter} ORDER BY 1", params,
++    ).fetchnumpy()["hotspot_idx"], np.int64)
++    for name in views:
++        con.unregister(name)
++
+     # Species are stored as integer ids (see taxa table); filters translate
+     # names to ids up front so the big scan never touches strings.
++    params = []
+     if target_species:
+         species_placeholders = ", ".join("?" for _ in target_species)
+         species_filter = (
+@@ -202,67 +265,46 @@ def load_candidates(
+ 
+     # Species first: only (hotspot, species) pairs with a detection of a
+     # wanted species in the window are kept, so the limit below never spends a
+-    # slot on a hotspot that can't add anything. When more than max_hotspots
+-    # hotspots qualify, keep the ones with the highest solo expected gain (the
+-    # sum of their wanted-species probabilities), not the most checklists.
++    # slot on a hotspot that can't add anything.
+     #
+     # hotspot_idx is assigned in geographic order and detection_counts is
+-    # sorted by (day_of_year, hotspot_idx), so a regional filter covers a
+-    # narrow hotspot_idx range and the scan skips most row groups.
++    # sorted by (day_of_year, hotspot_idx), so each part covers a narrow
++    # hotspot_idx range and the scan skips most row groups.
+     #
+     # Only numbers come back here: names repeated on every row are slow to
+     # turn into Python strings, so they're looked up once each below.
+     query = f"""
+-    WITH region_hotspots AS (
+-        SELECT h.hotspot_idx FROM hotspots h WHERE {geo_filter}
+-    ),
+-    filtered_freq AS MATERIALIZED (
+-        SELECT
+-            r.hotspot_idx,
+-            r.species_idx,
+-            MAX(GREATEST({detection_prob}, 0)) AS detection_prob
+-        FROM detection_counts r
+-        WHERE r.day_of_year IN ({day_list})
+-          AND {species_filter}
+-          AND r.hotspot_idx IN (SELECT hotspot_idx FROM region_hotspots)
+-        GROUP BY r.hotspot_idx, r.species_idx
+-        HAVING MAX(GREATEST({detection_prob}, 0)) > 0
+-    ),
+-    ranked AS MATERIALIZED (
+-        SELECT
+-            hotspot_idx,
+-            SUM(detection_prob) AS solo_gain,
+-            ROW_NUMBER() OVER (ORDER BY SUM(detection_prob) DESC, hotspot_idx) AS solo_rank
+-        FROM filtered_freq
+-        GROUP BY hotspot_idx
+-    )
+     SELECT
+-        f.hotspot_idx,
+-        f.species_idx,
+-        f.detection_prob,
+-        (SELECT COUNT(*) FROM ranked) AS num_qualifying,
+-        (SELECT MAX(solo_gain) FROM ranked WHERE solo_rank > {int(max_hotspots)})
+-            AS best_excluded_gain
+-    FROM filtered_freq f
+-    JOIN ranked USING (hotspot_idx)
+-    WHERE ranked.solo_rank <= {int(max_hotspots)}
++        r.hotspot_idx,
++        r.species_idx,
++        MAX(GREATEST({detection_prob}, 0)) AS detection_prob
++    FROM detection_counts r
++    WHERE r.day_of_year IN ({day_list})
++      AND {species_filter}
++      AND r.hotspot_idx BETWEEN ? AND ?
++      AND r.hotspot_idx IN (SELECT hotspot_idx FROM region_part_view)
++    GROUP BY r.hotspot_idx, r.species_idx
++    HAVING MAX(GREATEST({detection_prob}, 0)) > 0
+     """
+-
+-    got: dict[str, Any] = con.execute(query, params).fetchnumpy()
++    part_size = max(1, HOTSPOT_DAYS_PER_QUERY // len(days_of_year))
++    best = _BestHotspots(max_hotspots)
++    for start in range(0, len(region), part_size):
++        part = region[start:start + part_size]
++        con.register("region_part_view", pd.DataFrame({"hotspot_idx": part}))
++        got: dict[str, Any] = con.execute(
++            query, [*params, int(part[0]), int(part[-1])]).fetchnumpy()
++        con.unregister("region_part_view")
++        best.add(*(np.asarray(got[k]) for k in ("hotspot_idx", "species_idx", "detection_prob")))
+ 
+     if not target_species and life_list_names:
+         con.unregister("life_list_view")
+ 
+-    if not len(got["hotspot_idx"]):
++    got_hotspots, got_species, got_probs = best.rows()
++    if not len(got_hotspots):
+         empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state"]
+         empty_info = pd.DataFrame(columns=empty_columns)
+         return Candidates(empty_info, np.empty((0, 0)), [], 0, None)
+ 
+-    num_qualifying = int(got["num_qualifying"][0])
+-    best_excluded = np.ma.filled(got["best_excluded_gain"][:1].astype(np.float64), np.nan)[0]
+-    best_excluded_gain = None if np.isnan(best_excluded) else float(best_excluded)
+-
+-    got_hotspots, got_species = np.asarray(got["hotspot_idx"]), np.asarray(got["species_idx"])
+     hotspot_idx = np.flatnonzero(np.bincount(got_hotspots))
+     species_idx = np.flatnonzero(np.bincount(got_species))
+     hotspot_info = con.execute(
+@@ -282,9 +324,10 @@ def load_candidates(
+     col_of = np.zeros(int(species_idx[-1]) + 1, np.int64)
+     col_of[[i for _, i in species]] = np.arange(len(species))
+     prob_matrix = np.zeros((len(hotspot_idx), len(species)), dtype=np.float64)
+-    prob_matrix[row_of[got_hotspots], col_of[got_species]] = got["detection_prob"]
++    prob_matrix[row_of[got_hotspots], col_of[got_species]] = got_probs
+ 
+-    return Candidates(hotspot_info, prob_matrix, species_list, num_qualifying, best_excluded_gain)
++    return Candidates(hotspot_info, prob_matrix, species_list, best.num_qualifying,
++                      best.best_excluded_gain)
+ 
+ 
+ def load_probability_matrix(
+@@ -347,7 +390,7 @@ def optimize_hotspots(
+     state_counties: list[tuple[str, str]] | None = None,
+     states: list[str] | None = None,
+     countries: list[str] | None = None,
+-    locality_ids: list[int] | None = None,
++    locality_ids: Sequence[int] | np.ndarray | None = None,
+     target_species: list[str] | None = None,
+     exclude_locality_ids: list[int] | None = None,
+     confidence: int = DEFAULT_CONFIDENCE,
+diff --git a/route_planner.py b/route_planner.py
+index e973309..cfb8683 100644
+--- a/route_planner.py
++++ b/route_planner.py
+@@ -38,7 +38,7 @@ How stops are picked:
+ kept, at the stay they set if they set one; stops they removed are left out.
+ """
+ 
+-from collections.abc import Callable
++from collections.abc import Callable, Mapping
+ from dataclasses import dataclass, field
+ from datetime import date
+ from itertools import combinations
+@@ -393,7 +393,7 @@ def plan_route(
+     life_list_names: list[str],
+     start_date: date,
+     end_date: date,
+-    candidates: dict[int, RouteCandidate],
++    candidates: Mapping[int, RouteCandidate],
+     direct_seconds: float,
+     budget_seconds: float,
+     max_stops: int,
+@@ -414,8 +414,9 @@ def plan_route(
+     """
+     pinned = pinned or {}
+     days_of_year = date_range_to_days_of_year(start_date, end_date)
++    candidate_ids = np.fromiter(candidates, np.int64, len(candidates))
+     hotspot_info, prob_matrix, species_list = load_probability_matrix(
+-        db, days_of_year, life_list_names, locality_ids=list(candidates),
++        db, days_of_year, life_list_names, locality_ids=candidate_ids,
+         target_species=target_species, confidence=confidence,
+     )
+     if prob_matrix.size == 0:
+@@ -423,8 +424,9 @@ def plan_route(
+                          ferry_on_route=direct_by_ferry)
+ 
+     all_ids = hotspot_info["locality_id"].to_numpy(dtype=np.int64)
+-    out_all = np.array([candidates[int(i)].from_origin_seconds for i in all_ids])
+-    back_all = np.array([candidates[int(i)].to_destination_seconds for i in all_ids])
++    drives = [candidates[i] for i in all_ids.tolist()]
++    out_all = np.array([d.from_origin_seconds for d in drives])
++    back_all = np.array([d.to_destination_seconds for d in drives])
+     rows = _keep_candidates(prob_matrix, np.maximum(out_all + back_all - direct_seconds, 0.0),
+                             {r for r, i in enumerate(all_ids) if int(i) in pinned})
+     info = hotspot_info.iloc[rows].reset_index(drop=True)
+diff --git a/scripts/time_route_plan.py b/scripts/time_route_plan.py
+index e1dec27..7f68e86 100644
+--- a/scripts/time_route_plan.py
++++ b/scripts/time_route_plan.py
+@@ -44,6 +44,7 @@ def main() -> None:
+     t = time.perf_counter()
+     access = graph.hotspot_positions(ids, np.array([r[1] for r in rows]),
+                                      np.array([r[2] for r in rows]))
++    graph.prepare(access)
+     print(f"hotspot positions ({len(ids):,}, once per process): {time.perf_counter() - t:.2f}s")
+ 
+     for run in (1, 2):
+@@ -57,10 +58,11 @@ def main() -> None:
+         candidates = {int(ids[i]): RouteCandidate(float(reach.from_origin_seconds[i]),
+                                                   float(reach.to_destination_seconds[i]),
+                                                   bool(reach.by_ferry[i])) for i in ok}
++        index = {int(i): row for row, i in enumerate(ids)}
+         t2 = time.perf_counter()
+         plan = plan_route(con, [], args.date, args.date, candidates, reach.direct_seconds,
+                           args.minutes * 60, args.max_stops,
+-                          drive_between=DriveBetweenHotspots(graph, ids, access),
++                          drive_between=DriveBetweenHotspots(graph, index, access),
+                           direct_by_ferry=reach.direct_by_ferry)
+         t3 = time.perf_counter()
+         print(f"run {run}: direct drive {reach.direct_seconds / 3600:.2f}h, "
+diff --git a/tests/test_hotspot_optimizer.py b/tests/test_hotspot_optimizer.py
+index 43f14c2..3564af0 100644
+--- a/tests/test_hotspot_optimizer.py
++++ b/tests/test_hotspot_optimizer.py
+@@ -289,7 +289,13 @@ def test_optimize_hotspots_no_data_returns_empty_result(sample_db_path):
+ # busiest hotspots before looking at species, would have kept it first.
+ 
+ 
+-def test_candidate_limit_skips_hotspots_without_target_species(sample_con):
++@pytest.fixture(params=["one query", "one per hotspot"])
++def queries(request, monkeypatch):
++    if request.param != "one query":
++        monkeypatch.setattr(hotspot_optimizer, "HOTSPOT_DAYS_PER_QUERY", 1)
++
++
++def test_candidate_limit_skips_hotspots_without_target_species(sample_con, queries):
+     # Only B and C have Cedar Waxwing; A must not take the one slot.
+     cands = load_candidates(
+         sample_con, [100], [], target_species=["Cedar Waxwing"], max_hotspots=1
+@@ -299,7 +305,7 @@ def test_candidate_limit_skips_hotspots_without_target_species(sample_con):
+     assert cands.best_excluded_gain == pytest.approx(expected_prob(3, "Cedar Waxwing"))
+ 
+ 
+-def test_candidate_limit_ranks_by_solo_gain_not_checklists(sample_con):
++def test_candidate_limit_ranks_by_solo_gain_not_checklists(sample_con, queries):
+     # With American Robin seen, B (Cedar Waxwing 8/10) beats A (Blue Jay 5/10)
+     # and C (Blue Jay 6/10 + Cedar Waxwing 2/10), despite fewer checklists.
+     cands = load_candidates(sample_con, [100], ["American Robin"], max_hotspots=1)
+@@ -310,7 +316,7 @@ def test_candidate_limit_ranks_by_solo_gain_not_checklists(sample_con):
+     )
+ 
+ 
+-def test_candidate_limit_not_hit_reports_nothing_excluded(sample_con):
++def test_candidate_limit_not_hit_reports_nothing_excluded(sample_con, queries):
+     cands = load_candidates(sample_con, [100], [], max_hotspots=10)
+     assert cands.num_qualifying == 3
+     assert cands.best_excluded_gain is None
+-- 
+2.43.0
+
