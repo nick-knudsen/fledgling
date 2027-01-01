@@ -317,9 +317,12 @@ def _write_bucket(con, bucket, column, scratch):
         """)
 
 
-def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_partitions=(),
+def partition_to_parquet(con, source, column, out_dir, resume=False, own_partitions=(),
                          own_by=None):
-    """Write `source_sql` to out_dir as Parquet, hive-partitioned by `column`.
+    """Write a source to out_dir as Parquet, hive-partitioned by `column`.
+
+    source: a context manager giving the SQL to read, as fdp.open_ebd does. It is
+    read once, and not entered when resuming after the first pass.
 
     Done in two passes so no write has more than a few dozen partitions open:
     first into PARTITION_BUCKETS buckets by hash(column), then each bucket into
@@ -361,10 +364,12 @@ def partition_to_parquet(con, source_sql, column, out_dir, resume=False, own_par
         log.info(f"  Pass 1/2: {PARTITION_BUCKETS} buckets by hash({column})"
                  + (f", plus own partitions for {', '.join(own_partitions)}"
                     if own_partitions else ""))
-        _copy_partitioned(
-            con, f"SELECT *, {bucket_expr} AS _bucket FROM ({source_sql})",
-            "_bucket", bucket_dir, write_partition_columns=False,
-        )
+        with source as source_sql:
+            _copy_partitioned(
+                con, f"SELECT *, {bucket_expr} AS _bucket FROM ({source_sql})",
+                "_bucket", bucket_dir, write_partition_columns=False,
+            )
+        # Only after the block: leaving it raises if the file couldn't be read whole.
         bucket_dir.mkdir(parents=True, exist_ok=True)  # absent if the source was empty
         first_pass_done.touch()
 
@@ -484,7 +489,7 @@ def split_world_file(world_file, memory_limit):
     con = _duckdb_scratch(memory_limit)
     try:
         partition_to_parquet(
-            con, fdp.ebd_source_sql(world_file), "country_code", SPLIT_DIR,
+            con, fdp.open_ebd(world_file), "country_code", SPLIT_DIR,
             resume=True, own_partitions=LARGE_COUNTRIES, own_by="state_code",
         )
         SPLIT_DONE_MARKER.touch()

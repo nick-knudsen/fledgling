@@ -37,6 +37,7 @@ graph-build = [
     "scipy>=1.18,<1.19",
 ]
 pipeline = [
+    "isal>=1.9,<2",
     "scikit-learn>=1.6,<2",
 ]
 

@@ -95,7 +95,7 @@ CD's `git pull` in `/opt/fledgling` isn't affected, with its `data/` on the volu
 ```bash
 git -C /opt/fledgling worktree add /opt/fledgling-pipeline origin/<branch>
 mkdir -p /mnt/ebd/data && ln -s /mnt/ebd/data /opt/fledgling-pipeline/data
-cd /opt/fledgling-pipeline && uv sync
+cd /opt/fledgling-pipeline && uv sync --group pipeline
 set -a; . /opt/fledgling/.env; set +a        # EBIRD_API_KEY for the taxonomy fetch
 wget -c -O data/raw/ebd_relOct-2026.tar '<copied link>'
 uv run python ebird_pipeline.py --release relOct-2026   # inside tmux; takes hours
