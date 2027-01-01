@@ -16,7 +16,6 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Changed
 - The Confidence setting is now in Advanced Settings.
-- "View on Google Maps" opens the hotspot's exact coordinates instead of searching for its name.
 
 ### Internal
 - `/api/optimize` and `/api/hotspot-details` take an optional `recent_years` (5 or 10), and return 422 for it on a

@@ -2241,12 +2241,15 @@ function wireSeeAllButtons(container, hotspots) {
     });
 }
 
-// Synthetic hotspots have no page on eBird. The map link drops a pin on the
-// exact coordinates; searching by name could open another place.
+// Synthetic hotspots have no page on eBird, and Google Maps wouldn't know their
+// names, so their map link drops a pin on the exact coordinates.
 function hotspotLinks(h) {
-    const ebird = h.synthetic ? "" :
-        `<a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot; `;
-    return `${ebird}<a href="https://www.google.com/maps/search/?api=1&amp;query=${h.latitude},${h.longitude}" target="_blank" rel="noopener">View on Google Maps</a>`;
+    const link = (url, text) => `<a href="${url}" target="_blank" rel="noopener">${text}</a>`;
+    if (h.synthetic) {
+        return link(`https://www.google.com/maps/search/?api=1&amp;query=${h.latitude},${h.longitude}`, "View on Google Maps");
+    }
+    return link(`https://ebird.org/hotspot/L${h.locality_id}`, "View on eBird") + " &middot; "
+        + link(`https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z`, "View on Google Maps");
 }
 
 function renderExploreView() {
