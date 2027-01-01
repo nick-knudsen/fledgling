@@ -316,8 +316,9 @@ def build_region_tables(con, source_sql: str, latest_year: int | None = None,
                         synthetic_members_sql: str | None = None,
                         exclude_exotic: tuple[str, ...] | list[str] = (),
                         threads: int | None = None) -> None:
-    """Build `hotspots`, `region_counts` and `region_names` and the region frequency
-    tables in `con` from an observation source. threads is for the counting (default: one per core)."""
+    """Build `hotspots`, `region_counts`, `region_names` and the region frequency
+    tables in `con` from an observation source. threads is for the counting
+    (default: one per core)."""
 
     # Members of a group checklist (observers birding together, each with their
     # own copy of the checklist) collapse into one checklist id so the outing
