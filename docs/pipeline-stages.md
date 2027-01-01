@@ -101,9 +101,11 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   checklists (`--home-checklists`), over 90% of them one observer's, who was stationary for at
   least 80%. On Vermont a few such homes held nearly all the checklists of the hotspot next to
   them. Regular patches and walks have as few observers but are mostly travelling, so they stay.
-- Name: the typed name at least 3 observers (and 40% of the cluster's) agree on, after
-  normalizing ("Gore Road" = "Gore Rd."). Names that look like a home ("my yard", "Mom's house")
-  or a street address are never used. Otherwise `--geocode-url`, a Nominatim-compatible
+- Name: the typed name the most observers agree on, at least 3, after normalizing ("Gore Road" =
+  "Gore Rd."). House numbers, postcodes and eBird's region codes are dropped first, so "483 Gore
+  Rd, Highgate Center US-VT" counts as "Gore Rd, Highgate Center". Names that look like a home or
+  someone's land ("my yard", "Mom's house", "Miller Farm") are never used. The map script names
+  spots by the same rule. Otherwise `--geocode-url`, a Nominatim-compatible
   `/reverse` endpoint, gives "road or park, town"; without one the name is "Unnamed spot (lat,
   lon)". The public Nominatim server doesn't allow bulk jobs, so a world build needs a
   self-hosted server or a paid provider.

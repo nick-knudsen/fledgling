@@ -12,7 +12,6 @@ from test_pipeline import EBD_COLUMNS, _make_observations
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from synthetic_hotspots_map import place_name  # noqa: E402
 
 SPECIES_COLUMNS = {"COMMON NAME", "CATEGORY", "EXOTIC CODE", "OBSERVATION COUNT"}
 
@@ -67,12 +66,3 @@ def test_sweep_then_checks(tmp_path):
     same = checks[checks["min_observers"] == 5].iloc[0]
     assert len(shown) == same["clusters"]
     assert sum(s["outcome"] == "keep" for s in shown) == same["synthetic"]
-
-
-def test_place_name_hides_addresses_and_people():
-    assert place_name("483 Gore Rd, Highgate Center US-VT") == "Gore Rd, Highgate Center"
-    assert place_name("2–232 Gore Rd, Highgate US-VT 44.29497, -73.20183") == "Gore Rd, Highgate"
-    assert place_name("Hill Farm 12 Gore Rd Highgate, Vt 05459") == "Gore Rd Highgate"
-    assert place_name("Route 17 east of Addison") == "Route 17 east of Addison"
-    for private in ("Pat Doe's farm", "My yard", "Miller Farm", "44.7036x-73.1812", None):
-        assert place_name(private) is None

@@ -16,10 +16,10 @@ hotspot with its own frequency numbers.
 3. Keep a cluster only if at least `min_observers` different observers logged
    it and no one of them logged most of it (privacy, and signal), and only if
    it is compact (`max_radius_km`).
-4. Name it from the names birders typed when enough of them agree, else from
-   OpenStreetMap reverse geocoding when a geocoder is configured, else from its
-   coordinates. Every synthetic hotspot is flagged `synthetic` so the app can
-   tag it as unofficial.
+4. Name it from the names birders typed (without house numbers or postcodes)
+   when enough of them agree, else from OpenStreetMap reverse geocoding when a
+   geocoder is configured, else from its coordinates. Every synthetic hotspot is
+   flagged `synthetic` so the app can tag it as unofficial.
 5. Find the nearest real hotspot in each cluster's county and apply
    `overlap_rule`: keep the cluster separate, or discard it when one is near.
 
@@ -111,10 +111,9 @@ class SyntheticConfig:
     # overlap_km: keep it as its own synthetic hotspot, or discard it.
     overlap_rule: str = "keep"
     overlap_km: float = 1.0
-    # A typed name is used when this many observers, and this share of the
-    # cluster's observers, used it (after normalizing).
+    # A typed name is used when this many observers used it (after cleaning
+    # and normalizing).
     name_min_observers: int = 3
-    name_min_share: float = 0.4
     # Process pool size for clustering; 1 runs in this process.
     workers: int = max(1, (os.cpu_count() or 2) - 1)
     # Locations read into Python per batch (bounds memory for the world build).
@@ -389,44 +388,70 @@ def normalize_name(name: str | None) -> str | None:
     return key or None
 
 
+_TRAILING_REGION = re.compile(r",?\s*\b(US-[A-Z]{2}\b(?!-)|[A-Z]{2},\s*US\b|(\w+ )?\w+,\s*US$).*$")
+_ZIP = re.compile(r",?\s*(\b[A-Z][A-Za-z]\b\.?)?\s*\b\d{5}\b\s*$")
+_STREET = (r"(road|rd|street|st|avenue|ave|drive|dr|lane|ln|highway|hwy|route|rte|rt|boulevard|"
+           r"blvd|court|ct|circle|cir|place|pl|way|terrace|ter|trail|trl|pike|loop)\b")
+_HOUSE_NUMBER = re.compile(rf"^.*?\b\d+[a-z]?(\s*[–-]\s*\d+[a-z]?)?\s+(?=[A-Za-z].*\b{_STREET})",
+                           re.IGNORECASE)
+# A range is always an address; so is a leading postcode.
+_LEADING_NUMBER = re.compile(r"^\s*(\d+\s*[–-]\s*\d+\s+|\d{5},\s*)")
+_UNUSABLE = re.compile(r"\d\.\d{3,}|\bprivate\b", re.IGNORECASE)  # coordinates, private land
+_PERSONAL = re.compile(r"[’']s?\s+(farm|feeders?|camp|place|land|fields?|woods|pond|barn|garden)\b"
+                       rf"|\b(farm|camp)\b(?!.*\b{_STREET})|\b(garden|feeders?|inn|b&b)\b",
+                       re.IGNORECASE)
+
+
+def place_name(name: str | None) -> str | None:
+    """A typed location name fit to show, without any house number, town code or
+    postcode, or None."""
+    text = _ZIP.sub("", _TRAILING_REGION.sub("", clean_name(name)))
+    if _PERSONAL.search(text) or _UNUSABLE.search(text):
+        return None
+    text = _HOUSE_NUMBER.sub("", _LEADING_NUMBER.sub("", text)).strip(" ,.-")
+    # Three letters in a row, so a leftover code isn't a name. Scripts such as
+    # Japanese and Chinese write whole names in fewer.
+    lettered = (re.search(r"[^\W\d_]{3}", text)
+                or any(c.isalpha() and c > "\u024f" for c in text))
+    return text if lettered and normalize_name(text) else None
+
+
 def name_votes(names: Iterable[str | None], observers: Iterable[Iterable[int]]
                ) -> tuple[str | None, int]:
-    """The typed name the most observers used (after normalizing), in its
+    """The typed name the most observers used (see place_name), in its
     commonest spelling, and how many observers used it. (None, 0) when no
     member location has a usable typed name."""
     by_key: dict[str, set[int]] = {}
     spellings: dict[str, Counter] = {}
     for name, obs in zip(names, observers, strict=True):
-        key = normalize_name(name)
-        if key is None:
+        shown = place_name(name)
+        key = normalize_name(shown)
+        if shown is None or key is None:
             continue
         obs_set = set(obs)
         by_key.setdefault(key, set()).update(obs_set)
-        spellings.setdefault(key, Counter())[clean_name(name)] += max(1, len(obs_set))
+        spellings.setdefault(key, Counter())[shown] += max(1, len(obs_set))
     if not by_key:
         return None, 0
     key, obs = max(by_key.items(), key=lambda kv: (len(kv[1]), kv[0]))
     return spellings[key].most_common(1)[0][0], len(obs)
 
 
-def name_is_agreed(top_observers: int, total_observers: int, config: SyntheticConfig) -> bool:
-    """The naming rule: at least name_min_observers observers, and at least
-    name_min_share of the cluster's observers, typed the same name."""
-    return (top_observers >= config.name_min_observers
-            and top_observers >= config.name_min_share * total_observers)
+def name_is_agreed(top_observers: int, config: SyntheticConfig) -> bool:
+    """The naming rule: at least name_min_observers observers typed the name."""
+    return top_observers >= config.name_min_observers
 
 
 def naming_summary(clusters: pd.DataFrame, config: SyntheticConfig) -> dict[str, pd.DataFrame]:
     """How the clusters that become synthetic hotspots get their names: from
     the typed names of their personal locations, or from the geocoder
-    (Nominatim) because those don't agree. Also how a looser or stricter rule
-    would change the split, and examples of each. Needs the top_name and
+    (Nominatim) because those don't agree. Also how a stricter rule, such as
+    also asking for a share of the cluster's observers, would change the split, and examples of each. Needs the top_name and
     top_name_observers columns; calls no geocoder."""
     kept = clusters[clusters["action"] == "keep"] if "action" in clusters else clusters
     top = kept["top_name_observers"].fillna(0).astype(int)
     total = kept["n_observers"].astype(int)
-    agreed = np.array([name_is_agreed(t, n, config) for t, n in zip(top, total, strict=True)],
-                      dtype=bool)  # also when nothing was kept
+    agreed = np.array([name_is_agreed(t, config) for t in top], dtype=bool)
     kept = kept.assign(agreed=agreed, top_share=(top / total).round(2))
     split = pd.DataFrame([
         {"named by": "typed names agree", "clusters": int(kept["agreed"].sum())},
@@ -438,10 +463,8 @@ def naming_summary(clusters: pd.DataFrame, config: SyntheticConfig) -> dict[str,
     grid = []
     for min_obs in (2, 3, 4, 5):
         row: dict[str, object] = {"min observers": min_obs}
-        for share in (0.3, 0.4, 0.5, 0.6):
-            rule = SyntheticConfig(name_min_observers=min_obs, name_min_share=share)
-            row[f"share {share}"] = sum(name_is_agreed(t, n, rule)
-                                        for t, n in zip(top, total, strict=True))
+        for share in (0.0, 0.2, 0.3, 0.4):
+            row[f"share {share}"] = int(((top >= min_obs) & (top >= share * total)).sum())
         grid.append(row)
     show = ["locality_id", "county", "n_observers", "n_checklists", "top_name",
             "top_name_observers", "top_share"]
@@ -466,7 +489,7 @@ def summarize_cluster(members: pd.DataFrame, config: SyntheticConfig) -> dict:
     counted = "observer_solo_checklists" if config.solo_observer_share else "observer_checklists"
     each = np.concatenate([np.asarray(n, dtype=np.int64) for n in members[counted]])
     top_name, top_name_observers = name_votes(members["locality"], members["observers"])
-    agreed = top_name is not None and name_is_agreed(top_name_observers, len(observers), config)
+    agreed = top_name is not None and name_is_agreed(top_name_observers, config)
     first = members.iloc[0]
     return {
         "locality_id": -int(members["locality_id"].min()),

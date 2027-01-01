@@ -45,13 +45,32 @@ def test_normalize_name(name, key):
     assert syn.normalize_name(name) == key
 
 
+def test_place_name_hides_addresses_and_people():
+    assert syn.place_name("483 Gore Rd, Highgate Center US-VT") == "Gore Rd, Highgate Center"
+    assert (syn.place_name("2–232 Gore Rd, Highgate US-VT 44.29497, -73.20183")
+            == "Gore Rd, Highgate")
+    assert syn.place_name("Hill Farm 12 Gore Rd Highgate, Vt 05459") == "Gore Rd Highgate"
+    assert syn.place_name("Route 17 east of Addison") == "Route 17 east of Addison"
+    for private in ("Pat Doe's farm", "My yard", "Miller Farm", "44.7036x-73.1812", None):
+        assert syn.place_name(private) is None
+
+
+def test_place_name_keeps_names_in_any_script():
+    for name in ("Étang du Nord", "東京", "Озеро Белое", "공원"):
+        assert syn.place_name(name) == name
+    assert syn.place_name("VT") is None
+    assert syn.place_name("12 Main St, Burlington") == "Main St, Burlington"
+
+
 def test_name_needs_enough_observers():
     names = ["Gore Rd", "Gore Road", "gore rd", "My yard", "Spot"]
     observers = [[1], [2], [3], [4], [5]]
     assert syn.name_votes(names, observers) == ("Gore Rd", 3)
-    assert syn.name_is_agreed(3, 5, CONFIG)
-    assert not syn.name_is_agreed(2, 4, CONFIG)  # only 2 agree
-    assert not syn.name_is_agreed(3, 10, CONFIG)  # 3 agree, but not 40% of the observers
+    assert syn.name_is_agreed(3, CONFIG)
+    assert not syn.name_is_agreed(2, CONFIG)
+    # House numbers and region codes don't keep addresses on one road apart.
+    names = ["483 Gore Rd, Highgate US-VT", "12 Gore Road, Highgate US-VT", "Gore Rd, Highgate"]
+    assert syn.name_votes(names, [[1], [2], [2, 3]]) == ("Gore Rd, Highgate", 3)
 
 
 def test_tiles_come_back_from_the_workers_in_order():
@@ -141,15 +160,16 @@ def test_naming_summary_splits_typed_and_nominatim():
         "locality_id": [-1, -2, -3, -4], "county": ["A"] * 4, "action": ["keep"] * 3 + ["discard"],
         "n_observers": [6, 10, 5, 8], "n_checklists": [40, 30, 20, 10],
         "top_name": ["Gore Rd", "Pond", None, "Elsewhere"],
-        "top_name_observers": [4, 3, 0, 8],
+        "top_name_observers": [4, 2, 0, 8],
     })
     out = syn.naming_summary(clusters, _config())
     split = dict(zip(out["split"]["named by"], out["split"]["clusters"], strict=True))
-    # Gore Rd: 4 of 6 agree. Pond: 3 of 10 is under 40%. -3 has no typed name. -4 is discarded.
+    # Gore Rd: 4 agree. Pond: only 2 do. -3 has no typed name. -4 is discarded.
     assert split == {"typed names agree": 1, "needs Nominatim: no typed name": 1,
                      "needs Nominatim: typed names disagree": 1}
     grid = out["rule_grid"].set_index("min observers")
-    assert grid.loc[3, "share 0.3"] == 2  # a looser share names Pond too
+    assert grid.loc[2, "share 0.0"] == 2  # a lower minimum names Pond too
+    assert grid.loc[2, "share 0.4"] == 1  # unless 40% have to agree
     assert list(out["nominatim_examples"]["locality_id"]) == [-2, -3]
 
 

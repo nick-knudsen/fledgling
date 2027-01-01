@@ -102,8 +102,8 @@ def _(mo, prs, runs):
             return mo.md("No naming numbers: this run has no `synthetic/clusters.parquet` "
                          "from this branch.")
         return mo.vstack([
-            mo.md("**How synthetic hotspots get their names.** Rule: at least 3 observers, and "
-                  "at least 40% of the cluster's observers, typed the same name (after "
+            mo.md("**How synthetic hotspots get their names.** Rule: at least 3 observers "
+                  "typed the same name (after dropping house numbers and postcodes, and "
                   "normalizing). Otherwise the name has to come from Nominatim."),
             mo.ui.table(naming["split"], selection=None),
             mo.md("Named from typed names under other rules (min observers by share):"),

@@ -209,9 +209,9 @@ def main() -> None:
                      f"{int((~near).sum())} |")
     naming = syn.naming_summary(clusters, config)
     lines += ["", "### How synthetic hotspots get their names", "",
-              f"Rule: at least {config.name_min_observers} observers, and at least "
-              f"{config.name_min_share:.0%} of the cluster's observers, typed the same name "
-              "(after normalizing case, punctuation and common abbreviations). Otherwise the "
+              f"Rule: at least {config.name_min_observers} observers typed the same name (after "
+              "dropping house numbers and postcodes, and normalizing case, punctuation and "
+              "common abbreviations). Otherwise the "
               "name comes from Nominatim. No geocoder was called for this report.", "",
               table(naming["split"]), "",
               "Clusters named from typed names under other rules (min observers by share of "

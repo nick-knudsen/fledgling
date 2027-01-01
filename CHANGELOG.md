@@ -29,6 +29,9 @@ Entries from before 1.0.0 are grouped by date only.
   behind them.
 
 ### Internal
+- Synthetic hotspots are named by the map script's rule, which both now share: the name most observers typed, at least
+  3, without house numbers, postcodes or region codes. Before, 40% of a spot's observers also had to agree, and street
+  addresses never counted, so most spots were "Unnamed spot".
 - `/api/optimize` and `/api/search-hotspots` take an optional `exclude_synthetic`, which leaves out synthetic hotspots.
   It changes nothing on a database built before them.
 - Each country's pass counts each checklist once per hotspot and day of year, with the latest year it has there,

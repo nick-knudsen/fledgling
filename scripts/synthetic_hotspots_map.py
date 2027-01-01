@@ -26,7 +26,6 @@ locations, so don't publish it. Changes no pipeline default.
 import argparse
 import json
 import logging
-import re
 import sys
 from pathlib import Path
 
@@ -43,41 +42,17 @@ import frequency_data_pipeline as fdp  # noqa: E402
 import synthetic_hotspots as syn  # noqa: E402
 
 TEMPLATE = Path(__file__).with_name("synthetic_hotspots_map.html")
-NAME_MIN_OBSERVERS = 3
-
-_REGION = re.compile(r",?\s*\b(US-[A-Z]{2}\b(?!-)|[A-Z]{2},\s*US\b|(\w+ )?\w+,\s*US$).*$")
-_ZIP = re.compile(r",?\s*(\b[A-Z][A-Za-z]\b\.?)?\s*\b\d{5}\b\s*$")
-_STREET = (r"(road|rd|street|st|avenue|ave|drive|dr|lane|ln|highway|hwy|route|rte|rt|boulevard|"
-           r"blvd|court|ct|circle|cir|place|pl|way|terrace|ter|trail|trl|pike|loop)\b")
-_HOUSE_NUMBER = re.compile(rf"^.*?\b\d+[a-z]?(\s*[–-]\s*\d+[a-z]?)?\s+(?=[A-Za-z].*\b{_STREET})",
-                           re.IGNORECASE)
-# A range is always an address; so is a leading postcode.
-_LEADING_NUMBER = re.compile(r"^\s*(\d+\s*[–-]\s*\d+\s+|\d{5},\s*)")
-_UNUSABLE = re.compile(r"\d\.\d{3,}|\bprivate\b", re.IGNORECASE)  # coordinates, private land
-_PERSONAL = re.compile(r"[’']s?\s+(farm|feeders?|camp|place|land|fields?|woods|pond|barn|garden)\b"
-                       rf"|\b(farm|camp)\b(?!.*\b{_STREET})|\b(garden|feeders?|inn|b&b)\b",
-                       re.IGNORECASE)
-
-
-def place_name(name: str | None) -> str | None:
-    """A typed location name fit to show, without any house number, or None."""
-    text = _ZIP.sub("", _REGION.sub("", syn.clean_name(name)))
-    if _PERSONAL.search(text) or _UNUSABLE.search(text):
-        return None
-    text = _HOUSE_NUMBER.sub("", _LEADING_NUMBER.sub("", text)).strip(" ,.-")
-    return text if syn.normalize_name(text) and re.search(r"[A-Za-z]{3}", text) else None
 
 
 def cluster_names(members: pd.DataFrame) -> dict[int, str]:
-    """Each cluster's most used showable name, if enough observers used it."""
-    names = {n: place_name(n) for n in members["locality"].unique()}
-    votes = members.assign(shown=members["locality"].map(names)).dropna(subset=["shown"])
-    votes["key"] = votes["shown"].map(syn.normalize_name)
-    votes = votes.explode("observers").groupby(["cluster_id", "key"]).agg(
-        n=("observers", "nunique"), shown=("shown", lambda s: s.value_counts().index[0]))
-    votes = votes[votes["n"] >= NAME_MIN_OBSERVERS].sort_values("n", ascending=False)
-    best = votes.reset_index().drop_duplicates("cluster_id")
-    return dict(zip(best["cluster_id"].astype(int), best["shown"], strict=True))
+    """Each cluster's name by the pipeline's rule, for the clusters that have one."""
+    config = syn.SyntheticConfig()
+    names = {}
+    for _, group in members.groupby("cluster_id"):
+        name, observers = syn.name_votes(group["locality"], group["observers"])
+        if name is not None and syn.name_is_agreed(observers, config):
+            names[int(group["cluster_id"].iloc[0])] = name
+    return names
 
 
 def convex_hull(points: np.ndarray) -> list[list[float]]:
