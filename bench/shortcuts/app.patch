@@ -1,0 +1,1466 @@
+From 1fed802725928dc636b3e0c613be6319229dcdca Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 21:52:00 +0000
+Subject: [PATCH] Search long drives through shortcuts worked out ahead of time
+
+New York to Los Angeles reached 50 million places, both ways. Taking the
+unimportant ones out beforehand, with links in their place, leaves a core
+of 1% to search, with the same times to within rounding.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CgHo9dC953txie7PCzKBWn
+---
+ CHANGELOG.md                    |   3 +
+ api.py                          |   4 +-
+ docs/drive-time-graph.md        |  27 ++
+ drive_time.py                   | 181 ++++++++---
+ road_shortcuts.py               | 373 +++++++++++++++++++++++
+ scripts/build_drive_graph.py    |   6 +
+ scripts/prepare_shortcuts.py    | 523 ++++++++++++++++++++++++++++++++
+ scripts/reweight_drive_graph.py |   3 +
+ tests/test_road_shortcuts.py    | 138 +++++++++
+ 9 files changed, 1221 insertions(+), 37 deletions(-)
+ create mode 100644 road_shortcuts.py
+ create mode 100644 scripts/prepare_shortcuts.py
+ create mode 100644 tests/test_road_shortcuts.py
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index ff529c8..2f54aba 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -45,6 +45,9 @@ Entries from before 1.0.0 are grouped by date only.
+ - Driving-time search can aim a search at a goal (`goal_dijkstra`), and `DriveTimeGraph.route_detours` uses it with
+   the reversed graph to get every hotspot's drive from the origin and on to the destination. A stop reached only by
+   passenger ferry counts as a round trip back to the car (both crossings and boarding waits).
++- Driving-time and along-route searches go through shortcuts worked out ahead of time (`road_shortcuts.py`), so a
++  cross-country search no longer covers every road on the way. `scripts/prepare_shortcuts.py` adds them to an existing
++  graph, and graph builds run it at the end. Without them, searches work as before, only slower.
+ - Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
+   reports its ferries. Older graphs still load and report none on the way back until rebuilt.
+ 
+diff --git a/api.py b/api.py
+index bc36767..7b38504 100644
+--- a/api.py
++++ b/api.py
+@@ -413,7 +413,9 @@ def _get_hotspot_positions(
+                 ids = np.asarray(rows["locality_id"], np.int64)
+                 lats = np.asarray(rows["latitude"], np.float64)
+                 lons = np.asarray(rows["longitude"], np.float64)
+-                cached = (graph, ids, graph.hotspot_positions(ids, lats, lons))
++                access = graph.hotspot_positions(ids, lats, lons)
++                graph.prepare(access)
++                cached = (graph, ids, access)
+                 _hotspot_positions[region.name] = cached
+     return cached
+ 
+diff --git a/docs/drive-time-graph.md b/docs/drive-time-graph.md
+index 89169a0..e1e6333 100644
+--- a/docs/drive-time-graph.md
++++ b/docs/drive-time-graph.md
+@@ -52,6 +52,33 @@ and stops at the limit.
+   a 2-hour search from Midtown Manhattan and ~46MB at 8 hours (the old whole-graph array
+   was 252MB, held for the life of the process).
+ 
++### Shortcuts
++
++A long search over every road is slow: New York to Los Angeles reaches 50 of North America's
++63 million nodes. `scripts/prepare_shortcuts.py` works out shortcuts ahead of time (the idea of
++contraction hierarchies, as in OSRM), into `shortcuts/` inside the graph's folder:
++
++- Round by round, it takes out the nodes that matter least and links their neighbours directly
++  wherever the quickest way went through them, until about 1% are left: the *core*.
++- A search climbs from its start to the core (a few hundred nodes), searches the core, and works
++  out times at the nodes hotspots are on from the nodes above them. An along-route search does
++  this both ways at once. See `road_shortcuts.py`.
++- Times are the same as a search over every road, apart from rounding (within 0.14s of exact at
++  48 hours, where a plain search is up to 0.5s off).
++- `done.json` ties them to one build of the graph. Without shortcuts, or with ones from another
++  build, the app logs a warning and searches every road, as described below and above.
++- Drive times between stops near each other still search the roads themselves, so the graph's
++  other files are all still needed.
++
++`build_drive_graph.py` and `reweight_drive_graph.py` prepare them as their last step
++(`--no-shortcuts` leaves that out of a build). For a graph built before, run it on its own; no
++rebuild needed. North America takes about 4 minutes, 3GB of memory and 8GB of free disk, 3GB of it
++for the result:
++
++```bash
++uv run python scripts/prepare_shortcuts.py data/drivegraph
++```
++
+ ### Along-route search
+ 
+ Birding along a route (`/api/route-plan`) needs each hotspot's *detour*: t(origin -> hotspot)
+diff --git a/drive_time.py b/drive_time.py
+index 761bdc6..a90ce7b 100644
+--- a/drive_time.py
++++ b/drive_time.py
+@@ -11,7 +11,9 @@ islands, the nearest ferry landing (for a passenger ferry, where the drive
+ ends - it carries no car). Hotspots off the road network
+ (trails, car-free parks and islands) count by the drive to their access point,
+ with the remaining straight-line distance reported. Cost scales with the road
+-network area reachable within the limit, not with the number of hotspots.
++network area reachable within the limit, not with the number of hotspots. Once
++``scripts/prepare_shortcuts.py`` has run on a graph, searches go through its
++shortcuts instead (``road_shortcuts``), and cost about the same however far.
+ """
+ 
+ import json
+@@ -24,6 +26,11 @@ from pathlib import Path
+ import numpy as np
+ from numba import njit
+ 
++from road_shortcuts import FOLDER as SHORTCUTS
++from road_shortcuts import RoadShortcuts, graph_stamp, side_by_side
++from road_shortcuts import compile_kernels as compile_shortcut_kernels
++from road_shortcuts import usable as shortcuts_usable
++
+ logger = logging.getLogger(__name__)
+ 
+ EARTH_RADIUS_M = 6_371_000.0
+@@ -42,6 +49,9 @@ LANDING_FALLBACK_M = 5_000.0
+ # the fastest edge in the graph (motorways at a posted 130 km/h come out at
+ # ~126), or a few routes through faster edges could be missed.
+ GOAL_SPEED_KMH = 150.0
++# A search through shortcuts works out the time at every hotspot, in one pass,
++# unless at most this share of them can be in range.
++FEW_HOTSPOTS = 0.2
+ # Longest origin -> destination drive along-route search looks for. Seattle to
+ # Miami is 49 hours; this leaves room for Alaska and Central America.
+ MAX_ROUTE_SECONDS = 120 * 3600.0
+@@ -68,15 +78,20 @@ class HotspotAccess:
+     # Where each hotspot's access nodes are: filled in on first use by
+     # ``DriveTimeGraph._within``.
+     places: "_Places | None" = field(default=None, repr=False)
++    # For searching through shortcuts: filled in by ``DriveTimeGraph.prepare``.
++    by_shortcuts: "_ByShortcuts | None" = field(default=None, repr=False)
+ 
+     @property
+     def ok(self) -> np.ndarray:
+         return (self.u >= 0) | (self.land >= 0)
+ 
++    def ends(self) -> "_Ends":
++        return _Ends(self.u, self.v, self.land, self.land_sink)
++
+     def subset(self, rows: np.ndarray) -> "HotspotAccess":
+         """Just these hotspots, so a search only reads off their times."""
+         return HotspotAccess(**{f.name: getattr(self, f.name)[rows] for f in fields(self)
+-                                if f.name not in ("boarding", "places")})
++                                if f.name not in ("boarding", "places", "by_shortcuts")})
+ 
+ 
+ @dataclass
+@@ -133,6 +148,39 @@ class _Places:
+     spread_m: np.ndarray
+ 
+ 
++@dataclass
++class _Ends:
++    """Where each hotspot's access nodes are in a search's arrays, -1 if none."""
++
++    u: np.ndarray
++    v: np.ndarray
++    land: np.ndarray
++    land_sink: np.ndarray
++
++    def subset(self, rows: np.ndarray) -> "_Ends":
++        return _Ends(self.u[rows], self.v[rows], self.land[rows], self.land_sink[rows])
++
++
++@dataclass
++class _ByShortcuts:
++    """A graph's shortcuts, and where to read off the hotspots' times both ways."""
++
++    roads: RoadShortcuts
++    out: _Ends
++    back: _Ends
++    boarding_out: np.ndarray
++    boarding_back: np.ndarray
++
++    @staticmethod
++    def wanted(ends: _Ends, near: np.ndarray, *more: np.ndarray) -> np.ndarray | None:
++        """What to work out for the hotspots ``near``; None (everything) if they're many."""
++        if len(near) > FEW_HOTSPOTS * len(ends.u):
++            return None
++        some = ends.subset(near)
++        rows = np.concatenate([some.u, some.v, some.land, some.land_sink, *more])
++        return rows[rows >= 0]
++
++
+ @dataclass
+ class _AtNodes:
+     """A search's dist / ferry values at each hotspot's access nodes."""
+@@ -535,8 +583,14 @@ class DriveTimeGraph:
+         if source < 0:
+             return None
+         near = self._within(access, max_seconds, source)
++        by = access.by_shortcuts
+         n_all, access = len(access.u), access.subset(near)
+-        at_nodes = self._search(source, max_seconds, access)
++        if by is not None:
++            search = by.roads.out.search(source, max_seconds)
++            by.roads.out.work_out(search, by.wanted(by.out, near))
++            at_nodes = self._read_off(by.out.subset(near), search.dist, search.ferry)
++        else:
++            at_nodes = self._search(source, max_seconds, access)
+         found = self._access_times(at_nodes, access, source, max_seconds, reverse=False)[0]
+         return Reach(
+             seconds=_spread_out(found.seconds, near, n_all, np.inf),
+@@ -555,9 +609,10 @@ class DriveTimeGraph:
+         back from the destination over the reversed graph. The first is aimed
+         at the destination and carries on past it for the budget, so it only
+         explores an ellipse-like area around the route; the second only keeps
+-        to places the first shows can be on the way within the budget. Hotspots whose detour
+-        is over ``budget_seconds`` get inf. Returns None if either end isn't
+-        near a routable road or the destination can't be reached.
++        to places the first shows can be on the way within the budget. With
++        shortcuts, both run at once. Hotspots whose detour is over
++        ``budget_seconds`` get inf. Returns None if either end isn't near a
++        routable road or the destination can't be reached.
+ 
+         A hotspot reached only by passenger ferry is a round trip on foot: the
+         drive to the terminal, both crossings and both boarding waits, and
+@@ -569,31 +624,16 @@ class DriveTimeGraph:
+         target = self._snap_one(dest_lat, dest_lon)
+         if source < 0 or target < 0:
+             return None
+-        sec_per_m = 3.6 / GOAL_SPEED_KMH
+-        lat_t, lon_t = float(self.node_lat[target]), float(self.node_lon[target])
+         boarding = self._boarding(access)
+-        with self._lock:
+-            dist, ferry = self._working_arrays()
+-            goal_dijkstra(self.indptr, self.indices, self.weights, self.edge_ferry, source,
+-                          np.float32(MAX_ROUTE_SECONDS), dist, ferry, self.node_lat,
+-                          self.node_lon, lat_t, lon_t, sec_per_m, target, budget_seconds)
+-            direct = float(dist[target]) - 1.0
+-            if direct < 0:
+-                return None  # not reachable (or further than MAX_ROUTE_SECONDS)
+-            direct_by_ferry = bool(ferry[target] & 1)
+-            limit = direct + budget_seconds
+-            # Only hotspots that can be on the way, from here on.
+-            n_all = len(access.u)
+-            near = np.union1d(self._within(access, limit, source, target), boarding.hotspot)
+-            access = access.subset(near)
+-            out_nodes = self._read_off(access, dist, ferry, boarding.node)
+-            board_h = np.searchsorted(near, boarding.hotspot)
+-            back_dist, back_ferry = self._working_arrays()
+-            return_dijkstra(self.rev_indptr, self.rev_indices, self.rev_weights,
+-                            self.rev_edge_ferry, target, np.float32(limit), back_dist,
+-                            back_ferry, dist)
+-            back_nodes = self._read_off(access, back_dist, back_ferry, boarding.node)
+-            del dist, ferry, back_dist, back_ferry
++        n_all = len(access.u)
++        search = self._both_ways_by_shortcuts if access.by_shortcuts else self._both_ways
++        got = search(source, target, budget_seconds, access, boarding)
++        if got is None:
++            return None  # not reachable (or further than MAX_ROUTE_SECONDS)
++        direct, direct_by_ferry, near, out_nodes, back_nodes = got
++        limit = direct + budget_seconds
++        access = access.subset(near)
++        board_h = np.searchsorted(near, boarding.hotspot)
+         # A stop is reached and left the same way: by its ferry landing if the
+         # way there uses it.
+         out, landing = self._access_times(out_nodes, access, source, limit, reverse=False)
+@@ -636,6 +676,74 @@ class DriveTimeGraph:
+             direct_by_ferry=direct_by_ferry,
+         )
+ 
++    def _both_ways(self, source: int, target: int, budget_seconds: float, access: HotspotAccess,
++                   boarding: _Boarding
++                   ) -> tuple[float, bool, np.ndarray, _AtNodes, _AtNodes] | None:
++        """The direct drive's time and whether it takes a ferry, the hotspots
++        that can be on the way, and the searches' values there, out and back."""
++        sec_per_m = 3.6 / GOAL_SPEED_KMH
++        lat_t, lon_t = float(self.node_lat[target]), float(self.node_lon[target])
++        with self._lock:
++            dist, ferry = self._working_arrays()
++            goal_dijkstra(self.indptr, self.indices, self.weights, self.edge_ferry, source,
++                          np.float32(MAX_ROUTE_SECONDS), dist, ferry, self.node_lat,
++                          self.node_lon, lat_t, lon_t, sec_per_m, target, budget_seconds)
++            direct = float(dist[target]) - 1.0
++            if direct < 0:
++                return None
++            direct_by_ferry = bool(ferry[target] & 1)
++            limit = direct + budget_seconds
++            # Only hotspots that can be on the way, from here on.
++            near = np.union1d(self._within(access, limit, source, target), boarding.hotspot)
++            ends = access.ends().subset(near)
++            out_nodes = self._read_off(ends, dist, ferry, boarding.node)
++            back_dist, back_ferry = self._working_arrays()
++            return_dijkstra(self.rev_indptr, self.rev_indices, self.rev_weights,
++                            self.rev_edge_ferry, target, np.float32(limit), back_dist,
++                            back_ferry, dist)
++            back_nodes = self._read_off(ends, back_dist, back_ferry, boarding.node)
++        return direct, direct_by_ferry, near, out_nodes, back_nodes
++
++    def _both_ways_by_shortcuts(
++        self, source: int, target: int, budget_seconds: float, access: HotspotAccess,
++        boarding: _Boarding
++    ) -> tuple[float, bool, np.ndarray, _AtNodes, _AtNodes] | None:
++        """``_both_ways``, with the two searches side by side."""
++        by = access.by_shortcuts
++        assert by is not None
++        out, back = side_by_side(
++            lambda: by.roads.out.search(source, MAX_ROUTE_SECONDS, target, budget_seconds),
++            lambda: by.roads.back.search(target, MAX_ROUTE_SECONDS, source, budget_seconds))
++        direct = out.direct_seconds
++        if not np.isfinite(direct):
++            return None
++        near = np.union1d(self._within(access, direct + budget_seconds, source, target),
++                          boarding.hotspot)
++        side_by_side(
++            lambda: by.roads.out.work_out(out, by.wanted(by.out, near, by.boarding_out)),
++            lambda: by.roads.back.work_out(back, by.wanted(by.back, near, by.boarding_back)))
++        return (direct, out.direct_by_ferry, near,
++                self._read_off(by.out.subset(near), out.dist, out.ferry, by.boarding_out),
++                self._read_off(by.back.subset(near), back.dist, back.ferry, by.boarding_back))
++
++    def prepare(self, access: HotspotAccess) -> None:
++        """Get ready to search for these hotspots through the graph's shortcuts.
++        Without any, or with ones made from another build, searches use every road."""
++        if access.by_shortcuts is not None or not self.has_reverse:
++            return
++        if not shortcuts_usable(self.graph_dir, graph_stamp(self.meta, self.n_nodes,
++                                                            len(self.indices))):
++            logger.warning("No up-to-date shortcuts for %s: long searches will be slow "
++                           "(scripts/prepare_shortcuts.py)", self.graph_dir)
++            return
++        ends, boarding = access.ends(), self._boarding(access).node
++        targets = np.unique(np.concatenate([ends.u, ends.v, ends.land, ends.land_sink, boarding]))
++        roads = RoadShortcuts(self.graph_dir / SHORTCUTS, targets[targets >= 0])
++        out, back = (_Ends(side.at(ends.u), side.at(ends.v), side.at(ends.land),
++                           side.at(ends.land_sink)) for side in (roads.out, roads.back))
++        access.by_shortcuts = _ByShortcuts(roads, out, back, roads.out.at(boarding),
++                                           roads.back.at(boarding))
++
+     def _boarding(self, access: HotspotAccess) -> _Boarding:
+         """Road terminals for each passenger-ferry hotspot (cached on ``access``).
+ 
+@@ -774,12 +882,12 @@ class DriveTimeGraph:
+                 bounded_dijkstra(*graph, source, np.float32(limit), dist, ferry)
+             else:
+                 nearby_dijkstra(*graph, source, np.float32(limit), dist, ferry, *wanted)
+-            out = self._read_off(access, dist, ferry)
++            out = self._read_off(access.ends(), dist, ferry)
+             del dist, ferry
+         return out
+ 
+     @staticmethod
+-    def _read_off(access: HotspotAccess, dist: np.ndarray, ferry: np.ndarray,
++    def _read_off(ends: _Ends, dist: np.ndarray, ferry: np.ndarray,
+                   extra_nodes: np.ndarray | None = None) -> _AtNodes:
+         """A finished search's values at each hotspot's access nodes, and its
+         times at ``extra_nodes`` (time + 1, 0 = not reached)."""
+@@ -790,10 +898,10 @@ class DriveTimeGraph:
+             return out
+ 
+         return _AtNodes(
+-            du=at(access.u, dist), fu=at(access.u, ferry) & 1,
+-            dv=at(access.v, dist), fv=at(access.v, ferry) & 1,
+-            dl=at(access.land, dist), fl=at(access.land, ferry) & 1,
+-            ds=at(access.land_sink, dist),
++            du=at(ends.u, dist), fu=at(ends.u, ferry) & 1,
++            dv=at(ends.v, dist), fv=at(ends.v, ferry) & 1,
++            dl=at(ends.land, dist), fl=at(ends.land, ferry) & 1,
++            ds=at(ends.land_sink, dist),
+             extra=None if extra_nodes is None else np.asarray(dist[extra_nodes]),
+         )
+ 
+@@ -896,3 +1004,4 @@ def compile_kernels() -> None:
+     for cells in (np.int32, np.int64):  # which one depends on the graph
+         _snap_points(np.zeros(1), np.zeros(1), at, at, file([0, 1, 2], np.int32),
+                      file([0, 3], cells), 0.0, 0.0, 0.01, 1, 1, 100.0, 1)
++    compile_shortcut_kernels()
+diff --git a/road_shortcuts.py b/road_shortcuts.py
+new file mode 100644
+index 0000000..29e95d9
+--- /dev/null
++++ b/road_shortcuts.py
+@@ -0,0 +1,373 @@
++"""Searching a road graph through shortcuts worked out ahead of time.
++
++``scripts/prepare_shortcuts.py`` removes the least important places from a
++road graph, round by round, adding a link wherever the quickest way between two
++places left went through one removed. What's left is the *core*: about 1% of the
++places, joined by shortcuts across everything else. A removed place keeps its
++links to the places that outlasted it (*up* links; *down* links for the way in).
++
++So a search climbs the up links from its start, which takes a few hundred
++places, searches the core, and works out the times at hotspots from the places
++above them. It gives the same times as searching every street, to within the
++rounding of 32-bit numbers, and across a continent it's some 40 times quicker.
++"""
++
++import heapq
++import json
++from collections.abc import Callable
++from concurrent.futures import ThreadPoolExecutor
++from dataclasses import dataclass
++from pathlib import Path
++
++import numpy as np
++from numba import njit
++
++# Links as (starts, places, seconds, ferry flags), one run of them per place.
++type Links = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
++
++FOLDER = "shortcuts"  # inside the graph's folder
++# Width of the time slots the core search sorts places into.
++SLOT_SECONDS = 30.0
++
++
++@njit(cache=True, nogil=True)
++def places_above(targets, ip, ix, level):
++    """Every place below the core that the targets' times depend on, themselves
++    included."""
++    seen = {np.int32(-1)}
++    todo = [np.int32(-1)]
++    for t in targets:
++        if t >= 0 and level[t] >= 0 and t not in seen:
++            seen.add(t)
++            todo.append(t)
++    i = 1
++    while i < len(todo):
++        v = todo[i]
++        i += 1
++        for e in range(np.int64(ip[v]), np.int64(ip[v + 1])):
++            u = ix[e]
++            if level[u] >= 0 and u not in seen:
++                seen.add(u)
++                todo.append(u)
++    return np.array(todo, np.int32)[1:]
++
++
++@njit(cache=True, nogil=True)
++def _climb(start, ip, ix, w, f, level):
++    """Times from ``start`` at every place its up links lead to, core places
++    included: (places, seconds, ferry flags)."""
++    places = [np.int64(start)]
++    seconds = [np.float32(0)]
++    ferry = [np.uint8(0)]
++    row = {np.int64(start): 0}
++    todo = [(np.int64(level[start]), 0)]
++    if level[start] < 0:
++        todo.pop()
++    while todo:  # links only lead to later rounds, so a place is final when its turn comes
++        _, i = heapq.heappop(todo)
++        v = places[i]
++        for e in range(np.int64(ip[v]), np.int64(ip[v + 1])):
++            u, t = np.int64(ix[e]), seconds[i] + w[e]
++            if u not in row:
++                row[u] = len(places)
++                places.append(u)
++                seconds.append(t)
++                ferry.append(ferry[i] | f[e])
++                if level[u] >= 0:
++                    heapq.heappush(todo, (np.int64(level[u]), row[u]))
++            elif t < seconds[row[u]]:
++                seconds[row[u]], ferry[row[u]] = t, ferry[i] | f[e]
++    return np.array(places), np.array(seconds), np.array(ferry)
++
++
++@njit(cache=True, nogil=True)
++def _search_core(ip, ix, w, f, starts, start_s, start_f, limit, dist, ferry, ends, end_s, extra):
++    """Shortest times over the core from several starts, up to ``limit``.
++
++    ``dist`` (zeros on entry) gets time + 1, 0 = not reached. With ``ends``,
++    and their seconds on to the destination, the limit comes down to
++    ``extra`` past the quickest way there once it's found.
++    """
++    n_slots = int(limit / SLOT_SECONDS) + 2
++    first = np.full(n_slots, -1, np.int64)
++    room = 1 << 16
++    place, after = np.empty(room, np.int32), np.empty(room, np.int64)
++    n = 0
++    expanded = np.zeros(ip.shape[0] - 1, np.bool_)
++    for i in range(starts.shape[0]):
++        v = starts[i]
++        if start_s[i] <= limit:
++            dist[v], ferry[v] = start_s[i] + np.float32(1), start_f[i]
++            k = int(start_s[i] / SLOT_SECONDS)
++            if n == room:
++                place = np.concatenate((place, np.empty(room, np.int32)))
++                after = np.concatenate((after, np.empty(room, np.int64)))
++                room *= 2
++            place[n], after[n] = v, first[k]
++            first[k] = n
++            n += 1
++    slot = 0
++    while slot < n_slots and slot * SLOT_SECONDS <= limit:
++        while first[slot] >= 0:
++            i = first[slot]
++            first[slot] = after[i]
++            u = place[i]
++            if expanded[u]:  # already, at the time it has now
++                continue
++            expanded[u] = True
++            du = dist[u]
++            for e in range(ip[u], ip[u + 1]):
++                v, t = ix[e], du + w[e]
++                if t - 1 <= limit and (dist[v] == 0 or t < dist[v]):
++                    dist[v], ferry[v] = t, ferry[u] | f[e]
++                    expanded[v] = False
++                    if n == room:
++                        place = np.concatenate((place, np.empty(room, np.int32)))
++                        after = np.concatenate((after, np.empty(room, np.int64)))
++                        room *= 2
++                    k = max(slot, int((t - 1) / SLOT_SECONDS))
++                    place[n], after[n] = v, first[k]
++                    first[k] = n
++                    n += 1
++        slot += 1
++        for i in range(ends.shape[0]):
++            if dist[ends[i]] > 0:
++                limit = min(limit, dist[ends[i]] - 1 + end_s[i] + extra)
++
++
++@njit(cache=True, nogil=True)
++def _work_out(rows, ip, ix, w, f, offset, dist, ferry):
++    """Times at places below the core, in order, from the ones above them.
++    ``rows`` are the ones wanted, or empty for all."""
++    n = rows.shape[0]
++    for j in range(n if n else ip.shape[0] - 1):
++        r = rows[j] if n else j
++        best, flag = dist[offset + r], ferry[offset + r]
++        for e in range(ip[r], ip[r + 1]):
++            du = dist[ix[e]]
++            if du > 0 and (best == 0 or du + w[e] < best):
++                best, flag = du + w[e], ferry[ix[e]] | f[e]
++        dist[offset + r], ferry[offset + r] = best, flag
++
++
++@njit(cache=True, nogil=True)
++def _rows_above(rows, ip, ix, offset, base_ip, base_ix, n_core, wanted, base_wanted):
++    """Mark the rows that ``rows`` (positions, core first) depend on."""
++    todo = [np.int64(-1)]
++    for p in rows:
++        todo.append(np.int64(p))
++    while len(todo) > 1:
++        p = todo.pop()
++        if p < n_core:
++            continue
++        if p < offset:
++            r = p - n_core
++            if base_wanted[r]:
++                continue
++            base_wanted[r] = True
++            for e in range(base_ip[r], base_ip[r + 1]):
++                todo.append(np.int64(base_ix[e]))
++        else:
++            r = p - offset
++            if wanted[r]:
++                continue
++            wanted[r] = True
++            for e in range(ip[r], ip[r + 1]):
++                todo.append(np.int64(ix[e]))
++
++
++@dataclass
++class Layer:
++    """Places below the core, latest round first, each with its links from the
++    places above as positions: the core's, then the base layer's, then this one's."""
++
++    places: np.ndarray
++    ip: np.ndarray
++    ix: np.ndarray
++    w: np.ndarray
++    f: np.ndarray
++
++
++def _frozen(arr: np.ndarray) -> np.ndarray:
++    arr.flags.writeable = False  # like a loaded file, so numba compiles once
++    return arr
++
++
++class Lookup:
++    """Positions of places, from sorted copies rather than an array as long as the graph."""
++
++    def __init__(self) -> None:
++        self.parts: list[tuple[np.ndarray, np.ndarray | None, int]] = []
++        self.size = 0
++
++    def add(self, places: np.ndarray) -> None:
++        order = None
++        if len(places) > 1 and not (places[1:] > places[:-1]).all():
++            order = np.argsort(places).astype(np.int32)
++            places = places[order]
++        self.parts.append((places, order, self.size))
++        self.size += len(places if order is None else order)
++
++    def __call__(self, places: np.ndarray) -> np.ndarray:
++        """Position of each place, -1 if it has none."""
++        out = np.full(len(places), -1, np.int64)
++        for known, order, offset in self.parts:
++            if not len(known):
++                continue
++            at = np.minimum(np.searchsorted(known, places), len(known) - 1)
++            hit = known[at] == places
++            out[hit] = offset + (at[hit] if order is None else order[at[hit]])
++        return out
++
++
++def make_layer(targets: np.ndarray, links: Links, level: np.ndarray, lookup: Lookup) -> Layer:
++    """The places ``targets`` depend on that ``lookup`` doesn't have yet, which
++    get added to it."""
++    ip, ix, w, f = links
++    places = places_above(targets.astype(np.int32), ip, ix, level)
++    places = places[lookup(places) < 0]
++    places = places[np.lexsort((places, -level[places].astype(np.int32)))]
++    lookup.add(places)
++    starts = ip[places].astype(np.int64)
++    counts = ip[places + 1].astype(np.int64) - starts
++    offsets = np.concatenate([[0], np.cumsum(counts)])
++    at = np.repeat(starts - offsets[:-1], counts) + np.arange(offsets[-1])
++    return Layer(_frozen(places), _frozen(offsets), _frozen(lookup(ix[at]).astype(np.int32)),
++                 _frozen(np.asarray(w[at])), _frozen(np.asarray(f[at])))
++
++
++def links_of(files: dict[str, np.ndarray], name: str) -> Links:
++    return (files[f"{name}_ip"], files[f"{name}_ix"], files[f"{name}_w"], files[f"{name}_f"])
++
++
++@dataclass
++class Found:
++    """A search's values, by position."""
++
++    dist: np.ndarray  # time + 1, 0 = not reached
++    ferry: np.ndarray
++    # To the search's ``end``: inf if there's no way.
++    direct_seconds: float = np.inf
++    direct_by_ferry: bool = False
++
++
++class _Side:
++    """Searching one way: out from a place, or back to one."""
++
++    def __init__(self, files: dict[str, np.ndarray], core_ids: np.ndarray, back: bool,
++                 targets: np.ndarray):
++        up, down, core = ("down", "up", "rcore") if back else ("up", "down", "core")
++        self.level = files["level"]
++        self.up, self.down, self.core = (links_of(files, name) for name in (up, down, core))
++        self.n_core = len(core_ids)
++        self.at = Lookup()
++        self.at.add(core_ids)
++        name = "base_back" if back else "base_out"
++        self.base = Layer(*(files[f"{name}_{k}"] for k in ("places", "ip", "ix", "w", "f")))
++        self.at.add(self.base.places)
++        # Hotspots added since the graph was built, and ferry terminals.
++        self.newer = make_layer(targets[self.at(targets) < 0], self.down, self.level, self.at)
++
++    def search(self, start: int, limit: float, end: int | None = None,
++               extra: float = 0.0) -> Found:
++        """Search the core for the times from ``start`` (or to it), up to ``limit``.
++
++        With ``end``, stops ``extra`` seconds past the drive there. Call
++        ``work_out`` for the places below the core.
++        """
++        places, seconds, ferry = _climb(start, *self.up, self.level)
++        at = self.at(places)
++        in_core = (at >= 0) & (at < self.n_core)
++        found = Found(np.zeros(self.at.size, np.float32), np.zeros(self.at.size, np.uint8))
++        ends, end_s, end_f = np.empty(0, np.int64), np.empty(0, np.float32), np.empty(0, np.uint8)
++        if end is not None:
++            end_places, end_s, end_f = _climb(end, *self.down, self.level)
++            # The ways that never reach the core.
++            _, i, j = np.intersect1d(places, end_places, return_indices=True)
++            if len(i):
++                k = int(np.argmin(seconds[i] + end_s[j]))
++                found.direct_seconds = float(seconds[i[k]]) + float(end_s[j[k]])
++                found.direct_by_ferry = bool(ferry[i[k]] | end_f[j[k]])
++                limit = min(limit, found.direct_seconds + extra)
++            ends = self.at(end_places)
++            keep = (ends >= 0) & (ends < self.n_core)
++            ends, end_s, end_f = ends[keep], end_s[keep], end_f[keep]
++        _search_core(*self.core, at[in_core], seconds[in_core], ferry[in_core], float(limit),
++                     found.dist, found.ferry, ends, end_s, float(extra))
++        if len(ends):
++            there = found.dist[ends].astype(np.float64)
++            t = np.where(there > 0, there - 1 + end_s, np.inf)
++            k = int(np.argmin(t))
++            if t[k] < found.direct_seconds:
++                found.direct_seconds = float(t[k])
++                found.direct_by_ferry = bool(found.ferry[ends[k]] | end_f[k])
++        below = at >= self.n_core
++        found.dist[at[below]], found.ferry[at[below]] = seconds[below] + 1, ferry[below]
++        return found
++
++    def work_out(self, found: Found, rows: np.ndarray | None = None) -> None:
++        """Fill in the times below the core, all of them or what ``rows`` need."""
++        n_base, n_newer = len(self.base.places), len(self.newer.places)
++        offset = self.n_core + n_base
++        base_rows = newer_rows = np.empty(0, np.int64)
++        if rows is not None:
++            base_wanted, newer_wanted = np.zeros(n_base, np.bool_), np.zeros(n_newer, np.bool_)
++            _rows_above(rows, self.newer.ip, self.newer.ix, offset, self.base.ip, self.base.ix,
++                        self.n_core, newer_wanted, base_wanted)
++            base_rows, newer_rows = np.flatnonzero(base_wanted), np.flatnonzero(newer_wanted)
++        for layer, first, wanted in ((self.base, self.n_core, base_rows),
++                                     (self.newer, offset, newer_rows)):
++            if rows is None or len(wanted):
++                _work_out(wanted, layer.ip, layer.ix, layer.w, layer.f, first, found.dist,
++                          found.ferry)
++
++
++class RoadShortcuts:
++    """A graph's prepared shortcuts, for times at ``targets`` (road places)."""
++
++    def __init__(self, folder: Path, targets: np.ndarray):
++        files = {p.stem: np.asarray(np.load(p, mmap_mode="r")) for p in folder.glob("*.npy")}
++        self.out, self.back = (_Side(files, files["core_ids"], back, targets)
++                               for back in (False, True))
++
++
++def side_by_side[A, B](first: Callable[[], A], second: Callable[[], B]) -> tuple[A, B]:
++    """Both at once: the searches leave Python's lock free."""
++    with ThreadPoolExecutor(1) as pool:
++        later = pool.submit(second)
++        return first(), later.result()
++
++
++def graph_stamp(meta: dict, n_nodes: int, n_links: int) -> dict:
++    """What ties shortcuts to the graph they were made from."""
++    return {"n_nodes": n_nodes, "n_links": n_links, "built_at": meta.get("built_at"),
++            "reweighted_at": meta.get("reweighted_at")}
++
++
++def usable(graph_dir: Path, stamp: dict) -> bool:
++    """Whether the graph has shortcuts, made from it as it is now."""
++    done = graph_dir / FOLDER / "done.json"
++    return done.exists() and json.loads(done.read_text())["graph"] == stamp
++
++
++def compile_kernels() -> None:
++    """Run each compiled search once (see ``drive_time.compile_kernels``)."""
++    def file(values, dtype):
++        return _frozen(np.array(values, dtype))
++
++    # Place 0 is below the core, which is places 1 and 2.
++    links = {"ix": file([1], np.int32), "w": file([1], np.float32), "f": file([0], np.uint8)}
++    below = {"ip": file([0, 1, 1, 1], np.uint32), **links}
++    core = {"ip": file([0, 1, 1], np.int64), **links}
++    files = {"level": file([0, -1, -1], np.int16), "core_ids": file([1, 2], np.int32)}
++    for names, arrays in ((("up", "down"), below), (("core", "rcore"), core)):
++        files |= {f"{name}_{k}": arr for name in names for k, arr in arrays.items()}
++    for name in ("base_out", "base_back"):
++        files |= {f"{name}_{k}": v for k, v in
++                  (("places", file([], np.int32)), ("ip", file([0], np.int64)),
++                   ("ix", file([], np.int32)), ("w", file([], np.float32)),
++                   ("f", file([], np.uint8)))}
++    side = _Side(files, files["core_ids"], False, np.array([0]))
++    found = side.search(0, 9.0, 1, 1.0)
++    side.work_out(found, np.array([2]))
++    side.work_out(found)
+diff --git a/scripts/build_drive_graph.py b/scripts/build_drive_graph.py
+index a24afda..be0d330 100644
+--- a/scripts/build_drive_graph.py
++++ b/scripts/build_drive_graph.py
+@@ -956,6 +956,8 @@ def main(argv: list[str] | None = None) -> None:
+                                     "North America calibration), e.g. scripts/drive_models/*.json")
+     ap.add_argument("--countries", help="Natural Earth admin-0 countries GeoJSON (needed for a "
+                                         "model with country groups; see country_grid.py)")
++    ap.add_argument("--no-shortcuts", action="store_true",
++                    help="leave out the last step, prepare_shortcuts.py")
+     args = ap.parse_args(argv)
+     model = None
+     if args.model:
+@@ -963,6 +965,10 @@ def main(argv: list[str] | None = None) -> None:
+         model = {**default_model(), **json.loads(Path(args.model).read_text())}
+     build(args.pbf, args.db, args.out, with_locations=args.with_locations, model=model,
+           countries_geojson=args.countries)
++    if not args.no_shortcuts:
++        import prepare_shortcuts  # needs the app's requirements too
++
++        prepare_shortcuts.prepare(args.out)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/scripts/prepare_shortcuts.py b/scripts/prepare_shortcuts.py
+new file mode 100644
+index 0000000..9c94847
+--- /dev/null
++++ b/scripts/prepare_shortcuts.py
+@@ -0,0 +1,523 @@
++"""Work out shortcuts across a road graph ahead of time, so long searches are quick.
++
++    python scripts/prepare_shortcuts.py <graph_dir>
++
++Writes ``<graph_dir>/shortcuts/``, which the app uses as soon as it's there (see
++``road_shortcuts.py`` for how). ``build_drive_graph.py`` and
++``reweight_drive_graph.py`` run this at the end; run it by hand for a graph built
++before. North America takes about 4 minutes, 3 GB of memory and 8 GB of free disk,
++3 GB of it for the result.
++
++Each round picks places that no other picked place is linked to, the ones that
++cost the fewest new links first, and takes them out. Before linking two of a
++place's neighbours to each other, a small search looks for another way at least as
++quick. Rounds go on until about 1% of the places are left.
++"""
++
++import argparse
++import gc
++import json
++import shutil
++import sys
++import tempfile
++import time
++from pathlib import Path
++
++import numpy as np
++from numba import get_num_threads, get_thread_id, njit, prange
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++import drive_time  # noqa: E402
++import road_shortcuts  # noqa: E402
++from road_shortcuts import Links  # noqa: E402
++
++CORE_SHARE = 0.01
++# Places the search for another way settles before giving up (and adding a link).
++WITNESS_PLACES = 40
++# Places with more links than this stay in the core.
++MAX_LINKS = 24
++# Stop when a round takes out less than this share of what's left.
++MIN_GAIN = 0.02
++BATCH = 1_000_000
++# Working arrays over this size go to temporary files.
++SCRATCH_BYTES = 100_000_000
++HASH = 2654435761
++
++
++@njit(cache=True, parallel=True)
++def _choose(n, ip, ix, rp, rx, depth, max_deg):
++    """This round's places: each costs less to take out than all its neighbours."""
++    pri = np.empty(n, np.float32)
++    for v in prange(n):
++        i, o = rp[v + 1] - rp[v], ip[v + 1] - ip[v]
++        # Pairs that are the same neighbour make no shortcut.
++        same = 0
++        a, b = ip[v], rp[v]
++        while a < ip[v + 1] and b < rp[v + 1]:
++            if ix[a] == rx[b]:
++                same += 1
++                a += 1
++                b += 1
++            elif ix[a] < rx[b]:
++                a += 1
++            else:
++                b += 1
++        pairs = i * o - same
++        pri[v] = np.inf if max(i, o) > max_deg else 2.0 * pairs - (i + o) + depth[v]
++    sel = np.zeros(n, np.uint8)
++    for v in prange(n):
++        p = pri[v]
++        if p == np.inf:
++            continue
++        hv = (v * HASH) & 0xFFFFFFFF
++        ok = True
++        for arr_p, arr_x in ((ip, ix), (rp, rx)):
++            for e in range(arr_p[v], arr_p[v + 1]):
++                u = arr_x[e]
++                if pri[u] < p or (pri[u] == p and ((u * HASH) & 0xFFFFFFFF) < hv):
++                    ok = False
++                    break
++            if not ok:
++                break
++        sel[v] = ok
++    return sel, pri
++
++
++@njit(cache=True)
++def _witness(ip, ix, w, sel, u, bound, settle, keys, d, state, heap_k, heap_v, touched):
++    """Small search from u that avoids the picked places. Leaves the times found in
++    a hash table (``keys``, ``d``) and returns how many slots of it it touched."""
++    mask = keys.shape[0] - 1
++    nt = 0
++    s = (u * HASH) & mask
++    keys[s] = u
++    d[s] = 0.0
++    state[s] = 0
++    touched[nt] = s
++    nt += 1
++    heap_k[0] = 0.0
++    heap_v[0] = s
++    size = 1
++    done = 0
++    while size > 0 and done < settle:
++        key, s = heap_k[0], heap_v[0]
++        size -= 1
++        k, v = heap_k[size], heap_v[size]
++        i = 0
++        while True:
++            c = 2 * i + 1
++            if c >= size:
++                break
++            if c + 1 < size and heap_k[c + 1] < heap_k[c]:
++                c += 1
++            if k <= heap_k[c]:
++                break
++            heap_k[i] = heap_k[c]
++            heap_v[i] = heap_v[c]
++            i = c
++        heap_k[i] = k
++        heap_v[i] = v
++        if state[s] or key > d[s]:
++            continue
++        state[s] = 1
++        done += 1
++        x = keys[s]
++        for e in range(ip[x], ip[x + 1]):
++            y = ix[e]
++            if sel[y]:
++                continue
++            nd = key + w[e]
++            if nd > bound:
++                continue
++            t = (y * HASH) & mask
++            while keys[t] != -1 and keys[t] != y:
++                t = (t + 1) & mask
++            if keys[t] == -1:
++                if nt >= touched.shape[0] or size >= heap_k.shape[0] - 1:
++                    continue
++                keys[t] = y
++                d[t] = nd
++                state[t] = 0
++                touched[nt] = t
++                nt += 1
++            elif nd < d[t]:
++                if size >= heap_k.shape[0] - 1:
++                    continue
++                d[t] = nd
++            else:
++                continue
++            i = size
++            size += 1
++            while i > 0:
++                p = (i - 1) >> 1
++                if heap_k[p] <= nd:
++                    break
++                heap_k[i] = heap_k[p]
++                heap_v[i] = heap_v[p]
++                i = p
++            heap_k[i] = nd
++            heap_v[i] = t
++    return nt
++
++
++@njit(cache=True, parallel=True)
++def _shortcuts(nodes, offs, ip, ix, w, f, rp, rx, rw, rf, sel, settle, src, dst, sw, sf, cnt):
++    """Shortcuts for each picked place, into its slice of the output."""
++    T = get_num_threads()
++    H = 4096
++    keys = np.full((T, H), -1, np.int64)
++    d = np.empty((T, H), np.float32)
++    st = np.empty((T, H), np.uint8)
++    hk = np.empty((T, H), np.float32)
++    hv = np.empty((T, H), np.int64)
++    tc = np.empty((T, H // 2), np.int64)
++    for j in prange(nodes.shape[0]):
++        t = get_thread_id()
++        v = nodes[j]
++        out = offs[j]
++        c = 0
++        o0, o1 = ip[v], ip[v + 1]
++        top = np.float32(0)
++        for e in range(o0, o1):
++            top = max(top, w[e])
++        for a in range(rp[v], rp[v + 1]):
++            u = rx[a]
++            if u == v:
++                continue
++            n_other = 0
++            for e in range(o0, o1):
++                n_other += ix[e] != u
++            if n_other == 0:
++                continue
++            nt = _witness(ip, ix, w, sel, u, rw[a] + top, settle, keys[t], d[t], st[t], hk[t],
++                          hv[t], tc[t])
++            for e in range(o0, o1):
++                x = ix[e]
++                if x == u or x == v:  # noqa: SIM109 (numba has no mixed-type "in")
++                    continue
++                cand = rw[a] + w[e]
++                s = (x * HASH) & (H - 1)
++                while keys[t, s] != -1 and keys[t, s] != x:
++                    s = (s + 1) & (H - 1)
++                if keys[t, s] == x and d[t, s] <= cand:
++                    continue
++                src[out + c] = u
++                dst[out + c] = x
++                sw[out + c] = cand
++                sf[out + c] = rf[a] | f[e]
++                c += 1
++            for k in range(nt):
++                keys[t, tc[t, k]] = -1
++        cnt[j] = c
++
++
++class Scratch:
++    """Big working arrays in temporary files, so the OS can page them out.
++    Each file goes when its array does."""
++
++    def __init__(self, folder, at_least=100_000_000):
++        self.folder, self.at_least = folder, at_least
++
++    def __call__(self, n, dtype):
++        if n * np.dtype(dtype).itemsize < self.at_least:
++            return np.empty(n, dtype)
++        with tempfile.TemporaryFile(dir=self.folder) as f:
++            return np.asarray(np.memmap(f, dtype, "w+", shape=(int(n),)))
++
++
++@njit(cache=True, parallel=True)
++def _count(new, ip, ix, c):
++    for v in prange(new.shape[0]):
++        if new[v] >= 0:
++            k = 0
++            for e in range(ip[v], ip[v + 1]):
++                k += new[ix[e]] >= 0
++            c[new[v] + 1] = k
++
++
++@njit(cache=True)
++def _count_more(new, src, c):
++    for s in src:
++        c[new[s] + 1] += 1
++
++
++@njit(cache=True)
++def _sums(c):
++    for i in range(1, c.shape[0]):
++        c[i] += c[i - 1]
++
++
++@njit(cache=True, parallel=True)
++def _fill(new, ip, ix, w, f, c, fill, X, W, F):
++    for v in prange(new.shape[0]):
++        a = new[v]
++        if a >= 0:
++            k = c[a]
++            for e in range(ip[v], ip[v + 1]):
++                b = new[ix[e]]
++                if b >= 0:
++                    X[k] = b
++                    W[k] = w[e]
++                    F[k] = f[e]
++                    k += 1
++            fill[a] = k - c[a]
++
++
++@njit(cache=True)
++def _fill_more(new, src, dst, sw, sf, c, fill, X, W, F):
++    for i in range(src.shape[0]):
++        a = new[src[i]]
++        k = c[a] + fill[a]
++        fill[a] += 1
++        X[k] = new[dst[i]]
++        W[k] = sw[i]
++        F[k] = sf[i]
++
++
++@njit(cache=True, parallel=True)
++def _tidy(n, c, X, W, F, size):
++    """Sort each place's links by (target, weight) and keep the best of each."""
++    for a in prange(n):
++        lo, hi = c[a], c[a + 1]
++        for i in range(lo + 1, hi):
++            x, y, z = X[i], W[i], F[i]
++            j = i
++            while j > lo and (X[j - 1] > x or (X[j - 1] == x and W[j - 1] > y)):
++                X[j] = X[j - 1]
++                W[j] = W[j - 1]
++                F[j] = F[j - 1]
++                j -= 1
++            X[j] = x
++            W[j] = y
++            F[j] = z
++        k = lo
++        for i in range(lo, hi):
++            if X[i] != a and (k == lo or X[k - 1] != X[i]):
++                X[k] = X[i]
++                W[k] = W[i]
++                F[k] = F[i]
++                k += 1
++        size[a + 1] = k - lo
++
++
++@njit(cache=True, parallel=True)
++def _pack(n, c, q, X, W, F, X2, W2, F2):
++    for a in prange(n):
++        k = q[a + 1] - q[a]
++        X2[q[a]:q[a] + k] = X[c[a]:c[a] + k]
++        W2[q[a]:q[a] + k] = W[c[a]:c[a] + k]
++        F2[q[a]:q[a] + k] = F[c[a]:c[a] + k]
++
++
++def _bucket(scratch: Scratch, n: int, new: np.ndarray, links: Links, src: np.ndarray,
++            dst: np.ndarray, sw: np.ndarray, sf: np.ndarray) -> Links:
++    """Remaining links plus shortcuts as a sorted, deduplicated CSR."""
++    ip, ix, w, f = links
++    c = scratch(n + 1, np.int64)
++    c[:] = 0
++    _count(new, ip, ix, c)
++    _count_more(new, src, c)
++    _sums(c)
++    X, W, F = scratch(c[n], np.int32), scratch(c[n], np.float32), scratch(c[n], np.uint8)
++    fill = np.zeros(n, np.int32)
++    _fill(new, ip, ix, w, f, c, fill, X, W, F)
++    _fill_more(new, src, dst, sw, sf, c, fill, X, W, F)
++    del fill
++    q = scratch(n + 1, np.int64)
++    q[:] = 0
++    _tidy(n, c, X, W, F, q)
++    _sums(q)
++    X2, W2, F2 = scratch(q[n], np.int32), scratch(q[n], np.float32), scratch(q[n], np.uint8)
++    _pack(n, c, q, X, W, F, X2, W2, F2)
++    return q, X2, W2, F2
++
++
++@njit(cache=True, parallel=True)
++def _take(nodes, ids, ip, ix, w, f, o, X, W, F):
++    """Picked places' links, neighbours by their number in the whole graph."""
++    for j in prange(nodes.shape[0]):
++        k = o[j]
++        for e in range(ip[nodes[j]], ip[nodes[j] + 1]):
++            X[k] = ids[ix[e]]
++            W[k] = w[e]
++            F[k] = f[e]
++            k += 1
++
++
++@njit(cache=True, parallel=True)
++def _deepen(nodes, ip, ix, rp, rx, depth):
++    for j in prange(nodes.shape[0]):  # threads may race here, but it's only a priority
++        v = nodes[j]
++        for e in range(ip[v], ip[v + 1]):
++            depth[ix[e]] = max(depth[ix[e]], depth[v] + 1)
++        for e in range(rp[v], rp[v + 1]):
++            depth[rx[e]] = max(depth[rx[e]], depth[v] + 1)
++
++
++@njit(cache=True, parallel=True)
++def _mask(offs, cnt):
++    k = np.zeros(offs[-1], np.bool_)
++    for j in prange(cnt.shape[0]):
++        k[offs[j]:offs[j] + cnt[j]] = True
++    return k
++
++
++@njit(cache=True, parallel=True)
++def _place(q, X, W, F, nodes, o, x, w, f):
++    for j in prange(nodes.shape[0]):
++        a = q[nodes[j]]
++        k = o[j + 1] - o[j]
++        X[a:a + k] = x[o[j]:o[j + 1]]
++        W[a:a + k] = w[o[j]:o[j + 1]]
++        F[a:a + k] = f[o[j]:o[j + 1]]
++
++
++def contract(out_links: Links, in_links: Links, folder: Path, core_share: float = CORE_SHARE,
++             log=print) -> np.ndarray:
++    """Take places out round by round and write what's left and each place's
++    links to ``folder``. Links are (starts, places, seconds, ferry flags), by the
++    place they leave and by the place they lead to. Returns the core's places."""
++    scratch = Scratch(folder, SCRATCH_BYTES)
++    N = len(out_links[0]) - 1
++    t0 = time.time()
++    g, r = out_links, in_links
++    ids = np.arange(N, dtype=np.int32)
++    depth = np.zeros(N, np.float32)
++    level = np.full(N, -1, np.int16)  # the round a place went in, -1 = core
++    parts: dict[str, list] = {"up": [], "down": []}
++    rnd = 0
++
++    def save(name, arr):
++        np.save(folder / f"{name}.npy", arr)
++
++    while True:
++        n = len(ids)
++        sel, _ = _choose(n, g[0], g[1], r[0], r[1], depth, MAX_LINKS)
++        nodes = np.flatnonzero(sel)
++        if n <= core_share * N or len(nodes) < MIN_GAIN * n:
++            break
++        deg_i = r[0][nodes + 1] - r[0][nodes]
++        deg_o = g[0][nodes + 1] - g[0][nodes]
++        new_links = []
++        for lo in range(0, len(nodes), BATCH):
++            b = nodes[lo:lo + BATCH]
++            offs = np.r_[0, np.cumsum(deg_i[lo:lo + BATCH] * deg_o[lo:lo + BATCH])]
++            S = np.empty(offs[-1], np.int32)
++            D = np.empty(offs[-1], np.int32)
++            SW = np.empty(offs[-1], np.float32)
++            SF = np.empty(offs[-1], np.uint8)
++            cnt = np.zeros(len(b), np.int64)
++            _shortcuts(b, offs, *g, *r, sel, WITNESS_PLACES, S, D, SW, SF, cnt)
++            keep = _mask(offs, cnt)
++            new_links.append((S[keep], D[keep], SW[keep], SF[keep]))
++            del S, D, SW, SF, keep
++        S, D, SW, SF = (np.concatenate(x) for x in zip(*new_links, strict=True))
++        del new_links
++        for name, side, deg in (("up", g, deg_o), ("down", r, deg_i)):
++            o = np.r_[0, np.cumsum(deg)]
++            out = scratch(o[-1], np.int32), scratch(o[-1], np.float32), scratch(o[-1], np.uint8)
++            _take(nodes, ids, *side, o, *out)
++            parts[name].append((ids[nodes], o, *out))
++        level[ids[nodes]] = rnd
++        _deepen(nodes, g[0], g[1], r[0], r[1], depth)
++        new = np.full(n, -1, np.int32)
++        left = np.flatnonzero(sel == 0)
++        new[left] = np.arange(len(left), dtype=np.int32)
++        del nodes, deg_i, deg_o, sel, out, side
++        g = _bucket(scratch, len(left), new, g, S, D, SW, SF)
++        r = _bucket(scratch, len(left), new, r, D, S, SW, SF)
++        ids, depth = ids[left], depth[left]
++        rnd += 1
++        log(f"round {rnd}: {len(left):,} left, {len(g[1]):,} links "
++            f"({len(g[1]) / max(len(left), 1):.1f} each), {len(S):,} shortcuts, "
++            f"{time.time() - t0:.0f} s")
++        del S, D, SW, SF, new, left
++        gc.collect()
++    save("level", level)
++    save("core_ids", ids)
++    for core, arrs in (("core", g), ("rcore", r)):
++        for k, v in zip(("ip", "ix", "w", "f"), arrs, strict=True):
++            save(f"{core}_{k}", v)
++    total = {}
++    for name in ("up", "down"):
++        q = np.zeros(N + 1, np.int64)
++        for p in parts[name]:
++            q[p[0] + 1] = np.diff(p[1])
++        _sums(q)
++        total[name] = int(q[-1])
++        final = [np.lib.format.open_memmap(folder / f"{name}_{k}.npy", "w+", t, (total[name],))
++               for k, t in (("ix", np.int32), ("w", np.float32), ("f", np.uint8))]
++        while parts[name]:
++            _place(q, *(np.asarray(x) for x in final), *parts[name].pop())
++        del final
++        if total[name] >= 2**32:
++            raise RuntimeError("too many links for 32-bit starts")
++        save(f"{name}_ip", q.astype(np.uint32))
++    log(f"done: core {len(ids):,} of {N:,}, {len(g[1]):,} core links, {total['up']:,} up, "
++        f"{total['down']:,} down, {time.time() - t0:.0f} s")
++    return ids
++
++
++@njit(cache=True, parallel=True)
++def _flag_reversed(ip, ix, f, rp, rx, out):
++    """Ferry flags for the links by the place they lead to."""
++    for v in prange(rp.shape[0] - 1):
++        for e in range(rp[v], rp[v + 1]):
++            u = rx[e]
++            for k in range(ip[u], ip[u + 1]):
++                if ix[k] == v and f[k]:
++                    out[e] = 1
++                    break
++
++
++def prepare(graph_dir: str | Path, core_share: float = CORE_SHARE, log=print) -> None:
++    """Write ``graph_dir``'s shortcuts, replacing any it has once they're done."""
++    graph_dir = Path(graph_dir)
++    g = drive_time.DriveTimeGraph(graph_dir)
++    if not g.has_reverse:
++        raise RuntimeError(f"{graph_dir} has no reversed graph; rebuild it")
++    final = graph_dir / road_shortcuts.FOLDER
++    folder = final.with_name(final.name + ".tmp")
++    if folder.exists():
++        shutil.rmtree(folder)
++    folder.mkdir()
++
++    rev_ferry = g.rev_edge_ferry
++    if not (graph_dir / "rev_edge_ferry.npy").exists():  # graphs built before Dec 2026
++        rev_ferry = np.zeros(len(g.rev_indices), np.uint8)
++        _flag_reversed(g.indptr, g.indices, g.edge_ferry, g.rev_indptr, g.rev_indices, rev_ferry)
++    core_ids = contract((g.indptr, g.indices, g.weights, g.edge_ferry),
++                        (g.rev_indptr, g.rev_indices, g.rev_weights, rev_ferry), folder,
++                        core_share, log)
++
++    # What the graph's own hotspots need, so the app doesn't have to look it up.
++    targets = np.unique(np.concatenate([g._hs_u, g._hs_v, g._hs_land, g._hs_land_sink]))
++    targets = targets[targets >= 0]
++
++    files = {p.stem: np.asarray(np.load(p, mmap_mode="r")) for p in folder.glob("*.npy")}
++    for name, links in (("base_out", "down"), ("base_back", "up")):
++        lookup = road_shortcuts.Lookup()
++        lookup.add(core_ids)
++        layer = road_shortcuts.make_layer(
++            targets, road_shortcuts.links_of(files, links), files["level"], lookup)
++        for k in ("places", "ip", "ix", "w", "f"):
++            np.save(folder / f"{name}_{k}.npy", getattr(layer, k))
++    del layer, files
++    gc.collect()  # Windows can't rename a folder with files still open in it
++    (folder / "done.json").write_text(json.dumps(
++        {"graph": road_shortcuts.graph_stamp(g.meta, g.n_nodes, len(g.indices)),
++         "core_places": len(core_ids)}, indent=2))
++    if final.exists():
++        shutil.rmtree(final)
++    folder.rename(final)
++    log(f"wrote {final}")
++
++
++def main(argv: list[str] | None = None) -> None:
++    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
++    ap.add_argument("graph_dir")
++    prepare(ap.parse_args(argv).graph_dir)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/reweight_drive_graph.py b/scripts/reweight_drive_graph.py
+index 286ffa7..b2aafc2 100644
+--- a/scripts/reweight_drive_graph.py
++++ b/scripts/reweight_drive_graph.py
+@@ -162,6 +162,9 @@ def main(argv: list[str] | None = None) -> None:
+     model = {**default_model(), **json.loads(Path(a.model_json).read_text())}
+     reweight(a.graph_dir, model, a.out_dir, a.artifacts)
+     print(f"wrote {a.out_dir}")
++    import prepare_shortcuts  # the old ones are for the old weights
++
++    prepare_shortcuts.prepare(a.out_dir)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_road_shortcuts.py b/tests/test_road_shortcuts.py
+new file mode 100644
+index 0000000..d9bea1a
+--- /dev/null
++++ b/tests/test_road_shortcuts.py
+@@ -0,0 +1,138 @@
++"""Searches through prepared shortcuts against searches over every road."""
++
++import json
++import sys
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++import pytest
++from test_route import write_graph
++
++import drive_time
++import road_shortcuts
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
++import prepare_shortcuts  # noqa: E402
++
++SIDE = 45  # places along each side of the made-up town
++
++
++@pytest.fixture(scope="module")
++def town(tmp_path_factory):
++    """Streets with gaps, one-way roads, faster roads, car ferries, and
++    hotspots along roads, at ferry landings and newer than the graph."""
++    rng = np.random.default_rng(3)
++    n = SIDE * SIDE
++    row, col = np.arange(n) // SIDE, np.arange(n) % SIDE
++    lat = 44 + 0.01 * row + rng.normal(0, 0.001, n)
++    lon = -73 + 0.014 * col + rng.normal(0, 0.001, n)
++    edges, ferries = [], []
++    for a, b, line in [(i, i + 1, row[i]) for i in range(n) if col[i] < SIDE - 1] + [
++            (i, i + SIDE, col[i]) for i in range(n - SIDE)]:
++        kind = rng.random()
++        if line % 9 and kind < 0.3:
++            continue
++        seconds = 1150 * rng.uniform(1, 1.2) / ((100 if line % 9 == 0 else 40) / 3.6)
++        ferry = kind > 0.995
++        edges.append((a, b, seconds + 900 * ferry))
++        if kind < 0.9 or ferry:  # the rest are one-way
++            edges.append((b, a, seconds + 900 * ferry))
++        if ferry:
++            ferries += [(a, b), (b, a)]
++    roads = [e for e in edges if (e[0], e[1]) not in set(ferries)]
++    two_way = {(a, b) for a, b, _ in roads}
++    coords = list(zip(lat, lon, strict=True))
++    hotspots, landings = [], {}
++    for k in range(600):
++        a, b, seconds = roads[rng.integers(len(roads))]
++        part = rng.random()
++        hotspots.append((k, a, b, seconds * part, seconds * (1 - part), (b, a) in two_way))
++    for k in range(5):  # passenger ferries to landings off the road network
++        pier = int(rng.integers(n))
++        coords.append((lat[pier] + 0.01, lon[pier] + 0.01))
++        edges.append((pier, n + k, 1500.0))
++        ferries.append((pier, n + k))
++        landings[k] = (pier, n + k, 200.0)
++    folder = tmp_path_factory.mktemp("town") / "graph"
++    graph = write_graph(folder, coords, edges, hotspots, ferries, landings)
++    prepare_shortcuts.prepare(folder, core_share=0.05, log=lambda *_: None)
++    ids = np.arange(640)  # the last 40 aren't in the graph
++    where = rng.integers(0, n, len(ids))
++    return graph, ids, lat[where], lon[where]
++
++
++def _both(town):
++    graph, *hotspots = town
++    plain, quick = graph.hotspot_positions(*hotspots), graph.hotspot_positions(*hotspots)
++    graph.prepare(quick)
++    assert quick.by_shortcuts is not None
++    return graph, plain, quick
++
++
++def _same(a, b, limit):
++    """Equal to within rounding, but for what's right at the limit."""
++    a, b = np.nan_to_num(a, posinf=limit), np.nan_to_num(b, posinf=limit)
++    np.testing.assert_allclose(a, b, atol=0.05)
++
++
++@pytest.mark.parametrize("few", [0.0, 1.0])  # always everything, always only what's needed
++@pytest.mark.parametrize("minutes", [8, 25, 200])
++def test_drive_times_match_a_search_over_every_road(town, monkeypatch, few, minutes):
++    monkeypatch.setattr(drive_time, "FEW_HOTSPOTS", few)
++    graph, plain, quick = _both(town)
++    for lat, lon in ((44.05, -72.9), (44.22, -72.7), (44.4, -72.45)):
++        a = graph.reachable(lat, lon, minutes * 60, plain)
++        b = graph.reachable(lat, lon, minutes * 60, quick)
++        assert np.isfinite(a.seconds).any()
++        _same(a.seconds, b.seconds, minutes * 60)
++        reached = np.isfinite(a.seconds) & np.isfinite(b.seconds)
++        for field in ("by_ferry", "via_landing", "off_road_m"):
++            np.testing.assert_array_equal(getattr(a, field)[reached], getattr(b, field)[reached])
++
++
++@pytest.mark.parametrize("few", [0.0, 1.0])
++@pytest.mark.parametrize("extra", [5, 40, 300])
++def test_route_detours_match_a_search_over_every_road(town, monkeypatch, few, extra):
++    monkeypatch.setattr(drive_time, "FEW_HOTSPOTS", few)
++    graph, plain, quick = _both(town)
++    for ends in ((44.05, -72.9, 44.4, -72.5), (44.3, -72.6, 44.31, -72.58),
++                 (44.2, -72.7, 44.2, -72.7)):
++        a = graph.route_detours(*ends, extra * 60, plain)
++        b = graph.route_detours(*ends, extra * 60, quick)
++        assert a.direct_seconds == pytest.approx(b.direct_seconds, abs=0.05)
++        assert a.direct_by_ferry == b.direct_by_ferry
++        _same(a.detour_seconds, b.detour_seconds, extra * 60)
++        reached = np.isfinite(a.detour_seconds) & np.isfinite(b.detour_seconds)
++        assert reached.any()
++        for field in ("from_origin_seconds", "to_destination_seconds"):
++            _same(getattr(a, field)[reached], getattr(b, field)[reached], 0)
++        for field in ("by_ferry", "via_landing", "off_road_m"):
++            np.testing.assert_array_equal(getattr(a, field)[reached], getattr(b, field)[reached])
++
++
++def test_shortcuts_from_another_build_are_ignored(town):
++    graph, *hotspots = town
++    done = graph.graph_dir / road_shortcuts.FOLDER / "done.json"
++    before = done.read_text()
++    try:
++        done.write_text(json.dumps({"graph": {"n_nodes": 1}}))
++        access = graph.hotspot_positions(*hotspots)
++        graph.prepare(access)
++        assert access.by_shortcuts is None
++        assert graph.reachable(44.2, -72.7, 600, access) is not None
++    finally:
++        done.write_text(before)
++
++
++def test_nothing_left_to_compile_for_a_prepared_graph(town):
++    drive_time.compile_kernels()
++    kernels: list[Any] = [
++        road_shortcuts._climb, road_shortcuts._search_core, road_shortcuts._work_out,
++        road_shortcuts._rows_above, road_shortcuts.places_above]
++    before = [len(k.signatures) for k in kernels]
++    graph, _, quick = _both(town)
++    for minutes in (3, 200):
++        graph.reachable(44.2, -72.7, minutes * 60, quick)
++        graph.route_detours(44.05, -72.9, 44.4, -72.5, minutes * 60, quick)
++    assert [len(k.signatures) for k in kernels] == before
+-- 
+2.43.0
+
