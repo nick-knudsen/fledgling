@@ -879,7 +879,7 @@ def find_clusters(con, config: SyntheticConfig, hotspots: pd.DataFrame
                         for t in ("cluster_members", "joined_locations")))
 
 
-def _share_of(memory_limit: str, share: float) -> str:
+def share_of(memory_limit: str, share: float) -> str:
     """A share of a DuckDB memory limit such as "2GB"."""
     match = re.fullmatch(r"\s*([\d.]+)\s*([a-zA-Z]+)\s*", memory_limit)
     if not match:
@@ -909,7 +909,7 @@ def build_synthetic_hotspots(
     con = duckdb.connect(str(scratch))
     try:
         con.execute(f"SET temp_directory = '{temp_dir}'; "
-                    f"SET memory_limit = '{_share_of(memory_limit, 0.5)}'; "
+                    f"SET memory_limit = '{share_of(memory_limit, 0.5)}'; "
                     "SET preserve_insertion_order = false;")
         log.info("Synthetic hotspots: collecting personal locations...")
         collect_personal(con, source_sql)
@@ -920,10 +920,10 @@ def build_synthetic_hotspots(
         log.info(f"  {n_personal:,} personal locations, {n_homes:,} left out as busy homes")
 
         hotspots = con.execute("SELECT * FROM hotspot_locs ORDER BY locality_id").fetchdf()
-        con.execute(f"SET memory_limit = '{_share_of(memory_limit, 0.2)}'")
+        con.execute(f"SET memory_limit = '{share_of(memory_limit, 0.2)}'")
         clusters = cluster_tiles(con, config, hotspots, pool)
         workers.close()
-        con.execute(f"DROP TABLE personal; SET memory_limit = '{_share_of(memory_limit, 0.5)}'")
+        con.execute(f"DROP TABLE personal; SET memory_limit = '{share_of(memory_limit, 0.5)}'")
         clusters = nearest_hotspots(clusters, hotspots)
         clusters["action"] = [decide(row, config) for _, row in clusters.iterrows()]
 

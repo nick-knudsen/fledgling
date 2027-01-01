@@ -28,7 +28,9 @@ import re
 import shutil
 import sys
 import tarfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -65,6 +67,11 @@ DEFAULT_MEMORY_LIMIT = "2GB"
 # by state, then county, so each DuckDB run stays comfortably within the
 # memory limit. Roughly matches the old 7 GB-of-raw-TSV threshold.
 DEFAULT_MAX_REGION_ROWS = 10_000_000
+# Small regions run this many at a time: DuckDB can't keep every core busy on one
+# county, so Vermont's took 11 s four at a time instead of 18 s in turn. They
+# share --memory and the cores, so only regions with at most this fraction of
+# --max-region-rows qualify.
+DEFAULT_PARALLEL_REGIONS = max(1, min(4, (os.cpu_count() or 2) // 2))
 # Partitioned writes go through this many hash buckets first (see
 # partition_to_parquet): DuckDB buffers per open partition per thread, and
 # that memory isn't all under memory_limit, so ~250 countries at once ran a
@@ -537,13 +544,14 @@ def get_processed_regions(db_path):
 
 def record_success(db_path, region_code, stats):
     """Record a successfully processed region in the metadata table."""
-    con = duckdb.connect(str(db_path))
-    con.execute("""
-        INSERT OR REPLACE INTO processed_regions
-        (region_code, processed_at, hotspot_count, wilson_row_count)
-        VALUES (?, current_timestamp, ?, ?)
-    """, [region_code, stats.get("hotspots", 0), stats.get("wilson_rows", 0)])
-    con.close()
+    with fdp.STAGING_LOCK:
+        con = duckdb.connect(str(db_path))
+        con.execute("""
+            INSERT OR REPLACE INTO processed_regions
+            (region_code, processed_at, hotspot_count, wilson_row_count)
+            VALUES (?, current_timestamp, ?, ?)
+        """, [region_code, stats.get("hotspots", 0), stats.get("wilson_rows", 0)])
+        con.close()
 
 
 # ---------------------------------------------------------------------------
@@ -580,8 +588,47 @@ def log_failure(region_code, reason):
 SUBDIVISION_COLUMNS = ("state_code", "county_code")
 
 
-def process_regions(regions, memory_limit, max_rows, depth=0, options=None):
+class RegionFormatter(logging.Formatter):
+    """Starts each line logged by a region running beside others with its code."""
+
+    def formatMessage(self, record):
+        name = record.threadName or ""
+        if name.startswith("region "):
+            record.message = f"  [{name.removeprefix('region ')}]{record.message}"
+        return super().formatMessage(record)
+
+
+def process_side_by_side(regions, memory_limit, parallel, options):
+    """Process small regions, `parallel` at a time on an equal share of the
+    memory and cores each. Returns (stats, regions that failed)."""
+    share = {**(options or {}), "threads": max(1, (os.cpu_count() or 1) // parallel)}
+    share_limit = syn.share_of(memory_limit, 1 / parallel)
+
+    def run(region):
+        code, path, rows = region
+        threading.current_thread().name = f"region {code}"
+        start = time.time()
+        stats = process_region(code, path, share_limit, share)
+        if stats:
+            record_success(COMBINED_STAGING, code, stats)
+            shutil.rmtree(path, ignore_errors=True)
+            log.info(f" {rows:,} rows: {stats['hotspots']} hotspots, "
+                     f"{stats['wilson_rows']:,} count rows ({time.time() - start:.0f}s)")
+        return stats
+
+    with ThreadPoolExecutor(parallel) as pool:
+        results = list(pool.map(run, regions))
+    totals = {k: sum(stats[k] for stats in results if stats)
+              for k in ("hotspots", "wilson_rows")}
+    return totals, [r for r, stats in zip(regions, results, strict=True) if not stats]
+
+
+def process_regions(regions, memory_limit, max_rows, depth=0, options=None,
+                    parallel=DEFAULT_PARALLEL_REGIONS):
     """Process [(code, partition_dir, rows)], subdividing oversized regions.
+
+    Small regions go first, several at a time; one that fails there is tried
+    again on its own, with all the memory.
 
     Records each processed leaf region, skips ones already recorded (resume),
     and deletes each partition once handled. Returns (stats, failed_codes).
@@ -590,6 +637,13 @@ def process_regions(regions, memory_limit, max_rows, depth=0, options=None):
     totals = {"hotspots": 0, "wilson_rows": 0}
     failed = []
     indent = "  " * (depth + 1)
+
+    small = [r for r in regions if r[0] not in already_done and r[2] <= max_rows // parallel]
+    if parallel > 1 and len(small) > 1:
+        log.info(f"{indent}{len(small)} small regions, {parallel} at a time...")
+        totals, retry = process_side_by_side(small, memory_limit, parallel, options)
+        finished = {r[0] for r in small} - {r[0] for r in retry}
+        regions = [r for r in regions if r[0] not in finished]
 
     for i, (code, path, rows) in enumerate(regions, 1):
         prefix = f"{indent}[{i}/{len(regions)}] {code} ({rows:,} rows)"
@@ -612,7 +666,7 @@ def process_regions(regions, memory_limit, max_rows, depth=0, options=None):
             finally:
                 con.close()
             sub_stats, sub_failed = process_regions(sub_regions, memory_limit, max_rows,
-                                                    depth + 1, options)
+                                                    depth + 1, options, parallel)
             if not sub_failed:
                 shutil.rmtree(path, ignore_errors=True)
             totals["hotspots"] += sub_stats["hotspots"]
@@ -642,7 +696,7 @@ def process_regions(regions, memory_limit, max_rows, depth=0, options=None):
                 continue
             shutil.rmtree(path, ignore_errors=True)
             sub_stats, sub_failed = process_regions(sub_regions, memory_limit, max_rows,
-                                                    depth + 1, options)
+                                                    depth + 1, options, parallel)
             shutil.rmtree(sub_dir, ignore_errors=True)
             totals["hotspots"] += sub_stats["hotspots"]
             totals["wilson_rows"] += sub_stats["wilson_rows"]
@@ -784,6 +838,9 @@ def main():
     parser.add_argument("--max-region-rows", type=int, default=DEFAULT_MAX_REGION_ROWS,
                         help="Subdivide regions with more observations than this "
                              f"(default: {DEFAULT_MAX_REGION_ROWS:,})")
+    parser.add_argument("--parallel-regions", type=int, default=DEFAULT_PARALLEL_REGIONS,
+                        help="Process small regions this many at a time, sharing --memory "
+                             "(default: %(default)s)")
     parser.add_argument("--no-synthetic", action="store_true",
                         help="Don't build synthetic hotspots from personal locations")
     parser.add_argument("--overlap-rule", choices=syn.OVERLAP_RULES,
@@ -839,20 +896,20 @@ def main():
         if not RELEASE_PATTERN.match(args.release):
             parser.error(f"--release should look like relOct-2026, got {args.release!r}")
 
+    if args.parallel_regions < 1:
+        parser.error("--parallel-regions must be at least 1")
+
     memory_limit = args.memory
     release = args.release
 
     if args.data_dir:
         set_data_dir(args.data_dir)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[
-            logging.FileHandler(str(PIPELINE_LOG)),
-            logging.StreamHandler(),
-        ],
-    )
+    handlers: list[logging.Handler] = [
+        logging.FileHandler(str(PIPELINE_LOG)), logging.StreamHandler()]
+    for handler in handlers:
+        handler.setFormatter(RegionFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=handlers)
 
     if args.swap_only:
         swap_databases(args.live_dir)
@@ -950,7 +1007,7 @@ def main():
     if to_process:
         total_start = time.time()
         totals, failed = process_regions(to_process, memory_limit, args.max_region_rows,
-                                         options=options)
+                                         options=options, parallel=args.parallel_regions)
         total_elapsed = time.time() - total_start
         log.info(f"\nProcessing complete in {int(total_elapsed // 60)}m "
                  f"{int(total_elapsed % 60)}s: {totals['hotspots']:,} hotspots, "

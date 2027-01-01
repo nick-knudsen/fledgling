@@ -24,6 +24,13 @@ Canada, Australia, Britain, India, Spain) are written by state (`country_code=US
 so processing them needs no second split by state; their big states are still split by county
 when they're over `--max-region-rows`. An older split lacks some of these, and resuming from one stops with instructions to redo it.
 
+## Regions side by side
+
+Stage 3 first takes the small regions, those with at most a quarter of `--max-region-rows`, four at
+a time (`--parallel-regions`, fewer on a machine with under 8 cores). Each gets an equal share of
+`--memory` and the cores. One that fails is tried again on its own with all the memory, as the
+larger regions are. Log lines from these start with the region's code.
+
 ## Which checklists count
 
 Only complete checklists (eBird's "all species reported") of four protocols count: Traveling,
