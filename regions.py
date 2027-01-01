@@ -100,6 +100,15 @@ def resolve_members(definitions: list[tuple[str, str, str, bool]],
     return resolved
 
 
+def _insert_rows(con, table: str, rows: list[tuple]) -> None:
+    """Append rows of text in one statement: executemany runs one per row, which
+    took 15 s of every build."""
+    if rows:
+        con.execute(f"INSERT INTO {table} SELECT "
+                    + ", ".join(["UNNEST(?::VARCHAR[])"] * len(rows[0])),
+                    [list(column) for column in zip(*rows, strict=True)])
+
+
 def build_regions(con, subnational1_csv: str | Path | None = None,
                   major_regions_csv: str | Path = MAJOR_REGIONS_CSV) -> dict[str, int]:
     """(Re)build regions, major_regions and major_region_members in con.
@@ -125,8 +134,7 @@ def build_regions(con, subnational1_csv: str | Path | None = None,
     definitions = read_major_regions(major_regions_csv)
     con.execute("CREATE OR REPLACE TEMP TABLE _listed (region_code VARCHAR, level VARCHAR, "
                 "name VARCHAR, parent_code VARCHAR)")
-    if listed:
-        con.executemany("INSERT INTO _listed VALUES (?, ?, ?, ?)", list(dict.fromkeys(listed)))
+    _insert_rows(con, "_listed", list(dict.fromkeys(listed)))
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE _base AS
         SELECT region_code,
@@ -155,14 +163,13 @@ def build_regions(con, subnational1_csv: str | Path | None = None,
 
     con.execute("CREATE OR REPLACE TABLE regions AS SELECT * FROM _base ORDER BY region_code")
     con.execute("CREATE OR REPLACE TABLE major_regions (major_code VARCHAR, name VARCHAR)")
-    con.executemany("INSERT INTO major_regions VALUES (?, ?)", list(names.items()))
+    _insert_rows(con, "major_regions", list(names.items()))
     con.execute("""CREATE OR REPLACE TABLE major_region_members (
         major_code VARCHAR, member_code VARCHAR, member_level VARCHAR)""")
-    con.executemany(
-        "INSERT INTO major_region_members SELECT ?, ?, "
-        "COALESCE((SELECT level FROM regions WHERE region_code = ?), "
-        "CASE WHEN length(?) = 2 THEN 'country' ELSE 'subnational1' END)",
-        [(m, c, c, c) for m, codes in members.items() for c in codes])
+    levels = dict(con.execute("SELECT region_code, level FROM regions").fetchall())
+    _insert_rows(con, "major_region_members", [
+        (m, c, levels.get(c) or ("country" if len(c) == 2 else "subnational1"))
+        for m, codes in members.items() for c in codes])
 
     con.execute("DROP TABLE _listed; DROP TABLE _base;")
     counts = {level: n for level, n in con.execute(

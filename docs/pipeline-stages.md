@@ -7,7 +7,7 @@ observation pass are cheap to rerun on their own.
 |---|---|---|---|
 | 1. Split | the world EBD file | `data/raw/split/` Parquet by country | delete the split |
 | 2. Synthetic hotspots | the split, personal locations only | `data/synthetic/` | delete `data/synthetic/` and the staging DB |
-| 3. Observations | each country (or state, or county) of the split | `data/combined_staging.duckdb` | (the long pass) |
+| 3. Observations | each country (or state, or batch of counties) of the split | `data/combined_staging.duckdb`, counts in `data/combined_staging_counts/` | (the long pass) |
 | 4. Finalize | staging | `data/combined_new.duckdb` | `--finalize-only` |
 | 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | hotspot flags, inferred counties, `regions`, `major_regions`, `major_region_members`, major-region frequency rows | `--hotspots-only [DB]`, seconds |
 
@@ -21,8 +21,18 @@ Complete checklists only, at every locality type (hotspots and personal location
 species, exotic code, region codes and names, locality id, name, type and position, date,
 observer, checklist and group ids, and protocol. The largest countries (`LARGE_COUNTRIES`: US,
 Canada, Australia, Britain, India, Spain) are written by state (`country_code=US/state_code=US-VT/`),
-so processing them needs no second split by state; their big states are still split by county
-when they're over `--max-region-rows`. An older split lacks some of these, and resuming from one stops with instructions to redo it.
+so a state can be processed from its own files. An older split lacks some of these, and resuming from one stops with instructions to redo it.
+
+## Large regions
+
+A state or country over `--max-region-rows` is processed in batches of whole counties, each up to
+that many rows, read straight from its files in the split: nothing is written out by county first. A
+batch that fails is tried again in halves, down to single counties. The finished counties are recorded
+in staging, so a run that stops partway resumes with the rest, also if `--max-region-rows` changed.
+
+Each region's (or batch's) counts go to a Parquet file of their own in `data/combined_staging_counts/`,
+which the staging database lists and finalize reads. Kept in the staging database, they made every
+region slower to save than the last one. Keep the two together; the folder alone is of no use.
 
 ## Regions side by side
 

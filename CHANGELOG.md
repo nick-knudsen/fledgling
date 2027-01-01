@@ -42,6 +42,14 @@ Entries from before 1.0.0 are grouped by date only.
   Checklists shared with others don't count towards that half; `--no-solo-observer-share` counts them.
 - Busy homes (200 or more checklists, nearly all of them one observer's stationary counts) are left out of real and
   synthetic hotspots. `--home-checklists 0` turns that off.
+- The pipeline processes a state or country over `--max-region-rows` in batches of counties read straight from the
+  split, instead of writing it out again by county first. Vermont's pass went from about 40 s to 18 s, and its peak
+  memory from 2.3 GB to 1.2 GB. A run that stops partway through such a region now resumes with its remaining counties.
+- Each region's counts are staged in a Parquet file of their own (`combined_staging_counts/`) instead of in the staging
+  database, where saving even a tiny region went from 0.3 s to 1.1 s over the world build as the database grew.
+- The region tables are filled in one statement instead of one per row (6-15 s to 0.2 s in every build), and synthetic
+  hotspot clustering hands its workers the observer lists in one piece and works out each cluster's name once. Every
+  table is unchanged.
 - The pipeline processes small regions (most counties and countries) four at a time, sharing the same memory limit;
   `--parallel-regions 1` turns it off.
 - Each country's pass no longer copies place and species names onto every sighting it reads. Vermont, county by county,
