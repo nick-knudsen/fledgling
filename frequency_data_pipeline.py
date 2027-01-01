@@ -166,21 +166,21 @@ SAMPLING_COLUMNS = {
 }
 
 
-def sampling_source_sql(path: str | Path, trimmed: str | None = None) -> str:
+def sampling_source_sql(path: str | Path, columns: str | None = None) -> str:
     """SELECT over eBird's sampling event file (one row per checklist, plain or
     .gz): the checklist columns hotspot_checklists needs, complete or not, of
     the KEPT_PROTOCOLS only. Read like the EBD: all VARCHAR, cast explicitly.
 
-    trimmed: a read_csv call to use instead of the file, over SAMPLING_COLUMNS
-    with the ids already reduced to their numbers (see open_sampling)."""
-    if trimmed:
-        source = trimmed
+    columns: a table to read instead of the file, with SAMPLING_COLUMNS and the
+    ids already reduced to their numbers (see open_sampling)."""
+    if columns:
+        source = columns
     else:
         source = (f"read_csv('{path}', delim='\\t', quote='', escape='', header=true, "
                   "all_varchar=true, ignore_errors=true)")
 
     def number(column: str) -> str:
-        digits = column if trimmed else f"REGEXP_EXTRACT({column}, '(\\d+)$')"
+        digits = column if columns else f"REGEXP_EXTRACT({column}, '(\\d+)$')"
         return f"TRY_CAST({digits} AS BIGINT)"
 
     return f"""
@@ -202,22 +202,26 @@ def sampling_source_sql(path: str | Path, trimmed: str | None = None) -> str:
 
 
 @contextlib.contextmanager
-def open_sampling(path: "str | Path | GzFile") -> Iterator[str]:
-    """sampling_source_sql(path), to be read once inside the `with` block. Like
-    open_ebd: a .gz, or one inside the sampling event tar (a GzFile), is unpacked
-    by world_reader where that can run."""
+def open_sampling(con, path: "str | Path | GzFile") -> Iterator[str]:
+    """sampling_source_sql(path), for con to read once inside the `with` block.
+    Like open_ebd: a .gz, or one inside the sampling event tar (a GzFile), is read
+    by world_reader where isal is installed."""
     in_tar = not isinstance(path, str | Path)
     if in_tar or str(path).endswith(".gz"):
         try:
-            from world_reader import gz_file, trimmed_columns
+            from world_reader import gz_file, open_columns
         except ImportError as e:
             if in_tar:
                 raise
             log.warning(f"  Reading the .gz with DuckDB alone, which is slower: {e}")
         else:
             gz = gz_file(path) if isinstance(path, str | Path) else path
-            with trimmed_columns(gz, SAMPLING_COLUMNS) as trimmed:
-                yield sampling_source_sql(str(gz), trimmed)
+            with open_columns(gz, SAMPLING_COLUMNS) as columns:
+                con.register("_sampling_columns", columns)
+                try:
+                    yield sampling_source_sql(str(gz), "_sampling_columns")
+                finally:
+                    con.unregister("_sampling_columns")
             return
     yield sampling_source_sql(str(path))
 
@@ -299,7 +303,7 @@ def build_effort_stage(staging_db_path: str | Path, sampling_path: "str | Path |
         # Replaced whole, so a staging DB from before the complete column still works.
         con.execute("BEGIN TRANSACTION")
         # Committed only after the `with` ends: a failed read is raised there.
-        with open_sampling(sampling_path) as sampling_sql:
+        with open_sampling(con, sampling_path) as sampling_sql:
             con.execute(f"CREATE OR REPLACE TABLE hotspot_checklists AS "
                         f"{hotspot_checklists_sql(sampling_sql, members_sql)}")
         rows = count_rows(con, "hotspot_checklists")
