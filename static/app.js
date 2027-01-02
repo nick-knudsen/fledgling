@@ -3327,7 +3327,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".form-group:has(.search-mode-btn)",
             title: "Set Your Search Area",
-            desc: "Pick countries, states or counties, or search by driving time from a starting point.",
+            desc: "Pick major regions, countries, states or counties, or search by driving time from a starting point.",
             prefer: "right"
         },
         {
