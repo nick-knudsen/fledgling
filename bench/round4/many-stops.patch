@@ -1,0 +1,164 @@
+diff --git a/route_planner.py b/route_planner.py
+index bba08ba..c369b2b 100644
+--- a/route_planner.py
++++ b/route_planner.py
+@@ -60,10 +60,13 @@ from hotspot_optimizer import (
+ STOP_OVERHEAD_SECONDS = 5 * 60.0
+ # Stay time is handed out in chunks of this many minutes.
+ STAY_CHUNK_MINUTES = 10
++# The shortest stay suggested. The first minutes at a new place find the most,
++# so without one, plans with a lot of time are mostly quick looks.
++SHORTEST_STAY_MINUTES = 10
+ # First stays tried for a new stop (multiples of the chunk).
+-NEW_STOP_STAYS = (10, 20, 30, 40, 60, 90, 120)
++NEW_STOP_STAYS = tuple(m for m in (10, 20, 30, 40, 60, 90, 120) if m >= SHORTEST_STAY_MINUTES)
+ MAX_STAY_MINUTES = 180
+-SHORTEST_STOP_SECONDS = STOP_OVERHEAD_SECONDS + STAY_CHUNK_MINUTES * 60.0
++SHORTEST_STOP_SECONDS = STOP_OVERHEAD_SECONDS + SHORTEST_STAY_MINUTES * 60.0
+ # A hotspot's probabilities come from its checklists; they're taken as what an
+ # hour there finds, until the database keeps checklist durations.
+ REFERENCE_MINUTES = 60.0
+@@ -232,6 +235,9 @@ class StopFitter:
+                                             <= PAIR_RADIUS_M) if j != i}
+             for i in range(len(out_s))
+         ]
++        self._links: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # see _links_of
++        # Plans already filled up: fill() of a plan on the way to one ends the same.
++        self._filled: dict[tuple, _Plan] = {}
+ 
+     # --- drive cost -------------------------------------------------------------
+ 
+@@ -246,6 +252,18 @@ class StopFitter:
+         t = self.between(a, b) if b in self.near[a] else None
+         return max(0.0, apart if t is None else min(t, apart))
+ 
++    def _links_of(self, s: int) -> tuple[np.ndarray, np.ndarray]:
++        """``_link`` from stop ``s`` to every hotspot, and from every hotspot to it."""
++        if s not in self._links:
++            if self.near[s]:
++                self.prepare(s)
++            to = np.maximum(self.back[s] + self.out - self.direct, 0.0)
++            back = np.maximum(self.back + self.out[s] - self.direct, 0.0)
++            for h in self.near[s]:
++                to[h], back[h] = self._link(s, h), self._link(h, s)
++            self._links[s] = to, back
++        return self._links[s]
++
+     def drive(self, stops: list[int]) -> float:
+         """Extra drive for stops in driving order."""
+         total, prev = 0.0, None
+@@ -259,24 +277,20 @@ class StopFitter:
+ 
+     def insertion_costs(self, stops: list[int]) -> np.ndarray:
+         """Extra drive for adding each hotspot to ``stops`` (inf for stops)."""
+-        costs = self.detour.copy()  # exact unless it's near a stop
+-        if stops:
+-            # Going in between two stops priced by the drive between them
+-            # breaks that link: charge what it saved.
+-            saved = [0.0]
+-            for a, b in zip(stops, stops[1:], strict=False):
+-                apart = float(self.back[a] + self.out[b] - self.direct)
+-                saved.append(max(0.0, apart - self._link(a, b)))
+-            saved.append(0.0)
+-            pos = np.searchsorted(self.progress[stops], self.progress)
+-            costs += np.array(saved)[pos]
+-            for s in stops:
+-                if self.near[s]:
+-                    self.prepare(s)
+-            base = self.drive(stops)
+-            for h in set().union(*(self.near[s] for s in stops)) - set(stops):
+-                costs[h] = self.drive(self.insert(stops, [h])) - base
+-            costs[stops] = np.inf
++        if not stops:
++            return self.detour.copy()
++        links = [self._links_of(s) for s in stops]
++        # Row i: the drive to each hotspot from stop i - 1 (or the origin), and
++        # from each hotspot to stop i (or the destination).
++        before = np.stack([self.out, *(to for to, _ in links)])
++        after = np.stack([*(back for _, back in links), self.back])
++        between = [self._link(a, b) for a, b in zip([None, *stops], [*stops, None], strict=True)]
++        pos = np.searchsorted(self.progress[stops], self.progress, side="right")
++        every = np.arange(len(pos))
++        extra = before[pos, every] + after[pos, every] - np.array(between)[pos]
++        total = sum(between) - self.direct
++        costs = np.maximum(total + extra, 0.0) - max(total, 0.0)
++        costs[stops] = np.inf
+         return np.maximum(costs, 0.0)
+ 
+     # --- the greedy fill ----------------------------------------------------------
+@@ -294,11 +308,17 @@ class StopFitter:
+     def fill(self, plan: _Plan, available: np.ndarray, pairs: list[tuple[int, int]]) -> _Plan:
+         """Add the best step per minute until nothing more fits or helps."""
+         plan = plan.copy()
++        seen = []
+         avail = available.copy()
+         avail[plan.stops] = False
+         stays = self.levels * 60.0
+         chunk_s = STAY_CHUNK_MINUTES * 60.0
+         while True:
++            state = tuple((r, plan.stay[r]) for r in plan.stops)
++            if state in self._filled:
++                plan = self._filled[state]
++                break
++            seen.append(state)
+             m = self.miss(plan)
+             left = self.budget - self.used(plan)
+             # The best step so far: (rows, first stay level), level -1 for
+@@ -336,7 +356,7 @@ class StopFitter:
+                     if pair_scores[li2] > best_score:
+                         best_score, best_rows, best_level = float(pair_scores[li2]), (a, b), li2
+             if not best_rows or best_score <= 1e-12:
+-                return plan
++                break
+             if best_level < 0:
+                 plan.stay[best_rows[0]] += STAY_CHUNK_MINUTES
+             else:
+@@ -344,6 +364,8 @@ class StopFitter:
+                 for r in best_rows:
+                     plan.stay[r] = int(NEW_STOP_STAYS[best_level])
+                     avail[r] = False
++        self._filled.update(dict.fromkeys(seen, plan))
++        return plan
+ 
+     def best_first_stay(self, plan: _Plan, h: int) -> tuple[int, float, float]:
+         """(stay minutes, expected gain, budget seconds) of adding ``h``, best per minute."""
+@@ -356,10 +378,11 @@ class StopFitter:
+ 
+     def fit(self, pinned: list[tuple[int, int | None]]) -> _Plan:
+         """The best plan around the pinned stops: (row, stay or None to choose)."""
++        self._filled.clear()  # the plans depend on the pinned stops
+         start = _Plan()
+         for r, stay in pinned:
+             start.stops = self.insert(start.stops, [r])
+-            start.stay[r] = STAY_CHUNK_MINUTES if stay is None else int(stay)
++            start.stay[r] = SHORTEST_STAY_MINUTES if stay is None else int(stay)
+             if stay is not None:
+                 start.fixed.add(r)
+         available = np.ones(len(self.out), bool)
+@@ -390,7 +413,7 @@ class StopFitter:
+             plan = start.copy()
+             plan.stops = self.insert(plan.stops, list(seed))
+             for r in seed:
+-                plan.stay[r] = STAY_CHUNK_MINUTES
++                plan.stay[r] = SHORTEST_STAY_MINUTES
+             if self.used(plan) > self.budget:
+                 continue
+             plan = self.fill(plan, available, pairs)
+@@ -407,7 +430,7 @@ class StopFitter:
+             tries = []
+             for r in [None, *(r for r in best.stops if r not in pinned)]:
+                 kept = [x for x in best.stops if x != r]
+-                short = _Plan(kept, {x: best.stay[x] if x in best.fixed else STAY_CHUNK_MINUTES
++                short = _Plan(kept, {x: best.stay[x] if x in best.fixed else SHORTEST_STAY_MINUTES
+                                      for x in kept}, set(best.fixed))
+                 same = _Plan(kept, {x: best.stay[x] for x in kept}, set(best.fixed))
+                 tries.append(short)
+@@ -435,7 +458,7 @@ class StopFitter:
+         level = np.argmax(gains, 0)
+         gain = gains[level, np.arange(len(level))]
+         return [_Plan(self.insert(plan.stops, [int(h)]),
+-                      {**plan.stay, int(h): STAY_CHUNK_MINUTES}, set(plan.fixed))
++                      {**plan.stay, int(h): SHORTEST_STAY_MINUTES}, set(plan.fixed))
+                 for h in np.argsort(-gain, kind="stable")[:SWAPS_TRIED] if gain[h] > 0]
+ 
+ 
