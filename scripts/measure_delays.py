@@ -66,8 +66,9 @@ def main(graph_dir: str, delays: dict) -> None:
         rows = (t[:, 0] >= lo * 60) & (t[:, 0] < hi * 60)
         if rows.sum() >= 30:
             added = 100 * (t[rows, 1] / t[rows, 0] - 1)
-            print(f"{lo:3d}-{hi:<3d} min  {rows.sum():6,} drives  median +{np.median(added):.1f}%"
-                  f"  (10th +{np.percentile(added, 10):.1f}%, 90th +{np.percentile(added, 90):.1f}%)")
+            low, middle, high = np.percentile(added, [10, 50, 90])
+            print(f"{lo:3d}-{hi:<3d} min  {rows.sum():6,} drives  median +{middle:.1f}%"
+                  f"  (10th +{low:.1f}%, 90th +{high:.1f}%)")
 
 
 if __name__ == "__main__":
