@@ -38,15 +38,16 @@ Entries from before 1.0.0 are grouped by date only.
 - `route_planner` prices each stop by its insertion cost against the plan, with drive times between hotspots within
   12 km (`DriveBetweenHotspots`, searched on demand), adds a 5-minute stop overhead, and hands out stay time in
   10-minute chunks, with detection odds growing with time (a hotspot's probability counts as an hour's birding).
-  Nearby pairs are tried as one step, and the most valuable far stops as seeds.
+  Nearby pairs are tried as one step, and the most valuable far stops as seeds. Then stops are left out or swapped,
+  and the time handed out again, while that finds more. Candidates are picked by targets per minute, detour included.
 - A route's nearby hotspots and their drive times stay in the server's memory for five minutes (never on disk or in the
   logs), so leaving a stop out and planning again skips the road search.
 - Driving-time search can aim a search at a goal (`goal_dijkstra`), and `DriveTimeGraph.route_detours` uses it with
   the reversed graph to get every hotspot's drive from the origin and on to the destination. A stop reached only by
   passenger ferry counts as a round trip back to the car (both crossings and boarding waits).
 - Driving-time and along-route searches go through shortcuts worked out ahead of time (`road_shortcuts.py`), so a
-  cross-country search no longer covers every road on the way. `scripts/prepare_shortcuts.py` adds them to an existing
-  graph, and graph builds run it at the end. Without them, searches work as before, only slower.
+  cross-country search no longer covers every road on the way, and so do drives between nearby stops.
+  `scripts/prepare_shortcuts.py` adds them to an existing graph, and graph builds run it at the end. Without them, searches work as before, only slower.
 - Searches over many hotspots and dates load their detection chances in parts, so a cross-country route and a month of
   dates no longer takes over 2 GB of memory.
 - Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
