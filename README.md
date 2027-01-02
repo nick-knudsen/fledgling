@@ -173,13 +173,13 @@ docker compose up -d --build
 
 ### Search log and daily digest
 
-The server logs each search's kind of area (such as "county" or "60 min drive"), trip dates,
-settings, time taken and number of results. It never logs IP addresses, starting points, place
-names or species, and the time of a search is rounded to the hour. Entries are deleted after
-90 days. They're in the `search-log` Docker volume, one JSON-lines file per day; `search_log.py`
+The server logs every search setting, including places, chosen species and the starting point
+of a driving search, along with the time taken and number of results. It doesn't log IP addresses
+or life lists (only their length), and the time of a search is rounded to the hour. Entries are
+deleted after 90 days. They're in the `search-log` Docker volume, one JSON-lines file per day; `search_log.py`
 has the details. Locally nothing is logged unless `SEARCH_LOG_DIR` is set.
 
-To get a digest of the previous day by email at 7 AM Eastern:
+To get a digest of the previous day by email at 7 AM Eastern (it leaves out starting points):
 
 1. Sign up at [resend.com](https://resend.com) (free) with the address the digest should go to.
    Without a verified domain, Resend only delivers to that address.

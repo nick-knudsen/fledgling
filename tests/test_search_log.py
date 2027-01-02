@@ -49,39 +49,38 @@ def entries(folder):
             for line in path.read_text().splitlines()]
 
 
-def entry(**changes):
+def entry(params=None, **changes):
     return {"hour": "2027-01-02T09", "area": "county", "looking_for": "life list",
-            "start_date": "2027-05-01", "end_date": "2027-05-07", "confidence": 90,
-            "recent_years": None, "exclude_unofficial": False, "load_more": False,
-            "status": 200, "seconds": 0.5, "results": 10, "candidates": 80, **changes}
+            "life_list_size": 400, "status": 200, "seconds": 0.5, "results": 10, "candidates": 80,
+            "params": {"start_date": "2027-05-01", "end_date": "2027-05-07", "k": 10, "offset": 0,
+                       "state_counties": [{"state": "Vermont", "county": "Addison"}],
+                       "confidence": 90, "exclude_synthetic": False, **(params or {})},
+            **changes}
 
 
-def test_search_is_logged(client, folder, clock):
-    assert client.post("/api/optimize", json={**SEARCH, "k": 2}).status_code == 200
+def test_search_is_logged_with_every_setting_but_the_life_list(client, folder, clock):
+    settings = {**SEARCH, "k": 2, "offset": 1, "confidence": 75, "exclude_synthetic": True,
+                "state_counties": [{"state": "VT", "county": "County1"}],
+                "exclude_locality_ids": [987654], "include_recent": False}
+    resp = client.post("/api/optimize", json={**settings, "life_list": ["Blue Jay"]})
+    assert resp.status_code == 200
     [logged] = entries(folder)
     assert logged.pop("seconds") >= 0
     assert logged == {
-        "hour": "2027-01-02T09", "area": "everywhere", "looking_for": "all species",
-        "start_date": "2023-04-10", "end_date": "2023-04-12", "confidence": 90,
-        "recent_years": None, "exclude_unofficial": False, "load_more": False,
-        "status": 200, "results": 2, "candidates": 3,
+        "hour": "2027-01-02T09", "area": "county", "looking_for": "life list",
+        "life_list_size": 1, "params": settings, "status": 200, "results": 1, "candidates": 2,
     }
 
 
-def test_log_holds_no_species_places_or_coordinates(client, folder, monkeypatch):
+def test_starting_point_and_species_are_logged(client, folder, monkeypatch):
     monkeypatch.setattr(api, "drive_time_filter_hotspots",
                         lambda *args: {1: api.DriveInfo(5, None, False)})
-    for extra in (
-        {"life_list": ["Blue Jay"], "state_counties": [{"state": "VT", "county": "County1"}]},
-        {"target_species": ["Cedar Waxwing"], "states": ["VT"], "countries": ["US"]},
-        {"center_lat": 44.4759, "center_lon": -73.2121, "max_driving_minutes": 60,
-         "exclude_locality_ids": [987654]},
-    ):
-        assert client.post("/api/optimize", json={**SEARCH, **extra}).status_code == 200
-    assert [e["area"] for e in entries(folder)] == ["county", "state", "60 min drive"]
-    text = "".join(p.read_text() for p in folder.glob("*"))
-    for private in ("Blue Jay", "Cedar Waxwing", "VT", "County1", "US", "44.4", "73.2", "987654"):
-        assert private not in text
+    chosen = {"center_lat": 44.4759, "center_lon": -73.2121, "max_driving_minutes": 60,
+              "target_species": ["Blue Jay"]}
+    assert client.post("/api/optimize", json={**SEARCH, **chosen}).status_code == 200
+    [logged] = entries(folder)
+    assert logged["area"] == "60 min drive"
+    assert logged["params"].items() >= chosen.items()
 
 
 def test_failed_search_is_logged_with_its_status(client, folder, monkeypatch):
@@ -128,7 +127,9 @@ def test_a_day_stops_at_the_size_limit(folder, clock, monkeypatch):
 
 def test_digest_text():
     subject, text = search_log.build_digest(date(2027, 1, 2), [
-        entry(), entry(area="state", seconds=4.25, results=0), entry(load_more=True),
+        entry(), entry({"offset": 10}),
+        entry({"state_counties": None, "states": ["Maine\n  (x)"], "target_species": ["Blue Jay"]},
+              area="state", looking_for="chosen species", seconds=4.25, results=0),
         entry(status=500, seconds=61.0, results=None),
     ])
     assert subject == "Fledgling: 3 searches on Sat, Jan 2"
@@ -136,7 +137,17 @@ def test_digest_text():
     assert "Time: 0.5 s typical, 4.2 s slowest" in text
     assert "Area: county (2), state (1)" in text
     assert "Trip month: May (3)" in text
-    assert "Found nothing:\n- 4.2 s, state, life list, 2027-05-01 to 2027-05-07" in text
+    assert "Found nothing:\n- 4.2 s, Maine (x), chosen species, 2027-05-01 to" in text
+    assert "Top places:\n- Addison, Vermont (2)\n- Maine (x) (1)\n" in text
+    assert "Top chosen species:\n- Blue Jay (1)\n" in text
+
+
+def test_digest_leaves_out_starting_points():
+    driving = entry({"state_counties": None, "center_lat": 44.4759, "center_lon": -73.2121},
+                    area="60 min drive")
+    _, text = search_log.build_digest(date(2027, 1, 2), [driving])
+    assert "60 min drive" in text
+    assert "44.4" not in text and "73.2" not in text
 
 
 def test_digest_for_a_quiet_day():

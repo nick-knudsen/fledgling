@@ -535,7 +535,7 @@ def _drive_fields(info: DriveInfo | None) -> dict:
 
 
 def _area_type(req: OptimizeRequest) -> str:
-    """The kind of area a search covers, for the search log. Never the place itself."""
+    """The kind of area a search covers, for the search log."""
     if req.max_driving_minutes is not None and None not in (req.center_lat, req.center_lon):
         return f"{req.max_driving_minutes} min drive"
     if req.state_counties:
@@ -553,8 +553,8 @@ def run_optimization(req: OptimizeRequest):
     """Run the hotspot optimization.
 
     The client sends the user's life list (species names) along with
-    the search parameters. No user data is stored on the server; search_log
-    records only the kind of search and how it went.
+    the search parameters. The life list is never stored on the server;
+    search_log records the other parameters and how the search went.
     """
     locality_ids = None
     drive_info: dict[int, DriveInfo] = {}

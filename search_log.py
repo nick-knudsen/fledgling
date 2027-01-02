@@ -1,8 +1,10 @@
 """A small log of searches, and a daily email that sums it up.
 
-An entry says what kind of search ran and how it went, never who ran it or
-where: no IP address, starting point, place name or species. Its time is only
-the hour, so it can't be matched to a line in the web server's log.
+An entry holds every search setting, including places, chosen species and the
+starting point of a driving search, and how the search went. It leaves out who
+ran it: no IP address, and no life list, only its length. Its time is only the
+hour, so it can't be matched to a line in the web server's log. The digest
+leaves out starting points, since it goes through an email service.
 
 Each day has its own file of JSON lines in SEARCH_LOG_DIR. Without that
 variable nothing is logged. The email also needs DIGEST_TO and RESEND_API_KEY.
@@ -33,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 TIME_ZONE = ZoneInfo("America/New_York")  # for days and hours, in the log and the digest
 KEEP_DAYS = 90
-# An entry is about 250 bytes. This stops a flood of requests from filling the disk.
+# A typical entry is under 1 KB. This stops a flood of requests from filling the disk.
 MAX_FILE_BYTES = 2_000_000
 
 DIGEST_HOUR = 7
@@ -75,11 +77,13 @@ def write(entry: dict[str, Any]) -> None:
         now = _now()
         path = _file_for(folder, now.date())
         line = json.dumps({"hour": now.strftime("%Y-%m-%dT%H"), **entry}) + "\n"
+        if len(line) > MAX_FILE_BYTES:
+            return
         with _write_lock:
             if not path.exists():
                 folder.mkdir(parents=True, exist_ok=True)
                 _delete_old(folder, now.date())
-            elif path.stat().st_size > MAX_FILE_BYTES:
+            elif path.stat().st_size + len(line) > MAX_FILE_BYTES:
                 return
             with path.open("a", encoding="utf-8") as f:
                 f.write(line)
@@ -91,7 +95,7 @@ def logged(results_key: str, area_type: Callable[[Any], str]):
     """Log each call of a search endpoint that takes one request model.
 
     ``results_key`` is the response field listing what was found. ``area_type``
-    names the kind of area searched; it must not return the place itself.
+    names the kind of area searched, such as "county".
     """
 
     def decorate(endpoint):
@@ -125,8 +129,8 @@ def logged(results_key: str, area_type: Callable[[Any], str]):
 
 
 def _describe(req: Any, area: str) -> dict[str, Any]:
-    """The loggable part of a request. List fields here one by one, so a new
-    request field stays out of the log until someone decides it belongs."""
+    """Every search setting as it was sent, except the life list: only its
+    length, since the site promises uploaded data isn't stored."""
     if req.target_species:
         looking_for = "chosen species"
     elif req.life_list:
@@ -136,12 +140,8 @@ def _describe(req: Any, area: str) -> dict[str, Any]:
     return {
         "area": area,
         "looking_for": looking_for,
-        "start_date": req.start_date.isoformat(),
-        "end_date": req.end_date.isoformat(),
-        "confidence": req.confidence,
-        "recent_years": req.recent_years,
-        "exclude_unofficial": req.exclude_synthetic,
-        "load_more": getattr(req, "offset", 0) > 0,
+        "life_list_size": len(req.life_list),
+        "params": req.model_dump(mode="json", exclude={"life_list"}, exclude_none=True),
     }
 
 
@@ -163,17 +163,45 @@ def _tally(values: list[str]) -> str:
 
 
 def _month(e: dict[str, Any]) -> str:
-    return f"{date.fromisoformat(e['start_date']):%b}"
+    return f"{date.fromisoformat(e['params']['start_date']):%b}"
+
+
+def _is_load_more(e: dict[str, Any]) -> bool:
+    return e["params"].get("offset", 0) > 0
+
+
+def _places(e: dict[str, Any]) -> list[str]:
+    """The regions searched. Empty for a driving search or the whole world."""
+    p = e["params"]
+    if "center_lat" in p:
+        return []
+    if p.get("state_counties"):
+        names = [f"{c['county']}, {c['state']}" for c in p["state_counties"]]
+    else:
+        country = [p["country"]] if p.get("country") else []
+        names = p.get("states") or p.get("countries") or country
+    return [_clean(name) for name in names]
+
+
+def _clean(name: str) -> str:
+    """Names come from the request, so keep a made-up one from filling the email."""
+    return " ".join(name.split())[:60]
+
+
+def _top(names: list[str], limit: int = 10) -> list[str]:
+    return [f"- {name} ({count})" for name, count in Counter(names).most_common(limit)]
 
 
 def _one_line(e: dict[str, Any]) -> str:
-    return (f"{e['seconds']:.1f} s, {e['area']}, {e['looking_for']}, "
-            f"{e['start_date']} to {e['end_date']}")
+    p, places = e["params"], _places(e)
+    where = "; ".join(places[:3]) + (f" and {len(places) - 3} more" if len(places) > 3 else "")
+    return (f"{e['seconds']:.1f} s, {where or e['area']}, {e['looking_for']}, "
+            f"{p['start_date']} to {p['end_date']}")
 
 
 def build_digest(day: date, entries: list[dict[str, Any]]) -> tuple[str, str]:
     """The digest's subject and plain text."""
-    searches = [e for e in entries if not e["load_more"]]
+    searches = [e for e in entries if not _is_load_more(e)]
     count = f"{len(searches)} search{'' if len(searches) == 1 else 'es'}"
     subject = f"Fledgling: {count} on {day:%a, %b} {day.day}"
     if not entries:
@@ -181,7 +209,7 @@ def build_digest(day: date, entries: list[dict[str, Any]]) -> tuple[str, str]:
 
     failed = [e for e in entries if e["status"] != 200]
     worked = [e for e in entries if e["status"] == 200]
-    empty = [e for e in worked if not e["results"] and not e["load_more"]]
+    empty = [e for e in worked if not e["results"] and not _is_load_more(e)]
     lines = [f"Searches: {len(searches)}"]
     if more := len(entries) - len(searches):
         lines.append(f"Load more: {more}")
@@ -199,11 +227,18 @@ def build_digest(day: date, entries: list[dict[str, Any]]) -> tuple[str, str]:
             f"Area: {_tally([e['area'] for e in searches])}",
             f"Looking for: {_tally([e['looking_for'] for e in searches])}",
             f"Trip month: {_tally([_month(e) for e in searches])}",
-            f"Confidence: {_tally([f'{e["confidence"]}%' for e in searches])}",
+            f"Confidence: {_tally([f'{e["params"]["confidence"]}%' for e in searches])}",
             "Years of data: " + _tally(
-                [f"last {e['recent_years']}" if e["recent_years"] else "all" for e in searches]),
-            f"Left out unofficial hotspots: {sum(e['exclude_unofficial'] for e in searches)}",
+                [f"last {years}" if (years := e["params"].get("recent_years")) else "all"
+                 for e in searches]),
+            "Left out unofficial hotspots: "
+            f"{sum(e['params']['exclude_synthetic'] for e in searches)}",
         ]
+        if places := _top([name for e in searches for name in _places(e)]):
+            lines += ["", "Top places:", *places]
+        if species := _top([_clean(name) for e in searches
+                            for name in e["params"].get("target_species", [])]):
+            lines += ["", "Top chosen species:", *species]
 
     slowest = sorted(worked, key=lambda e: e["seconds"], reverse=True)[:5]
     for title, listed in (("Slowest", slowest), ("Found nothing", empty[:5]),
