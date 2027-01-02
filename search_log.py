@@ -183,8 +183,8 @@ def _places(e: dict[str, Any]) -> list[str]:
     if p.get("state_counties"):
         names = [f"{c['county']}, {c['state']}" for c in p["state_counties"]]
     else:
-        country = [p["country"]] if p.get("country") else []
-        names = p.get("states") or p.get("countries") or country
+        one = p.get("country") or p.get("major_region")  # a major region's code, like "ABA"
+        names = p.get("states") or p.get("countries") or ([one] if one else [])
     return [_clean(name) for name in names]
 
 

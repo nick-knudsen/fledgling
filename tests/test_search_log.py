@@ -218,3 +218,12 @@ def test_email_request(monkeypatch):
                                            "Idempotency-key": "day",
                                            "User-agent": "fledgling"} == dict(
                                                request.header_items())
+
+
+def test_major_region_search():
+    request = api.OptimizeRequest(start_date=date(2027, 5, 1), end_date=date(2027, 5, 7),
+                                  major_region="L48")
+    assert api._area_type(request) == "major region"
+    _, text = search_log.build_digest(
+        date(2027, 1, 2), [entry({"state_counties": None, "major_region": "L48"})])
+    assert "Top places:\n- L48 (1)\n" in text

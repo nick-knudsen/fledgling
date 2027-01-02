@@ -14,6 +14,15 @@ Entries from before 1.0.0 are grouped by date only.
   list, plus time taken and result count. Starting points are rounded to about 10 km, and IP addresses aren't logged.
 - With `DIGEST_TO` and `RESEND_API_KEY` set, the server emails a digest of the previous day's searches every morning.
 
+## 1.5.1 - 2027-01-02
+
+### Added
+- Search a whole major region: a continent, the Lower 48, or an ABA or AOU listing area. List Scope can be one too.
+
+### Internal
+- New `/api/major-regions` lists the major regions and their members. `/api/optimize` and `/api/search-hotspots` take
+  an optional `major_region` code.
+
 ## 1.5.0 - 2027-01-02
 
 ### Added
