@@ -2,7 +2,7 @@
 
 The drive-time side (each hotspot's drive from the origin and on to the
 destination) is ``DriveTimeGraph.route_detours``; this module picks the stops.
-It reuses the hotspot optimizer's candidates (``load_probability_matrix``) and
+It reuses the hotspot optimizer's candidates (``load_candidates``) and
 its marginal-gain scoring: a species already missed with probability m adds
 p * m.
 
@@ -42,16 +42,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from itertools import combinations
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import duckdb
 import numpy as np
 
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
+    Candidates,
     SpeciesProb,
     date_range_to_days_of_year,
-    load_probability_matrix,
+    load_candidates,
 )
 
 # Parking, getting gear out and back in: added to every stop.
@@ -77,6 +78,10 @@ MAX_PAIR_HOTSPOTS = 20
 # Candidates kept, by expected targets per minute (and a third as many by
 # expected targets alone).
 MAX_CANDIDATES = 300
+# Over more dates than this, candidates are first picked from this many of them,
+# twice as many as are kept, and only those get looked up for every date.
+# Chances change little from one day to the next.
+RANKING_DAYS = 6
 # How many of the expensive hotspots (over a third of the budget) are tried as
 # seeds alone, and how many of those in pairs.
 MAX_BIG_SEEDS = 20
@@ -96,6 +101,15 @@ class DriveBetween(Protocol):
 
     def set_nearby(self, nearby: dict[int, list[int]]) -> None:
         """Each hotspot's others it can be asked about with (optional)."""
+
+
+@runtime_checkable
+class CandidateArrays(Protocol):
+    """Candidates that have their drive times as arrays at hand: a long route
+    has over 100,000."""
+
+    def drive_times(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """locality_ids, seconds from the origin and to the destination."""
 
 
 @dataclass(frozen=True)
@@ -378,15 +392,36 @@ def _species(probs: np.ndarray, species_list: list[str]) -> list[SpeciesProb]:
     return out
 
 
-def _keep_candidates(prob_matrix: np.ndarray, detour: np.ndarray, keep: set[int]) -> np.ndarray:
-    """Rows worth planning with: the best by expected targets per minute (an
-    hour's stay) and by expected targets, plus any the user pinned."""
-    solo = prob_matrix.sum(1)
-    per_min = solo / (detour + STOP_OVERHEAD_SECONDS + 3600.0)
-    rows = set(np.argsort(-per_min, kind="stable")[:MAX_CANDIDATES].tolist())
-    rows |= set(np.argsort(-solo, kind="stable")[:MAX_CANDIDATES // 3].tolist())
-    rows = {int(r) for r in rows if solo[r] > 0} | keep
-    return np.array(sorted(rows), np.int64)
+def _drive_times(candidates: Mapping[int, RouteCandidate]
+                 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The candidates' locality_ids, seconds from the origin and to the destination."""
+    if isinstance(candidates, CandidateArrays):
+        return candidates.drive_times()
+    n = len(candidates)
+    drives = candidates.values()
+    return (np.fromiter(candidates, np.int64, n),
+            np.fromiter((d.from_origin_seconds for d in drives), np.float64, n),
+            np.fromiter((d.to_destination_seconds for d in drives), np.float64, n))
+
+
+def _pick_candidates(ids: np.ndarray, detour: np.ndarray, pinned: set[int], times: int = 1
+                     ) -> Callable[[np.ndarray, np.ndarray], np.ndarray]:
+    """Picks the hotspots worth planning with (for ``load_candidates``): the
+    best by expected targets per minute (an hour's stay) and by expected
+    targets, plus any the user pinned. ``times`` as many, for a first pass."""
+    order = np.argsort(ids)
+    ids, detour = ids[order], detour[order]
+    always = np.array(sorted(pinned), np.int64)
+
+    def pick(locality_ids: np.ndarray, solo: np.ndarray) -> np.ndarray:
+        cost = detour[np.searchsorted(ids, locality_ids)] + STOP_OVERHEAD_SECONDS + 3600.0
+        # Ties go by locality_id, however many hotspots come at a time.
+        by_minute = np.lexsort((locality_ids, -solo / cost))[:times * MAX_CANDIDATES]
+        by_targets = np.lexsort((locality_ids, -solo))[:times * MAX_CANDIDATES // 3]
+        return np.unique(np.concatenate([
+            by_minute, by_targets, np.flatnonzero(np.isin(locality_ids, always))]))
+
+    return pick
 
 
 def plan_route(
@@ -418,25 +453,34 @@ def plan_route(
     """
     pinned = pinned or {}
     days_of_year = date_range_to_days_of_year(start_date, end_date)
-    candidate_ids = np.fromiter(candidates, np.int64, len(candidates))
-    hotspot_info, prob_matrix, species_list = load_probability_matrix(
-        db, days_of_year, life_list_names, locality_ids=candidate_ids,
-        target_species=target_species, confidence=confidence,
-        recent_years=recent_years, exclude_synthetic=exclude_synthetic,
-    )
-    if prob_matrix.size == 0:
+    candidate_ids, out_s, back_s = _drive_times(candidates)
+    detour = np.maximum(out_s + back_s - direct_seconds, 0.0)
+
+    def load(days: list[int], ids: np.ndarray, times: int = 1) -> Candidates:
+        return load_candidates(
+            db, days, life_list_names, locality_ids=ids, target_species=target_species,
+            confidence=confidence, recent_years=recent_years,
+            exclude_synthetic=exclude_synthetic,
+            pick=_pick_candidates(candidate_ids, detour, set(pinned), times))
+
+    wanted, num_candidates = candidate_ids, 0
+    if len(days_of_year) > RANKING_DAYS and len(candidates) > 2 * MAX_CANDIDATES:
+        some = np.linspace(0, len(days_of_year) - 1, RANKING_DAYS).round().astype(int)
+        first = load([days_of_year[i] for i in some], wanted, times=2)
+        if first.num_qualifying:
+            num_candidates = first.num_qualifying
+            wanted = np.union1d(first.hotspot_info["locality_id"].to_numpy(dtype=np.int64),
+                                np.array([i for i in pinned if i in candidates], np.int64))
+    loaded = load(days_of_year, wanted)
+    if loaded.prob_matrix.size == 0:
         return RoutePlan([], 0.0, 0.0, 0.0, budget_seconds, 0, 0, [], [],
                          ferry_on_route=direct_by_ferry)
-
-    all_ids = hotspot_info["locality_id"].to_numpy(dtype=np.int64)
-    drives = [candidates[i] for i in all_ids.tolist()]
-    out_all = np.array([d.from_origin_seconds for d in drives])
-    back_all = np.array([d.to_destination_seconds for d in drives])
-    rows = _keep_candidates(prob_matrix, np.maximum(out_all + back_all - direct_seconds, 0.0),
-                            {r for r, i in enumerate(all_ids) if int(i) in pinned})
-    info = hotspot_info.iloc[rows].reset_index(drop=True)
-    ids = all_ids[rows]
-    rates = -np.log1p(-np.clip(prob_matrix[rows], 0.0, 0.999))
+    info, species_list = loaded.hotspot_info, loaded.species_list
+    ids = info["locality_id"].to_numpy(dtype=np.int64)
+    drives = [candidates[i] for i in ids.tolist()]
+    out_s = np.array([d.from_origin_seconds for d in drives])
+    back_s = np.array([d.to_destination_seconds for d in drives])
+    rates = -np.log1p(-np.clip(loaded.prob_matrix, 0.0, 0.999))
 
     ferry_legs: set[tuple[int, int]] = set()
     cache: dict[tuple[int, int], float | None] = {}
@@ -453,7 +497,7 @@ def plan_route(
                 ferry_legs.add((a, b))
         return cache[(a, b)]
 
-    fitter = StopFitter(rates, out_all[rows], back_all[rows], direct_seconds,
+    fitter = StopFitter(rates, out_s, back_s, direct_seconds,
                         info["latitude"].to_numpy(np.float64),
                         info["longitude"].to_numpy(np.float64),
                         between, budget_seconds, max_stops, prepare)
@@ -525,7 +569,7 @@ def plan_route(
         used_seconds=used,
         drive_seconds=drive,
         budget_seconds=budget_seconds,
-        num_candidate_hotspots=len(hotspot_info),
+        num_candidate_hotspots=num_candidates or loaded.num_qualifying,
         num_potential_lifers=len(combined),
         species_combined_probs=combined,
         alternatives=alternatives,

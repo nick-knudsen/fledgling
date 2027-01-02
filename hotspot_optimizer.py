@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from statistics import NormalDist
@@ -151,10 +151,12 @@ def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
 class _BestHotspots:
     """Detection rows of the hotspots with the highest solo expected gain (the
     sum of their species' probabilities, not the most checklists), from rows
-    that arrive a few hotspots at a time."""
+    that arrive a few hotspots at a time. With ``pick``, of the ones it picks
+    instead (see ``load_candidates``)."""
 
-    def __init__(self, limit: int):
-        self.limit = limit
+    def __init__(self, limit: int,
+                 pick: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None):
+        self.limit, self.pick = limit, pick
         self.num_qualifying = 0
         self.best_excluded_gain: float | None = None
         self._parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
@@ -179,7 +181,16 @@ class _BestHotspots:
         none = (np.empty(0, np.int32), np.empty(0, np.int32), np.empty(0))
         hotspots, species, probs = (np.concatenate(x) for x in
                                     zip(none, *self._parts, strict=True))
-        if self._kept > self.limit:
+        if self.pick is not None and self._kept:
+            first = int(hotspots.min())
+            gain = np.bincount(hotspots - first, probs)
+            present = np.flatnonzero(gain)
+            keep = np.zeros(len(gain), bool)
+            keep[present[self.pick(present + first, gain[present])]] = True
+            rows = keep[hotspots - first]
+            hotspots, species, probs = hotspots[rows], species[rows], probs[rows]
+            self._kept = int(keep.sum())
+        elif self._kept > self.limit:
             first = int(hotspots.min())
             gain = np.bincount(hotspots - first, probs)
             # Highest first, then in order of hotspot_idx. Every row's chance is over 0.
@@ -208,6 +219,7 @@ def load_candidates(
     max_hotspots: int = MAX_HOTSPOTS,
     recent_years: int | None = None,
     exclude_synthetic: bool = False,
+    pick: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> Candidates:
     """Load and prepare the probability matrix from the database.
 
@@ -221,6 +233,10 @@ def load_candidates(
     more than max_hotspots qualify, the ones with the highest solo expected
     gain are kept, and Candidates says how many qualified and the best solo
     gain left out.
+
+    ``pick`` chooses another way: given locality_ids and solo gains, it returns
+    the rows to keep. It sees the hotspots a few at a time, along with the ones
+    it kept before, so it must come to the same choice that way.
     """
     # For wide date ranges, sample every Nth day to reduce the scan size.
     # Rolling windows make adjacent days nearly identical, so the MAX()
@@ -268,9 +284,11 @@ def load_candidates(
         geo_filter += f" AND NOT COALESCE({synthetic_col}, false)"
     for name, view in views.items():
         con.register(name, view)
-    region = np.asarray(con.execute(
-        f"SELECT h.hotspot_idx FROM hotspots h WHERE {geo_filter} ORDER BY 1", params,
-    ).fetchnumpy()["hotspot_idx"], np.int64)
+    found: dict[str, Any] = con.execute(
+        f"SELECT h.hotspot_idx, h.locality_id FROM hotspots h WHERE {geo_filter} ORDER BY 1",
+        params,
+    ).fetchnumpy()
+    region, region_ids = (np.asarray(found[k], np.int64) for k in ("hotspot_idx", "locality_id"))
     for name in views:
         con.unregister(name)
 
@@ -326,7 +344,8 @@ def load_candidates(
     HAVING MAX(GREATEST({detection_prob}, 0)) > 0
     """
     part_size = max(1, HOTSPOT_DAYS_PER_QUERY // len(days_of_year))
-    best = _BestHotspots(max_hotspots)
+    best = _BestHotspots(max_hotspots, pick and (
+        lambda idx, gains: pick(region_ids[np.searchsorted(region, idx)], gains)))
     for start in range(0, len(region), part_size):
         part = region[start:start + part_size]
         con.register("region_part_view", pd.DataFrame({"hotspot_idx": part}))

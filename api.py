@@ -731,6 +731,9 @@ class RouteDetours:
     direct_by_ferry: bool = False
     # (from, to) locality_id -> (seconds, by ferry) for nearby hotspots, or None
     drive_between: "DriveBetweenHotspots | None" = None
+    # locality_ids, seconds from the origin and to the destination, in the
+    # order of ``hotspots``.
+    drive_times: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
 
 class DriveBetweenHotspots:
@@ -878,7 +881,8 @@ def route_detour_hotspots(
 
     index = {i: row for row, i in enumerate(ids[near].tolist())}
     found = RouteDetours(reach.direct_seconds, ByHotspot(index, values), reach.direct_by_ferry,
-                         DriveBetweenHotspots(graph, index, access.subset(near)))
+                         DriveBetweenHotspots(graph, index, access.subset(near)),
+                         (ids[near], reach.from_origin_seconds, reach.to_destination_seconds))
     _route_memory.put(key, found)
     return found
 
@@ -886,9 +890,19 @@ def route_detour_hotspots(
 class _Candidates(Mapping[int, RouteCandidate]):
     """A route's hotspots for the planner, without the ones left out."""
 
-    def __init__(self, hotspots: Mapping[int, tuple[RouteCandidate, DriveInfo]],
-                 excluded: set[int]):
-        self.hotspots, self.excluded = hotspots, excluded
+    def __init__(self, found: RouteDetours, excluded: set[int]):
+        self.hotspots, self.excluded = found.hotspots, excluded
+        self._times = found.drive_times
+
+    def drive_times(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self._times is None:
+            drives = list(self.values())
+            return (np.array(list(self), np.int64),
+                    np.array([d.from_origin_seconds for d in drives]),
+                    np.array([d.to_destination_seconds for d in drives]))
+        keep = ~np.isin(self._times[0], np.array(sorted(self.excluded), np.int64))
+        ids, out_s, back_s = (values[keep] for values in self._times)
+        return ids, out_s, back_s
 
     def __getitem__(self, locality_id: int) -> RouteCandidate:
         if locality_id in self.excluded:
@@ -966,7 +980,7 @@ def run_route_plan(req: RoutePlanRequest):
 
     pinned = {p.locality_id: p.stay_minutes for p in req.pinned_stops}
     excluded = set(req.exclude_locality_ids) - set(pinned)
-    candidates = _Candidates(found.hotspots, excluded)
+    candidates = _Candidates(found, excluded)
     result = None
     if candidates:
         con = get_cursor()

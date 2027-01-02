@@ -3,7 +3,7 @@
 import json
 import math
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -643,3 +643,39 @@ def test_remembered_routes_are_deleted():
     assert set(memory._routes) == {("b",)}
     memory.put(("c",), _found(h1=(0.0, 0.0), h2=(0.0, 0.0), h3=(0.0, 0.0), h4=(0.0, 0.0)))
     assert set(memory._routes) == {("b",)}  # too big to keep
+
+
+def test_route_candidates_are_picked_by_their_detour_too(monkeypatch, sample_con):
+    monkeypatch.setattr(route_planner, "MAX_CANDIDATES", 3)
+    ids = np.arange(100, 140)
+    detour = np.where(ids % 2, 7200.0, 0.0)  # every other one is far off the route
+    solo = np.linspace(1, 2, 40)
+    pick = route_planner._pick_candidates(ids, detour, {101})
+    everything = set(ids[pick(ids, solo)])
+    assert everything == {134, 136, 138, 139, 101}  # by the minute, by targets, pinned
+    kept = np.empty(0, int)  # a few at a time comes to the same
+    for start in range(0, 40, 7):
+        rows = np.concatenate([kept, np.arange(start, min(start + 7, 40))])
+        kept = rows[pick(ids[rows], solo[rows])]
+    assert set(ids[kept]) == everything
+
+
+@pytest.mark.parametrize("start, lookups", [
+    (date(2023, 4, 10), [(4, 3), (30, 2)]),  # its first date is the one with data
+    (date(2023, 4, 1), [(4, 3), (30, 3)]),  # the few dates find nothing, so all are looked up
+])
+def test_many_dates_are_ranked_on_a_few_first(monkeypatch, sample_con, start, lookups):
+    asked = []
+    load = route_planner.load_candidates
+
+    def spy(db, days, *args, **kwargs):
+        asked.append((len(days), len(kwargs["locality_ids"])))
+        return load(db, days, *args, **kwargs)
+
+    monkeypatch.setattr(route_planner, "load_candidates", spy)
+    monkeypatch.setattr(route_planner, "MAX_CANDIDATES", 1)
+    monkeypatch.setattr(route_planner, "RANKING_DAYS", 4)
+    plan = plan_route(sample_con, [], start, start + timedelta(days=29),
+                      {i: _cand(1000.0 * i, 60.0) for i in (1, 2, 3)}, DIRECT, 3 * 3600.0, 3)
+    assert plan.stops and plan.num_candidate_hotspots == 3
+    assert asked == lookups
