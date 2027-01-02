@@ -72,7 +72,7 @@ def test_search_is_logged_with_every_setting_but_the_life_list(client, folder, c
     }
 
 
-def test_starting_point_and_species_are_logged(client, folder, monkeypatch):
+def test_starting_point_is_rounded_in_the_log(client, folder, monkeypatch):
     monkeypatch.setattr(api, "drive_time_filter_hotspots",
                         lambda *args: {1: api.DriveInfo(5, None, False)})
     chosen = {"center_lat": 44.4759, "center_lon": -73.2121, "max_driving_minutes": 60,
@@ -80,7 +80,10 @@ def test_starting_point_and_species_are_logged(client, folder, monkeypatch):
     assert client.post("/api/optimize", json={**SEARCH, **chosen}).status_code == 200
     [logged] = entries(folder)
     assert logged["area"] == "60 min drive"
-    assert logged["params"].items() >= chosen.items()
+    rounded = {**chosen, "center_lat": 44.5, "center_lon": -73.2}
+    assert logged["params"].items() >= rounded.items()
+    text = "".join(p.read_text() for p in folder.glob("*"))
+    assert "44.47" not in text and "73.21" not in text
 
 
 def test_failed_search_is_logged_with_its_status(client, folder, monkeypatch):

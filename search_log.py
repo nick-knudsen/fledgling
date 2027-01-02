@@ -1,10 +1,10 @@
 """A small log of searches, and a daily email that sums it up.
 
-An entry holds every search setting, including places, chosen species and the
-starting point of a driving search, and how the search went. It leaves out who
-ran it: no IP address, and no life list, only its length. Its time is only the
-hour, so it can't be matched to a line in the web server's log. The digest
-leaves out starting points, since it goes through an email service.
+An entry holds every search setting, including places and chosen species, and
+how the search went. A driving search's starting point is rounded to about
+10 km, since it can be someone's home. The entry leaves out who ran it: no IP
+address, and no life list, only its length. Its time is only the hour, so it
+can't be matched to a line in the web server's log.
 
 Each day has its own file of JSON lines in SEARCH_LOG_DIR. Without that
 variable nothing is logged. The email also needs DIGEST_TO and RESEND_API_KEY.
@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 TIME_ZONE = ZoneInfo("America/New_York")  # for days and hours, in the log and the digest
 KEEP_DAYS = 90
+COORDINATE_DECIMALS = 1  # steps of 11 km north-south, and 8 km east-west in Vermont
 # A typical entry is under 1 KB. This stops a flood of requests from filling the disk.
 MAX_FILE_BYTES = 2_000_000
 
@@ -129,19 +130,23 @@ def logged(results_key: str, area_type: Callable[[Any], str]):
 
 
 def _describe(req: Any, area: str) -> dict[str, Any]:
-    """Every search setting as it was sent, except the life list: only its
-    length, since the site promises uploaded data isn't stored."""
+    """Every search setting, with coordinates rounded. Of the life list, only
+    its length, since the site promises uploaded data isn't stored."""
     if req.target_species:
         looking_for = "chosen species"
     elif req.life_list:
         looking_for = "life list"
     else:
         looking_for = "all species"
+    params = req.model_dump(mode="json", exclude={"life_list"}, exclude_none=True)
+    for name in params:
+        if name.endswith(("_lat", "_lon")):
+            params[name] = round(params[name], COORDINATE_DECIMALS)
     return {
         "area": area,
         "looking_for": looking_for,
         "life_list_size": len(req.life_list),
-        "params": req.model_dump(mode="json", exclude={"life_list"}, exclude_none=True),
+        "params": params,
     }
 
 

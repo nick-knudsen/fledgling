@@ -11,7 +11,7 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Internal
 - Searches are logged for 90 days in the `search-log` Docker volume (`search_log.py`): every parameter except the life
-  list, plus time taken and result count. IP addresses aren't logged.
+  list, plus time taken and result count. Starting points are rounded to about 10 km, and IP addresses aren't logged.
 - With `DIGEST_TO` and `RESEND_API_KEY` set, the server emails a digest of the previous day's searches every morning.
 
 ## 1.5.0 - 2027-01-02
