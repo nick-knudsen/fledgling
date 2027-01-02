@@ -11,7 +11,8 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev
 
-COPY api.py drive_time.py hotspot_optimizer.py route_planner.py CHANGELOG.md ./
+COPY api.py drive_time.py hotspot_optimizer.py road_shortcuts.py route_planner.py search_log.py \
+    CHANGELOG.md ./
 COPY static/ static/
 
 ENV PATH="/app/.venv/bin:${PATH}"

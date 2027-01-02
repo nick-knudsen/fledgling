@@ -2,6 +2,7 @@ import io
 import re
 import shutil
 import threading
+from pathlib import Path
 from typing import get_args
 
 import duckdb
@@ -945,3 +946,16 @@ def test_search_hotspots_filters_by_major_region(client, sample_db_path):
 
     assert ids(major_region="MIX") == [3, 5]
     assert ids(major_region="MIX", countries=["Name of CA"]) == [4]
+
+
+def test_docker_image_has_every_module_the_app_imports():
+    root = Path(api.__file__).parent
+    copied = set(re.findall(r"\w+\.py", (root / "Dockerfile").read_text()))
+    needed, todo = set(), ["api.py"]
+    while todo:
+        name = todo.pop()
+        needed.add(name)
+        imports = re.findall(r"^(?:import|from) (\w+)", (root / name).read_text("utf-8"), re.M)
+        todo += [f"{m}.py" for m in imports
+                 if (root / f"{m}.py").exists() and f"{m}.py" not in needed]
+    assert needed <= copied

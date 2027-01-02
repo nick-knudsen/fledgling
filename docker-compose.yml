@@ -8,5 +8,14 @@ services:
       # Includes data/drivegraph*/ (the drive-time road graphs, ~GBs, memory-mapped
       # read-only at runtime - see docs/drive-time-graph.md).
       - ./data:/app/data:ro
+      # The search log (search_log.py). A named volume, so it outlives each deploy.
+      - search-log:/app/search-log
     environment:
       - EBIRD_API_KEY=${EBIRD_API_KEY}
+      - SEARCH_LOG_DIR=/app/search-log
+      # Both are needed for the daily digest email; without them only the log is kept.
+      - DIGEST_TO=${DIGEST_TO:-}
+      - RESEND_API_KEY=${RESEND_API_KEY:-}
+
+volumes:
+  search-log:

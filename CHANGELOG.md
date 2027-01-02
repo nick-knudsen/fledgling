@@ -56,6 +56,13 @@ Entries from before 1.0.0 are grouped by date only.
 - Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
   reports its ferries. Older graphs still load and report none on the way back until rebuilt.
 
+## 1.5.2 - 2027-01-02
+
+### Internal
+- Searches are logged for 90 days in the `search-log` Docker volume (`search_log.py`): every parameter except the life
+  list, plus time taken and result count. Starting points are rounded to about 10 km, and IP addresses aren't logged.
+- With `DIGEST_TO` and `RESEND_API_KEY` set, the server emails a digest of the previous day's searches every morning.
+
 ## 1.5.1 - 2027-01-02
 
 ### Added

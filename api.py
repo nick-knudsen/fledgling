@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import route_planner
+import search_log
 from drive_time import DriveTimeGraph, HotspotAccess, Reach, RouteReach, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
@@ -64,6 +65,7 @@ with open(BASE_DIR / "pyproject.toml", "rb") as f:
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    search_log.start_digests()
     threading.Thread(target=_prepare_drive_times, daemon=True).start()
     yield
 
@@ -601,12 +603,27 @@ def _drive_fields(info: DriveInfo | None) -> dict:
             "by_ferry": info.by_ferry, "from_landing": info.from_landing}
 
 
+def _area_type(req: OptimizeRequest) -> str:
+    """The kind of area a search covers, for the search log."""
+    if req.max_driving_minutes is not None and None not in (req.center_lat, req.center_lon):
+        return f"{req.max_driving_minutes} min drive"
+    if req.state_counties:
+        return "county" if len(req.state_counties) == 1 else "several counties"
+    if req.states:
+        return "state" if len(req.states) == 1 else "several states"
+    if countries := req.countries or ([req.country] if req.country else []):
+        return "country" if len(countries) == 1 else "several countries"
+    return "major region" if req.major_region else "everywhere"
+
+
 @app.post("/api/optimize")
+@search_log.logged("hotspots", _area_type)
 def run_optimization(req: OptimizeRequest):
     """Run the hotspot optimization.
 
     The client sends the user's life list (species names) along with
-    the search parameters. No user data is stored on the server.
+    the search parameters. The life list is never stored on the server;
+    search_log records the other parameters and how the search went.
     """
     locality_ids = None
     drive_info: Mapping[int, DriveInfo] = {}
