@@ -872,3 +872,76 @@ def test_route_plan_uses_recent_years_and_marks_or_excludes_synthetic(
     assert plan() == {1: False, 2: False, 3: True}
     assert plan(exclude_synthetic=True) == {1: False, 2: False}
     assert plan(recent_years=5) == {1: False}
+
+
+# --- Major regions -----------------------------------------------------------
+
+
+def _add_major_regions(db_path):
+    """Two major regions over the fixture's and _add_foreign_hotspots' hotspots:
+    one made of countries, and one with a country split into states."""
+    _add_foreign_hotspots(db_path)
+    con = duckdb.connect(db_path)
+    try:
+        # Names and codes differ in real data: filtering must go by the codes
+        con.execute("ALTER TABLE hotspots ADD COLUMN state_code VARCHAR")
+        con.execute("UPDATE hotspots SET state_code = CASE WHEN country = 'US' "
+                    "THEN 'US-' || state ELSE state END")
+        con.execute("UPDATE hotspots SET state = 'Somewhere', country = 'Name of ' || country")
+        con.execute("CREATE TABLE major_regions (major_code VARCHAR, name VARCHAR)")
+        con.execute("INSERT INTO major_regions VALUES ('NORTH', 'The North'), ('MIX', 'A Mix')")
+        con.execute("CREATE TABLE major_region_members "
+                    "(major_code VARCHAR, member_code VARCHAR, member_level VARCHAR)")
+        con.execute("INSERT INTO major_region_members VALUES "
+                    "('NORTH', 'US', 'country'), ('NORTH', 'CA', 'country'), "
+                    "('MIX', 'US-NH', 'subnational1'), ('MIX', 'MX', 'country')")
+    finally:
+        con.close()
+
+
+def test_major_regions_lists_members(client, sample_db_path):
+    _add_major_regions(sample_db_path)
+    assert client.get("/api/major-regions").json() == [
+        {"code": "MIX", "name": "A Mix", "members": ["MX", "US-NH"]},
+        {"code": "NORTH", "name": "The North", "members": ["CA", "US"]},
+    ]
+
+
+def test_major_regions_is_empty_on_an_older_database(client):
+    assert client.get("/api/major-regions").json() == []
+
+
+def test_optimize_major_region(client, sample_db_path):
+    _add_major_regions(sample_db_path)
+
+    def ids(**params):
+        return sorted(h["locality_id"] for h in _optimize(client, k=10, **params)["hotspots"])
+
+    assert ids(major_region="NORTH") == [1, 2, 3, 4]
+    assert ids(major_region="MIX") == [3, 5]
+    assert ids(major_region="MIX", exclude_locality_ids=[5]) == [3]
+    # Any other region takes precedence
+    assert ids(major_region="MIX", countries=["Name of CA"]) == [4]
+    assert _optimize(client, major_region="NORTH")["geographic_filter"] == "The North"
+
+
+@pytest.mark.parametrize("has_regions", [True, False])
+def test_unknown_major_region_is_422(client, sample_db_path, has_regions):
+    if has_regions:
+        _add_major_regions(sample_db_path)
+    resp = client.post("/api/optimize", json={
+        "start_date": "2023-04-10", "end_date": "2023-04-10", "major_region": "NOPE"})
+    assert resp.status_code == 422
+    resp = client.get("/api/search-hotspots", params={"q": "Hotspot", "major_region": "NOPE"})
+    assert resp.status_code == 422
+
+
+def test_search_hotspots_filters_by_major_region(client, sample_db_path):
+    _add_major_regions(sample_db_path)
+
+    def ids(**params):
+        resp = client.get("/api/search-hotspots", params={"q": "Hotspot", **params})
+        return sorted(h["locality_id"] for h in resp.json())
+
+    assert ids(major_region="MIX") == [3, 5]
+    assert ids(major_region="MIX", countries=["Name of CA"]) == [4]
