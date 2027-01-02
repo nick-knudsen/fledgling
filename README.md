@@ -171,6 +171,31 @@ docker compose up -d --build
 `docker-compose.yml` mounts `./data` read-only into the container and expects
 `EBIRD_API_KEY` in the environment.
 
+### Search log and daily digest
+
+The server logs every search setting, including places and chosen species, along with the time
+taken and number of results. The starting point of a driving search is rounded to about 10 km. It doesn't log IP addresses
+or life lists (only their length), and the time of a search is rounded to the hour. Entries are
+deleted after 90 days. They're in the `search-log` Docker volume, one JSON-lines file per day; `search_log.py`
+has the details. Locally nothing is logged unless `SEARCH_LOG_DIR` is set.
+
+To get a digest of the previous day by email at 7 AM Eastern:
+
+1. Sign up at [resend.com](https://resend.com) (free) with the address the digest should go to.
+   Without a verified domain, Resend only delivers to that address.
+2. Create an API key there with "Sending access" only.
+3. Add both to `/opt/fledgling/.env` on the server, then run `docker compose up -d`:
+   ```bash
+   DIGEST_TO=you@example.com
+   RESEND_API_KEY=re_...
+   ```
+4. Check that it works by sending today's digest so far:
+   ```bash
+   docker compose exec fledgling python search_log.py --send
+   ```
+
+Leave out `--send` to only print it, which works without the email setup.
+
 ## License
 
 [AGPL-3.0](LICENSE)
