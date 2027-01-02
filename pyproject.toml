@@ -1,6 +1,6 @@
 [project]
 name = "fledgling"
-version = "1.5.0"
+version = "1.5.1"
 description = "Hotspot search and trip planning for birders, backed by eBird data."
 authors = [
     { name = "Nick Knudsen", email = "nick.knudsen14@gmail.com" }

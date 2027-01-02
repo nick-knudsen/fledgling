@@ -126,6 +126,26 @@ def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
     ).fetchall()}
 
 
+def major_regions(con: duckdb.DuckDBPyConnection) -> list[dict]:
+    """Every major region (Lower 48, ABA Area) as code, name and members: codes
+    of countries or states that don't overlap. Empty on a database built before
+    they existed."""
+    if not table_columns(con, "major_region_members"):
+        return []
+    return [{"code": code, "name": name, "members": members} for code, name, members in con.execute(
+        "SELECT major_code, name, LIST(member_code ORDER BY member_code) "
+        "FROM major_regions JOIN major_region_members USING (major_code) "
+        "GROUP BY major_code, name ORDER BY name").fetchall()]
+
+
+def major_region_filter(members: list[str], alias: str = "h") -> tuple[str, list[str]]:
+    """SQL condition and its parameters for the hotspots in any of `members`. It
+    compares codes, since hotspots and the regions table can spell a name differently."""
+    marks = ", ".join("?" for _ in members)
+    return (f"({alias}.state_code IN ({marks}) "
+            f"OR split_part({alias}.state_code, '-', 1) IN ({marks}))", members * 2)
+
+
 def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
     """Convert a date range to a list of day_of_year integers (1-366).
 
@@ -155,12 +175,14 @@ def load_candidates(
     max_hotspots: int = MAX_HOTSPOTS,
     recent_years: int | None = None,
     exclude_synthetic: bool = False,
+    major_region_members: list[str] | None = None,
 ) -> Candidates:
     """Load and prepare the probability matrix from the database.
 
     recent_years (5 or 10) uses only the last that many years of data; None
     uses all years. exclude_synthetic leaves out synthetic hotspots; on a
-    database built before they existed it changes nothing.
+    database built before they existed it changes nothing. major_region_members
+    (from major_regions) applies when no other area is given.
 
     Registers life_list_names as a temporary view to avoid storing user data.
 
@@ -203,6 +225,9 @@ def load_candidates(
     elif countries:
         geo_filter = f"h.country IN ({', '.join('?' for _ in countries)})"
         params.extend(countries)
+    elif major_region_members:
+        geo_filter, member_params = major_region_filter(major_region_members)
+        params.extend(member_params)
 
     if exclude_locality_ids:
         exclude_placeholders = ", ".join("?" for _ in exclude_locality_ids)
@@ -395,6 +420,7 @@ def optimize_hotspots(
     confidence: int = DEFAULT_CONFIDENCE,
     recent_years: int | None = None,
     exclude_synthetic: bool = False,
+    major_region: dict | None = None,
 ) -> OptimizationResult:
     """Main entry point for the hotspot optimizer.
 
@@ -403,6 +429,8 @@ def optimize_hotspots(
 
     `offset` skips that many of the best hotspots and returns the next `k`.
     Totals and combined probabilities still cover the skipped ones.
+
+    `major_region` is one of major_regions, used when no other area is given.
     """
     days_of_year = date_range_to_days_of_year(start_date, end_date)
 
@@ -413,6 +441,8 @@ def optimize_hotspots(
         geo_parts.append(", ".join(states))
     if countries:
         geo_parts.append(", ".join(countries))
+    if major_region and not geo_parts:
+        geo_parts.append(major_region["name"])
     geo_description = ", ".join(geo_parts) if geo_parts else "All areas"
 
     wanted = offset + k
@@ -430,6 +460,7 @@ def optimize_hotspots(
                 exclude_locality_ids=exclude_locality_ids, confidence=confidence,
                 max_hotspots=max_hotspots, recent_years=recent_years,
                 exclude_synthetic=exclude_synthetic,
+                major_region_members=major_region["members"] if major_region else None,
             )
             if cands.prob_matrix.size == 0:
                 break

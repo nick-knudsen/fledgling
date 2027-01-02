@@ -28,6 +28,8 @@ from hotspot_optimizer import (
     RecentDataUnavailable,
     date_range_to_days_of_year,
     load_probability_matrix,
+    major_region_filter,
+    major_regions,
     optimize_hotspots,
     table_columns,
 )
@@ -86,6 +88,12 @@ class StateCounty(BaseModel):
     county: str
 
 
+class MajorRegion(BaseModel):
+    code: str
+    name: str
+    members: list[str]  # codes of countries and states, which don't overlap
+
+
 class OptimizeRequest(BaseModel):
     life_list: list[str] = []
     start_date: date
@@ -97,6 +105,8 @@ class OptimizeRequest(BaseModel):
     states: list[str] | None = None
     country: str | None = None
     countries: list[str] | None = None  # takes precedence over country
+    # A code from /api/major-regions, used when no other region is given.
+    major_region: str | None = None
     center_lat: float | None = None
     center_lon: float | None = None
     # Same range the UI allows (static/index.html #max-driving-minutes).
@@ -238,6 +248,24 @@ def get_region_names():
 
 
 _search_areas_cache: dict[str, dict[str | None, list[str | None]]] | None = None
+
+
+@app.get("/api/major-regions")
+def get_major_regions() -> list[MajorRegion]:
+    """Our own regions above countries (Lower 48, ABA Area), by name. Empty on
+    a database built before they existed."""
+    con = get_cursor()
+    try:
+        return [MajorRegion(**region) for region in major_regions(con)]
+    finally:
+        con.close()
+
+
+def find_major_region(con: duckdb.DuckDBPyConnection, code: str) -> dict:
+    region = next((r for r in major_regions(con) if r["code"] == code), None)
+    if region is None:
+        raise HTTPException(status_code=422, detail="This region isn't available.")
+    return region
 
 
 @app.get("/api/search-areas")
@@ -568,6 +596,7 @@ def run_optimization(req: OptimizeRequest):
 
     con = get_cursor()
     try:
+        major_region = find_major_region(con, req.major_region) if req.major_region else None
         result = optimize_hotspots(
             con,
             life_list_names=req.life_list,
@@ -586,7 +615,10 @@ def run_optimization(req: OptimizeRequest):
             confidence=req.confidence,
             recent_years=req.recent_years,
             exclude_synthetic=req.exclude_synthetic,
+            major_region=major_region,
         )
+    except HTTPException:
+        raise
     except RecentDataUnavailable as e:
         raise HTTPException(status_code=422, detail="Recent-years data isn't available yet.") from e
     except Exception as e:
@@ -648,12 +680,14 @@ def search_hotspots(
     states: str | None = None,
     state_counties: str | None = None,
     exclude_synthetic: bool = False,
+    major_region: str | None = None,
 ):
     """Search hotspots by name for autocomplete.
 
     Repeat countries to search several (some country names contain commas). It
     takes precedence over country. states is comma-separated. exclude_synthetic
-    leaves out synthetic hotspots, as in /api/optimize.
+    leaves out synthetic hotspots, and major_region is used when no other region
+    is given, both as in /api/optimize.
     """
     if len(q) < 2:
         return []
@@ -688,6 +722,11 @@ def search_hotspots(
     try:
         if exclude_synthetic and "synthetic" in table_columns(con, "hotspots"):
             geo_filter += " AND NOT COALESCE(synthetic, false)"
+        if major_region and geo_filter.startswith("1=1"):
+            region_filter, region_params = major_region_filter(
+                find_major_region(con, major_region)["members"], "hotspots")
+            geo_filter += f" AND {region_filter}"
+            params.extend(region_params)
         rows = con.execute(
             f"SELECT locality_id, locality, latitude, longitude, county, state "
             f"FROM hotspots WHERE locality ILIKE ? AND {geo_filter} "

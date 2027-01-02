@@ -17,6 +17,15 @@ Entries from before 1.0.0 are grouped by date only.
   say restricted access, private, general area, stakeout or pelagic, in any language, to settle those flags' patterns.
   With `--sampling`, the script also compares finding pelagic hotspots by name and by eBird's pelagic protocol.
 
+## 1.5.1 - 2027-01-02
+
+### Added
+- Search a whole major region: a continent, the Lower 48, or an ABA or AOU listing area. List Scope can be one too.
+
+### Internal
+- New `/api/major-regions` lists the major regions and their members. `/api/optimize` and `/api/search-hotspots` take
+  an optional `major_region` code.
+
 ## 1.5.0 - 2027-01-02
 
 ### Added
