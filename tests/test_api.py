@@ -1,3 +1,4 @@
+import io
 import re
 import shutil
 import threading
@@ -719,3 +720,127 @@ def test_installed_world_graph_serves_every_search(monkeypatch, tmp_path):
     for lat, lon in [(51.5, -0.1), (41.0, -71.0), (-43.5, 172.6), (-17.7, 178.1)]:
         assert api.driving_region(lat, lon) is world
     assert api.is_in_supported_driving_region(51.5, -0.1)
+
+
+def _add_recent_windows_and_synthetic(db_path):
+    """Give the fixture DB the newer layout: a (k, n) pair per recent window on
+    detection_counts (0 everywhere, except the last 5 years where only Hotspot A
+    has Blue Jay) and a synthetic flag on hotspots, with hotspot 3 synthetic."""
+    con = duckdb.connect(db_path)
+    try:
+        for column in ("k_10y", "n_10y", "k_5y", "n_5y"):
+            con.execute(f"ALTER TABLE detection_counts ADD COLUMN {column} UINTEGER DEFAULT 0")
+        con.execute("""
+            UPDATE detection_counts d SET k_5y = d.k, n_5y = d.n
+            FROM hotspots h, taxa t
+            WHERE h.hotspot_idx = d.hotspot_idx AND t.species_idx = d.species_idx
+                AND h.locality_id = 1 AND t.common_name = 'Blue Jay'
+        """)
+        con.execute("ALTER TABLE hotspots ADD COLUMN synthetic BOOLEAN DEFAULT false")
+        con.execute("UPDATE hotspots SET synthetic = (locality_id = 3)")
+    finally:
+        con.close()
+
+
+def test_optimize_recent_years_uses_that_window(client, sample_db_path):
+    _add_recent_windows_and_synthetic(sample_db_path)
+    every_year = _optimize(client, k=10)["hotspots"]
+    assert {h["locality_id"] for h in every_year} == {1, 2, 3}
+
+    recent = _optimize(client, k=10, recent_years=5)["hotspots"]
+    assert [(h["locality_id"], [sp["common_name"] for sp in h["target_species"]])
+            for h in recent] == [(1, ["Blue Jay"])]
+
+
+def test_optimize_marks_synthetic_hotspots(client, sample_db_path):
+    _add_recent_windows_and_synthetic(sample_db_path)
+    flags = {h["locality_id"]: h["synthetic"] for h in _optimize(client, k=10)["hotspots"]}
+    assert flags == {1: False, 2: False, 3: True}
+
+
+def test_exclude_synthetic_leaves_out_synthetic_hotspots(client, sample_db_path):
+    _add_recent_windows_and_synthetic(sample_db_path)
+    hotspots = _optimize(client, k=10, exclude_synthetic=True)["hotspots"]
+    assert {h["locality_id"] for h in hotspots} == {1, 2}
+
+    def search(**params):
+        found = client.get("/api/search-hotspots", params={"q": "Hotspot", **params}).json()
+        return {h["locality_id"] for h in found}
+
+    assert search() == {1, 2, 3}
+    assert search(exclude_synthetic=True) == {1, 2}
+
+
+def test_exclude_synthetic_changes_nothing_on_an_old_database(client):
+    hotspots = _optimize(client, k=10, exclude_synthetic=True)["hotspots"]
+    assert {h["locality_id"] for h in hotspots} == {1, 2, 3}
+    resp = client.get("/api/search-hotspots", params={"q": "Hotspot", "exclude_synthetic": True})
+    assert len(resp.json()) == 3
+
+
+def test_old_database_has_no_synthetic_hotspots_or_recent_years(client):
+    assert all(not h["synthetic"] for h in _optimize(client, k=10)["hotspots"])
+    resp = client.post("/api/optimize", json={
+        "start_date": "2023-04-10", "end_date": "2023-04-10", "recent_years": 5})
+    assert resp.status_code == 422
+    resp = client.post("/api/hotspot-details", json={
+        "locality_id": 1, "start_date": "2023-04-10", "end_date": "2023-04-10",
+        "recent_years": 10})
+    assert resp.status_code == 422
+
+
+def test_recent_years_must_be_5_or_10(client):
+    resp = client.post("/api/optimize", json={
+        "start_date": "2023-04-10", "end_date": "2023-04-10", "recent_years": 7})
+    assert resp.status_code == 422
+
+
+def test_hotspot_details_recent_years_and_synthetic(client, sample_db_path):
+    _add_recent_windows_and_synthetic(sample_db_path)
+    resp = client.post("/api/hotspot-details", json={
+        "locality_id": 1, "start_date": "2023-04-10", "end_date": "2023-04-10",
+        "recent_years": 5})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [sp["common_name"] for sp in body["target_species"]] == ["Blue Jay"]
+    assert body["synthetic"] is False
+    resp = client.post("/api/hotspot-details", json={
+        "locality_id": 3, "start_date": "2023-04-10", "end_date": "2023-04-10"})
+    assert resp.json()["synthetic"] is True
+
+
+def _record_ebird_calls(monkeypatch, db_path):
+    """Add synthetic hotspot -5001 and answer eBird requests with one Blue Jay.
+    Returns the list of URLs requested."""
+    with duckdb.connect(str(db_path)) as con:
+        con.execute("UPDATE hotspots SET locality_id = -5001, latitude = 44.123456, "
+                    "longitude = -72.654321 WHERE locality_id = 3")
+    monkeypatch.setattr(api, "DB_PATH", db_path)
+    monkeypatch.setattr(api, "_db", None)
+    urls = []
+
+    def fake_urlopen(req, timeout):
+        urls.append(req.full_url)
+        return io.BytesIO(b'[{"comName": "Blue Jay"}]')
+
+    monkeypatch.setattr(api, "urlopen", fake_urlopen)
+    return urls
+
+
+def test_synthetic_hotspots_look_up_sightings_nearby(monkeypatch, sample_db_path):
+    urls = _record_ebird_calls(monkeypatch, sample_db_path)
+    assert api.fetch_recent_species(-5001) == {"Blue Jay"}
+    assert urls == ["https://api.ebird.org/v2/data/obs/geo/recent"
+                    "?lat=44.123456&lng=-72.654321&dist=1&back=30"]
+
+
+def test_real_hotspots_look_up_their_own_sightings(monkeypatch, sample_db_path):
+    urls = _record_ebird_calls(monkeypatch, sample_db_path)
+    assert api.fetch_recent_species(1) == {"Blue Jay"}
+    assert urls == ["https://api.ebird.org/v2/data/obs/L1/recent?back=30"]
+
+
+def test_unknown_synthetic_hotspot_has_no_sightings(monkeypatch, sample_db_path):
+    urls = _record_ebird_calls(monkeypatch, sample_db_path)
+    assert api.fetch_recent_species(-1) is None
+    assert urls == []

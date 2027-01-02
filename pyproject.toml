@@ -1,6 +1,6 @@
 [project]
 name = "fledgling"
-version = "1.4.2"
+version = "1.5.0"
 description = "Hotspot search and trip planning for birders, backed by eBird data."
 authors = [
     { name = "Nick Knudsen", email = "nick.knudsen14@gmail.com" }
@@ -32,6 +32,10 @@ dev = [
 graph-build = [
     "osmium>=4.3,<5",
     "scipy>=1.18,<1.19",
+]
+pipeline = [
+    "isal>=1.9,<2",
+    "scikit-learn>=1.6,<2",
 ]
 
 [tool.ruff]
@@ -66,5 +70,5 @@ check_untyped_defs = true
 # Third-party libs here don't ship types (or we haven't checked yet) — revisit
 # per-package as stubs become available instead of blanket-ignoring forever.
 [[tool.mypy.overrides]]
-module = ["duckdb.*", "scipy.*"]
+module = ["duckdb.*", "scipy.*", "sklearn.*"]
 ignore_missing_imports = true
