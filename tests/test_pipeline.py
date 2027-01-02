@@ -559,7 +559,7 @@ def test_hotspot_name_flags():
         ("stakeout Snowy Owl, Burlington", stakeout),
         ("Mount Mansfield--general area", general),
         ("Hinesburg (please use more specific hotspots)", general),
-        ("Nauset Heights--general area (private)", (False, True, False, True, False)),
+        ("Nauset Heights--general area (private)", (False, True, False, True, False, False)),
         ("Monterey Bay pelagic (MTY Co., 2+ mi offshore)", pelagic),
         ("Westport pelagic--Offshore waters", pelagic),
         ("Offshore--Eden", pelagic),

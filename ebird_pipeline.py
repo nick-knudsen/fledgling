@@ -930,8 +930,8 @@ def main():
                         help="Only rerun the small stages in DB: hotspot flags (restricted "
                              "access, private, stakeout, general area, pelagic, "
                              "historical), counties for hotspots eBird left without one, "
-                             f"and the regions tables with major regions (default: {COMBINED_NEW}); stop the "
-                             "app first if DB is the one it serves")
+                             f"and the regions tables with major regions (default: "
+                             f"{COMBINED_NEW}); stop the app first if DB is the one it serves")
     parser.add_argument("--finalize-only", "--sort-only", action="store_true",
                         help="Only rebuild combined_new.duckdb from the staging DB")
     parser.add_argument("--dry-run", action="store_true",
