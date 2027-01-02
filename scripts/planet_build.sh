@@ -67,13 +67,22 @@ if [ ! -f "$WORK/$OUT_NAME/meta.json" ]; then
   log "building the graph"
   cd "$REPO"
   /usr/bin/time -v uv run --group graph-build python -u scripts/build_drive_graph.py \
-    --model "$MODEL" --countries "$WORK/countries.geojson" \
+    --no-shortcuts --model "$MODEL" --countries "$WORK/countries.geojson" \
     "$WORK/roads-loc.osm.pbf" "$HOTSPOTS_DB" "$WORK/$OUT_NAME" 2>&1 | tee "$WORK/build.log"
+fi
+
+# A step of its own, so that a re-run picks it up if only this one failed.
+if [ ! -f "$WORK/$OUT_NAME/shortcuts/done.json" ]; then
+  log "preparing the road shortcuts"
+  cd "$REPO"
+  /usr/bin/time -v uv run --group graph-build python -u scripts/prepare_shortcuts.py \
+    "$WORK/$OUT_NAME" 2>&1 | tee "$WORK/shortcuts.log"
 fi
 
 log "done:"
 du -sh "$WORK/$OUT_NAME" "$WORK/$OUT_NAME-build-artifacts"
 grep -E "pass|graph:|components|wrote|Maximum resident" "$WORK/build.log" || true
+grep "Maximum resident" "$WORK/shortcuts.log" || true
 cat <<EOF
 
 Next (see the runbook):
