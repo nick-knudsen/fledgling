@@ -11,7 +11,9 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Internal
 - `hotspots.restricted_access`, `hotspots.private`, `hotspots.stakeout`, `hotspots.general_area` (catch-all hotspots
-  that ask for a more specific one) and `hotspots.pelagic` (out at sea), matched from hotspot names. `--hotspots-only`
+  that ask for a more specific one) and `hotspots.pelagic` (out at sea), matched from hotspot names.
+  `pelagic` also covers hotspots whose coordinates are at sea (`coast_distance.py`, with the coastline in the `pipeline`
+  dependency group). `--hotspots-only`
   adds or updates them in seconds.
 - `notebooks/hotspot_names_eda.py`, a Marimo notebook, and `scripts/hotspot_access_names_eda.py` count how hotspot names
   say restricted access, private, general area, stakeout or pelagic, in any language, to settle those flags' patterns.

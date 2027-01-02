@@ -37,6 +37,7 @@ import duckdb as dk
 import numpy as np
 import pandas as pd
 
+import coast_distance
 import regions as regions_stage
 from hotspot_optimizer import window_count_columns
 from rolling_counts import rolling_counts
@@ -276,7 +277,8 @@ GENERAL_AREA_PATTERNS = (
 # offshore)", "Westport pelagic--Offshore waters". "Offshore" counts only as a
 # place of its own or after a distance, since offshore rocks are land and "beach
 # and offshore" is birded from shore. "Pelagi" alone would match the Isole
-# Pelagie. Names that just give the place ("Veatch Canyon") are missed.
+# Pelagie. Names that just give the place ("Veatch Canyon") are left to
+# flag_offshore.
 PELAGIC_PATTERNS = (
     r"\bpela[gj]i(c|k|que|sch|sk)",
     r"\b(mi|miles?|nmi|km)\.?[\s-]+off[\s-]?shore\b",
@@ -286,6 +288,27 @@ PELAGIC_PATTERNS = (
     r"\bseamounts?\b",
     r"(^|[(\[]|[^t\s][\s-]+)at[\s-]+sea\s*([)\]]|$)",
     r"\b(au[\s-]+large|ao[\s-]+largo|mar[\s-]+adentro)\b",
+)
+
+# A hotspot at sea by its coordinates is pelagic too, whatever its name. The
+# coastline lacks some small islands and newly reclaimed land, which then look
+# like sea, so it takes this far from the coast and a word for water or a boat in
+# the name, or the longer distance and no word for land.
+PELAGIC_KM = 3
+PELAGIC_KM_UNNAMED = 10
+SEA_WORDS = (
+    r"\b(ferry|ferries|ferge|fergen|farjan|feribotu?|praam|fahre|veer(dienst|boot|pont)|"
+    r"travers(ee|ier|ata)|travessia|traghetto|transbordador|cross(ing)?|cruce|cruise|boat|"
+    r"barco|bateau|banks?|banco|canyon|cantiles|shelf|plataforma|waters?|eaux|aguas|sea|"
+    r"ocean|oceano|strait|estrecho|stretto|channel|canal|gulf|golfo|golfe|bight|"
+    r"off-?shore?|off|open|deep|nearshore|mar|mer|knoll|seamount|trench|trough|basin|"
+    r"ledge|acik(lari)?|denizi?)\b|フェリー|航路|海域|海峡|の沖|여객선|해상|항로|앞바다|航线",
+)
+LAND_WORDS = (
+    r"\b(islands?|isles?|islets?|islas?|islotes?|iles?|ilots?|ilhas?|isola|pulau|ko|"
+    r"cayes?|cays?|keys?|atoll|rocks?|rocas?|lighthouse|light|coast|beach|wetlands?|dam|"
+    r"dike|dijk|nwr|nature reserve|reserve|park|harbou?r|port|airport|kyst)\b|湿地|公园|岛$|"
+    r"остров",
 )
 
 
@@ -553,8 +576,9 @@ def build_region_names(con, observations: str = "SELECT * FROM observations") ->
 
 
 def apply_hotspot_flags(con) -> None:
-    """(Re)compute the hotspots table's name-based flags: restricted_access,
-    private, stakeout, general_area and pelagic. The hotspot stage of the
+    """(Re)compute the hotspots table's flags: restricted_access, private,
+    stakeout, general_area and pelagic, all from names, and pelagic from
+    coordinates too. The hotspot stage of the
     pipeline: it reads only the small hotspots table, so new patterns apply in
     seconds with `ebird_pipeline.py --hotspots-only`, without reprocessing
     observations."""
@@ -572,6 +596,34 @@ def apply_hotspot_flags(con) -> None:
             general_area = {name_matches_sql("locality", GENERAL_AREA_PATTERNS)},
             pelagic = {name_matches_sql("locality", PELAGIC_PATTERNS)}
     """)
+    flag_offshore(con)
+
+
+def offshore_sql(km: str = "km", name: str = "locality") -> str:
+    """SQL that is true for a hotspot at sea, from its distance to the coast and
+    its name (see PELAGIC_KM)."""
+    return (f"({km} >= {PELAGIC_KM} AND {name_matches_sql(name, SEA_WORDS)} "
+            f"OR {km} >= {PELAGIC_KM_UNNAMED} AND NOT {name_matches_sql(name, LAND_WORDS)})")
+
+
+def flag_offshore(con) -> None:
+    """Also flag as pelagic the hotspots whose coordinates are at sea. Without the
+    coastline (in the `pipeline` group), pelagic goes by name only."""
+    edges = coast_distance.load_edges()
+    if edges is None:
+        log.warning("  No coastline installed (uv sync --group pipeline), so pelagic hotspots "
+                    "are found by name only")
+        return
+    spots = con.execute("SELECT DISTINCT latitude, longitude FROM hotspots "
+                        "WHERE latitude IS NOT NULL AND longitude IS NOT NULL").fetchdf()
+    spots["km"] = coast_distance.km_offshore(spots["longitude"], spots["latitude"], edges)
+    con.register("_coast", spots[spots["km"] >= PELAGIC_KM])
+    con.execute(f"""
+        UPDATE hotspots SET pelagic = true FROM _coast c
+        WHERE hotspots.latitude = c.latitude AND hotspots.longitude = c.longitude
+            AND {offshore_sql("c.km", "hotspots.locality")}
+    """)
+    con.unregister("_coast")
 
 
 def assign_missing_counties(con, neighbours: int = 5, max_km: float = 50.0) -> dict[str, int]:

@@ -34,6 +34,7 @@ graph-build = [
     "scipy>=1.18,<1.19",
 ]
 pipeline = [
+    "basemap-data-hires>=2,<3",
     "isal>=1.9,<2",
     "scikit-learn>=1.6,<2",
 ]

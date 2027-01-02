@@ -27,12 +27,15 @@ checklists that use the pelagic protocol, and by both:
     uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb \\
         --out data/eda/hotspot-names --sampling data/ebd_sampling_relFeb-2026.txt
 
-That reads the whole file once and keeps the counts per hotspot in --out, so a
-later run with the same file is quick.
+Where the coastline is installed (`uv run --group pipeline`), it compares finding
+them by distance from land as well.
+
+The sampling file is read whole once, and the counts per hotspot are kept in --out,
+so a later run with the same file is quick.
 
 Each tag or phrase is marked with how much of it the current filters already
 match. Outputs, in --out: report.md, tags.csv and phrases.csv, and with
---sampling pelagic.csv. Nothing is uploaded anywhere.
+--sampling pelagic.csv, and with the coastline offshore.csv. Nothing is uploaded anywhere.
 """
 
 import argparse
@@ -45,6 +48,7 @@ import duckdb
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import coast_distance  # noqa: E402
 import frequency_data_pipeline as fdp  # noqa: E402
 
 # Lower-case stems, compared with accents stripped. Discovery only: a hit here
@@ -324,6 +328,37 @@ def compare_pelagic(path: Path, counts: Path) -> dict[str, pd.DataFrame]:
     return {"pelagic_rules": rules, "pelagic_shares": shares, "pelagic": spots}
 
 
+def compare_offshore(path: Path) -> dict[str, pd.DataFrame] | None:
+    """Pelagic hotspots by name and by distance from land, for hotspots in
+    `path`, or None if the coastline isn't installed."""
+    edges = coast_distance.load_edges()
+    if edges is None:
+        return None
+    con = duckdb.connect()
+    sql = names_sql(path, con, "locality_id, locality, country, latitude, longitude")
+    spots = con.execute(f"SELECT * FROM ({sql}) WHERE latitude IS NOT NULL").fetchdf()
+    spots["km"] = coast_distance.km_offshore(
+        spots["longitude"].to_numpy(), spots["latitude"].to_numpy(), edges)
+    con.register("spots_df", spots)
+    con.execute(f"""CREATE TABLE spots AS SELECT *,
+        {fdp.name_matches_sql('locality', fdp.PELAGIC_PATTERNS)} AS by_name,
+        {fdp.offshore_sql()} AS offshore FROM spots_df""")
+    rules = con.execute(f"""
+        SELECT count(*) FILTER (by_name) AS by_name,
+            count(*) FILTER (offshore) AS offshore,
+            count(*) FILTER (by_name OR offshore) AS either,
+            count(*) FILTER (by_name AND offshore) AS both,
+            count(*) FILTER (NOT by_name AND NOT offshore
+                             AND km >= {fdp.PELAGIC_KM}) AS neither_but_out
+        FROM spots""").fetchdf()
+    listed = con.execute(f"""
+        SELECT locality_id, locality, country, round(km, 1) AS km, by_name, offshore
+        FROM spots WHERE by_name OR km >= {fdp.PELAGIC_KM}
+        ORDER BY km DESC, locality_id""").fetchdf()
+    con.close()
+    return {"offshore_rules": rules, "offshore": listed}
+
+
 def table(df: pd.DataFrame, limit: int) -> str:
     """A Markdown table of the first `limit` rows."""
     if df.empty:
@@ -363,6 +398,24 @@ def pelagic_report(result: dict[str, pd.DataFrame]) -> list[str]:
         table(spots[enough & by_name & (pct < 10)], 100), ""]
 
 
+def offshore_report(result: dict[str, pd.DataFrame]) -> list[str]:
+    """The report's lines comparing names with distance from land."""
+    spots = result["offshore"]
+    by_name, offshore = spots["by_name"], spots["offshore"]
+    columns = ["locality", "country", "km"]
+    return [
+        "## Pelagic hotspots: name or distance from land", "",
+        f"Offshore means {fdp.PELAGIC_KM} km or more from land with a word for water or a boat in "
+        f"the name, or {fdp.PELAGIC_KM_UNNAMED} km or more with no word for land. The coastline "
+        "lacks some small islands and reclaimed land. `offshore.csv` has every one.", "",
+        table(result["offshore_rules"], 1), "",
+        "### Offshore, but the name doesn't say so", "",
+        table(spots.loc[offshore & ~by_name, columns], 150), "",
+        "### Far from land, but left out for its name", "",
+        "Mostly islands and coasts the coastline lacks.", "",
+        table(spots.loc[~offshore & ~by_name, columns], 100), ""]
+
+
 def report(result: dict[str, pd.DataFrame], source: Path) -> str:
     s = result["summary"].iloc[0]
     tags, phrases = result["tags"], result["phrases"]
@@ -376,6 +429,8 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
                   f"## {name} phrases the filter mostly misses", "",
                   table(phrases[(phrases["category"] == name)
                                 & (phrases["pct_already_flagged"] < 50)], 150), ""]
+    if "offshore" in result:
+        lines += offshore_report(result)
     if "pelagic" in result:
         lines += pelagic_report(result)
     lines += ["## All bracketed tags, most used first",
@@ -387,13 +442,15 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
 
 
 def write_outputs(result: dict[str, pd.DataFrame], source: Path, out: Path) -> Path:
-    """Write report.md, tags.csv, phrases.csv and, if compared, pelagic.csv to
-    `out`; return the report's path."""
+    """Write report.md, tags.csv, phrases.csv and, if compared, pelagic.csv and
+    offshore.csv to `out`; return the report's path."""
     out.mkdir(parents=True, exist_ok=True)
     result["tags"].to_csv(out / "tags.csv", index=False)
     result["phrases"].to_csv(out / "phrases.csv", index=False)
     if "pelagic" in result:
         result["pelagic"].to_csv(out / "pelagic.csv", index=False)
+    if "offshore" in result:
+        result["offshore"].to_csv(out / "offshore.csv", index=False)
     path = out / "report.md"
     path.write_text(report(result, source), encoding="utf-8")
     return path
@@ -411,6 +468,7 @@ def main() -> None:
                              "pelagic hotspots by name, by protocol and by both")
     args = parser.parse_args()
     result = analyse(args.source, args.top)
+    result |= compare_offshore(args.source) or {}
     if args.sampling:
         print(f"Counting protocols in {args.sampling.name}...", flush=True)
         result |= compare_pelagic(args.source, protocol_counts(args.sampling, args.out))

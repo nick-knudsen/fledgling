@@ -102,6 +102,15 @@ wheels = [
 ]
 
 [[package]]
+name = "basemap-data-hires"
+version = "2.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/31/b7/82f74fe5349d3e7a60a461ab32f88e926fc9d4d6b205387d317830d4a390/basemap_data_hires-2.0.0.tar.gz", hash = "sha256:c3ae28e56e2d638db1748a320ac6ff60c9f88a91de7e106dc92be48f9d4fa853", size = 91046155, upload-time = "2025-06-13T14:38:28.718Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2b/b0/b33ae36283180fea2baaeb19ef963685c0b01bb48a0a2350f7b72b0a6a36/basemap_data_hires-2.0.0-py3-none-any.whl", hash = "sha256:d38c431e9ab348bfda72bc8cfef6b45814c1e5cec69f4aff0754ebb10fedcf43", size = 91059161, upload-time = "2025-06-13T14:38:19.99Z" },
+]
+
+[[package]]
 name = "certifi"
 version = "2026.7.22"
 source = { registry = "https://pypi.org/simple" }
@@ -343,6 +352,7 @@ graph-build = [
     { name = "scipy" },
 ]
 pipeline = [
+    { name = "basemap-data-hires" },
     { name = "isal" },
     { name = "scikit-learn" },
 ]
@@ -371,6 +381,7 @@ graph-build = [
     { name = "scipy", specifier = ">=1.18,<1.19" },
 ]
 pipeline = [
+    { name = "basemap-data-hires", specifier = ">=2,<3" },
     { name = "isal", specifier = ">=1.9,<2" },
     { name = "scikit-learn", specifier = ">=1.6,<2" },
 ]

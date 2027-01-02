@@ -3,7 +3,7 @@ wording in hotspot names.
 
 Run it on your own computer, from the repository root:
 
-    uv run --with marimo marimo edit notebooks/hotspot_names_eda.py
+    uv run --group pipeline --with marimo marimo edit notebooks/hotspot_names_eda.py
 
 Point it at the world database (data/combined.duckdb), an EBD file, or the
 Parquet copy of one. The work is
@@ -69,6 +69,7 @@ def _(Path, eda, mo, out, run, sampling, source, top):
     mo.stop(not src.exists(), mo.md(f"**Not found:** `{src}`"))
     with mo.status.spinner(title=f"Scanning {src.name}..."):
         result = eda.analyse(src, int(top.value))
+        result |= eda.compare_offshore(src) or {}
         if sampling.value:
             counts = eda.protocol_counts(Path(sampling.value).expanduser(),
                                          Path(out.value).expanduser())
@@ -93,6 +94,10 @@ def _(eda, mo, result):
             tags[tags["looks_like"].fillna("").str.contains(name)], page_size=25)
         tabs[f"{name}: phrases"] = mo.ui.table(
             phrases[phrases["category"] == name], page_size=25)
+    if "offshore" in result:
+        tabs["pelagic: distance from land"] = mo.vstack([
+            mo.ui.table(result["offshore_rules"], selection=None),
+            mo.ui.table(result["offshore"], page_size=25)])
     if "pelagic" in result:
         tabs["pelagic: name or protocol"] = mo.vstack([
             mo.ui.table(result["pelagic_rules"], selection=None),

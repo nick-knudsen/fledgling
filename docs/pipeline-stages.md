@@ -198,7 +198,7 @@ public domain), and elsewhere they'd have to be matched by name.
 ## Hotspot flags
 
 `restricted_access`, `private`, `stakeout`, `general_area` and `pelagic` are matched against hotspot names, ignoring case
-and accents. The patterns are in `frequency_data_pipeline.py`:
+and accents, and `pelagic` uses coordinates too. The patterns are in `frequency_data_pipeline.py`:
 
 | flag | matches names with |
 |---|---|
@@ -209,10 +209,17 @@ and accents. The patterns are in `frequency_data_pipeline.py`:
 | `pelagic` | "pelagic" in many languages; "offshore" as a place ("Tarifa--Offshore", "offshore waters") or after a distance ("2+ mi offshore"); "nmi" or "nautical miles"; "seamount"; "(at sea)"; "au large", "ao largo", "mar adentro" |
 
 A name can have several: "(Private/Restricted Access)" is both private and restricted. "Private" as part of a name, such
-as "Little Private Beach" or "Pumba Private Game Reserve", isn't flagged, nor is "roadside access only". Pelagic hotspots
-named only for the place, such as "Veatch Canyon", are missed. The flags are data only: nothing filters on them yet.
+as "Little Private Beach" or "Pumba Private Game Reserve", isn't flagged, nor is "roadside access only". The flags are
+data only: nothing filters on them yet.
 
-The pelagic protocol finds few of those. In relFeb-2026, 375 of the 468 hotspots named pelagic (with 5 or more
+Hotspots at sea are `pelagic` too, such as "Veatch Canyon". `coast_distance.py` measures how far each hotspot is from
+land with GSHHG's full-resolution coastline, in about 10 seconds for the world. A hotspot counts from 3 km out if its
+name has a word for water or a boat ("ferry", "bank", "channel"), and from 10 km out if it has no word for land. The
+words are needed because the coastline lacks some small islands (Monhegan) and land reclaimed since (China's coast).
+Ferry routes count. The Great Lakes are on land here. The coastline comes with the `pipeline` dependency group; without
+it, `pelagic` goes by name only and a warning says so.
+
+The pelagic protocol finds few pelagic hotspots. In relFeb-2026, 375 of the 468 hotspots named pelagic (with 5 or more
 checklists) had it on under 10% of them, and some names ask people not to use it at hotspots. Hotspots with it on half or
 more of their checklists would add 14 to the 560 found by name.
 
@@ -222,7 +229,7 @@ The patterns come from counting the wording in the world's hotspot names. To cou
 uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out data/eda/hotspot-names
 ```
 
-It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases around words for each
+With `uv run --group pipeline`, it also compares finding pelagic hotspots by name and by distance from land. It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases around words for each
 flag from lists in many languages and scripts, and what the current patterns already catch. It also takes an EBD file.
 
 With `--sampling` and eBird's sampling event file, it also counts each hotspot's pelagic-protocol checklists and compares
