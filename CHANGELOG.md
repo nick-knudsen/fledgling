@@ -11,8 +11,8 @@ Entries from before 1.0.0 are grouped by date only.
 
 ### Added
 - Birding along a route: under Driving Time, choose "Along a route", enter where you're starting and where you're
-  going, and how many extra minutes you have for stops. Fledgling suggests stops on the way and how long to stay at
-  each, counting the extra driving, a few minutes to park at each stop, and the time birding.
+  going, and how many extra minutes you have for stops (up to 12 hours). Fledgling suggests stops on the way and how
+  long to stay at each, counting the extra driving, a few minutes to park at each stop, and the time birding.
 - Each recommended hotspot shows how much time it adds to the drive and the targets it adds; open it to see the
   recommended birding time. Click + to add it, or any of the other stops listed below, to your plan.
 - The map draws the drive as soon as route results load, with a car at the start and a flag at the end, and reroutes
@@ -39,8 +39,9 @@ Entries from before 1.0.0 are grouped by date only.
   12 km (`DriveBetweenHotspots`, searched on demand), adds a 5-minute stop overhead, and hands out stay time in
   10-minute chunks, with detection odds growing with time (a hotspot's probability counts as an hour's birding).
   Nearby pairs are tried as one step, and the most valuable far stops as seeds. Then stops are left out or swapped,
-  and the time handed out again, while that finds more. Plans have up to 5 stops, or 8 with 6 or more extra
-  hours. Candidates are picked by targets per minute, detour included.
+  and the time handed out again, while that finds more. The time limits the number of stops (`max_stops` can
+  too), and stays are at least 20 minutes on trips with 2 or more extra hours, 10 otherwise. Candidates are picked by
+  targets per minute, detour included.
 - A route's nearby hotspots and their drive times stay in the server's memory for five minutes (never on disk or in the
   logs), so leaving a stop out and planning again skips the road search.
 - Driving-time search can aim a search at a goal (`goal_dijkstra`), and `DriveTimeGraph.route_detours` uses it with

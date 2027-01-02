@@ -33,7 +33,7 @@ def main() -> None:
     ap.add_argument("--to", dest="dest", type=_point, required=True)
     ap.add_argument("--minutes", type=int, default=60,
                     help="extra time budget: detours, parking and stays")
-    ap.add_argument("--max-stops", type=int, default=5)
+    ap.add_argument("--max-stops", type=int)
     ap.add_argument("--date", type=date.fromisoformat, default=date(2026, 5, 15))
     args = ap.parse_args()
 

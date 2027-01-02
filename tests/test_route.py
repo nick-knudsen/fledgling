@@ -697,18 +697,28 @@ def test_a_stop_is_swapped_when_another_finds_more(monkeypatch):
     assert _expected(fitter, better) > 1.2 * _expected(fitter, greedy)
 
 
-@pytest.mark.parametrize("request_body, stops", [
-    ({"extra_minutes": 359}, 5), ({"extra_minutes": 360}, 8),
-    ({"extra_minutes": 360, "max_stops": 2}, 2)])
-def test_route_plan_allows_more_stops_on_a_long_trip(client, monkeypatch, request_body, stops):
-    asked = []
-    plan = route_planner.plan_route
+def test_time_limits_the_stops_unless_the_request_does(client, monkeypatch):
+    monkeypatch.setattr(api, "route_detour_hotspots", lambda o, d, m: _found(
+        h1=(3000.0, 600.0), h2=(1000.0, 600.0), h3=(2000.0, 600.0)))
 
-    def spy(*args, **kwargs):
-        asked.append(args[7])
-        return plan(*args, **kwargs)
+    def stays(**settings):
+        resp = client.post("/api/route-plan", json={**ROUTE, **settings})
+        return [s["stay_minutes"] for s in resp.json()["stops"]]
 
-    monkeypatch.setattr(api, "route_detour_hotspots", lambda o, d, m: _found(h1=(3000.0, 600.0)))
-    monkeypatch.setattr(api, "plan_route", spy)
-    assert client.post("/api/route-plan", json={**ROUTE, **request_body}).status_code == 200
-    assert asked == [stops]
+    assert len(stays(extra_minutes=720)) == 3
+    assert len(stays(extra_minutes=720, max_stops=2)) == 2
+    assert client.post("/api/route-plan",
+                       json={**ROUTE, "extra_minutes": 721}).status_code == 422
+
+
+@pytest.mark.parametrize("extra, shortest", [(119, 10), (120, 20)])
+def test_no_quick_looks_on_a_long_trip(extra, shortest):
+    assert route_planner.shortest_stay(extra) == shortest
+    # Many places with a few sure birds each: the quickest stops find the most.
+    n = 12
+    out, back = np.arange(n) * 100.0, 3000.0 - np.arange(n) * 100.0
+    fitter = StopFitter(-np.log1p(-np.eye(n) * 0.99), out, back, 3000.0, 40.0 + np.arange(n),
+                        np.full(n, -75.0), None, extra * 60.0, n, shortest=shortest)
+    plan = fitter.fit([])
+    assert min(plan.stay.values()) == shortest and len(plan.stops) > 3
+

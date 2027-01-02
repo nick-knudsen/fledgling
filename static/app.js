@@ -1251,7 +1251,7 @@ function addScrollWheel(id, min, max) {
 }
 addScrollWheel("max-driving-minutes", 1, 480);
 document.getElementById("max-driving-minutes").addEventListener("input", updateOptimizeBtn);
-addScrollWheel("route-extra-minutes", 1, 480);
+addScrollWheel("route-extra-minutes", 1, 720);
 document.getElementById("route-extra-minutes").addEventListener("input", updateOptimizeBtn);
 
 // Driving time: from a location, or along a route
@@ -4379,7 +4379,7 @@ function applyLinkParams(params) {
             origin_lon: parseFloat(params.get("lon")),
             destination_lat: parseFloat(params.get("to_lat")),
             destination_lon: parseFloat(params.get("to_lon")),
-            extra_minutes: extra >= 1 && extra <= 480 ? extra : 60,
+            extra_minutes: extra >= 1 && extra <= 720 ? extra : 60,
         }, params.get("from"), params.get("to"));
     } else if (hasLinkLocation(params)) {
         const minutes = parseInt(params.get("minutes"));

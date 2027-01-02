@@ -35,7 +35,9 @@ How stops are picked:
 3. The plan with the most expected targets is then improved: leave a stop out
    or swap it for another, hand the time out again, and keep what finds more.
 
-``max_stops`` caps the number of stops as a backup. Stops the user pinned are
+The time limits the number of stops, unless the request sets ``max_stops``. On
+trips with time for it, no stay is shorter than 20 minutes (``shortest_stay``),
+or plans would mostly be quick looks at many places. Stops the user pinned are
 kept, at the stay they set if they set one; stops they removed are left out.
 """
 
@@ -63,10 +65,13 @@ STAY_CHUNK_MINUTES = 10
 # The shortest stay suggested. The first minutes at a new place find the most,
 # so without one, plans with a lot of time are mostly quick looks.
 SHORTEST_STAY_MINUTES = 10
+# With this much extra time it's the second one. On real routes that finds about
+# as much as 10 minutes does; with less time, it would cost whole stops.
+LONG_TRIP_EXTRA_MINUTES = 120
+SHORTEST_STAY_LONG_TRIP_MINUTES = 20
 # First stays tried for a new stop (multiples of the chunk).
-NEW_STOP_STAYS = tuple(m for m in (10, 20, 30, 40, 60, 90, 120) if m >= SHORTEST_STAY_MINUTES)
+NEW_STOP_STAYS = (10, 20, 30, 40, 60, 90, 120)
 MAX_STAY_MINUTES = 180
-SHORTEST_STOP_SECONDS = STOP_OVERHEAD_SECONDS + SHORTEST_STAY_MINUTES * 60.0
 # A hotspot's probabilities come from its checklists; they're taken as what an
 # hour there finds, until the database keeps checklist durations.
 REFERENCE_MINUTES = 60.0
@@ -95,11 +100,6 @@ MAX_BIG_PAIR_SEEDS = 8
 # rounds at most.
 SWAPS_TRIED = 3
 MAX_IMPROVE_ROUNDS = 5
-# Stops suggested at most, unless the request says otherwise. With this much
-# extra time more stops find about 3% more targets, still at around 30 minutes
-# each; with less they'd mostly be 10 to 20 minute stops.
-MAX_STOPS, MAX_STOPS_LONG_TRIP = 5, 8
-LONG_TRIP_EXTRA_MINUTES = 360
 # Alternatives returned for swapping in.
 NUM_ALTERNATIVES = 20
 
@@ -196,8 +196,10 @@ def _haversine_vec(lat: float, lon: float, lats: np.ndarray, lons: np.ndarray) -
     return 2 * 6_371_000.0 * np.arcsin(np.sqrt(np.minimum(a, 1.0)))
 
 
-def default_max_stops(extra_minutes: float) -> int:
-    return MAX_STOPS_LONG_TRIP if extra_minutes >= LONG_TRIP_EXTRA_MINUTES else MAX_STOPS
+def shortest_stay(extra_minutes: float) -> int:
+    """The shortest stay suggested, in minutes, for a trip's extra time."""
+    return (SHORTEST_STAY_LONG_TRIP_MINUTES if extra_minutes >= LONG_TRIP_EXTRA_MINUTES
+            else SHORTEST_STAY_MINUTES)
 
 
 def effort(minutes):
@@ -220,14 +222,16 @@ class StopFitter:
                  direct: float, lat: np.ndarray, lon: np.ndarray,
                  between: Callable[[int, int], float | None] | None,
                  budget: float, max_stops: int,
-                 prepare: Callable[[int], None] | None = None):
+                 prepare: Callable[[int], None] | None = None,
+                 shortest: int = SHORTEST_STAY_MINUTES):
         self.rates, self.out, self.back, self.direct = rates, out_s, back_s, direct
         self.between = between or (lambda a, b: None)
         self.prepare = prepare or (lambda r: None)
         self.budget, self.max_stops = budget, max_stops
         self.progress = out_s - back_s  # along the route: stops are kept in this order
         self.detour = np.maximum(out_s + back_s - direct, 0.0)
-        self.levels = np.array(NEW_STOP_STAYS, np.float64)
+        self.shortest = shortest
+        self.levels = np.array([m for m in NEW_STOP_STAYS if m >= shortest], np.float64)
         # Miss factor per (first stay, hotspot, species).
         self.miss_at = np.exp(-rates[None, :, :] * effort(self.levels)[:, None, None])
         self.near = [
@@ -362,7 +366,7 @@ class StopFitter:
             else:
                 plan.stops = self.insert(plan.stops, list(best_rows))
                 for r in best_rows:
-                    plan.stay[r] = int(NEW_STOP_STAYS[best_level])
+                    plan.stay[r] = int(self.levels[best_level])
                     avail[r] = False
         self._filled.update(dict.fromkeys(seen, plan))
         return plan
@@ -374,7 +378,7 @@ class StopFitter:
         gains = m.sum() - self.miss_at[:, h] @ m
         costs = drive + STOP_OVERHEAD_SECONDS + self.levels * 60.0
         li = int(np.argmax(gains / costs))
-        return int(NEW_STOP_STAYS[li]), float(gains[li]), float(costs[li])
+        return int(self.levels[li]), float(gains[li]), float(costs[li])
 
     def fit(self, pinned: list[tuple[int, int | None]]) -> _Plan:
         """The best plan around the pinned stops: (row, stay or None to choose)."""
@@ -382,7 +386,7 @@ class StopFitter:
         start = _Plan()
         for r, stay in pinned:
             start.stops = self.insert(start.stops, [r])
-            start.stay[r] = SHORTEST_STAY_MINUTES if stay is None else int(stay)
+            start.stay[r] = self.shortest if stay is None else int(stay)
             if stay is not None:
                 start.fixed.add(r)
         available = np.ones(len(self.out), bool)
@@ -400,7 +404,7 @@ class StopFitter:
 
         best = self.fill(start, available, pairs)
         best_exp = _expected(self.miss(best))
-        first = self.detour + SHORTEST_STOP_SECONDS
+        first = self.detour + STOP_OVERHEAD_SECONDS + 60.0 * self.shortest
         big = np.flatnonzero(available & (first > self.budget / 3)
                              & (first <= self.budget - self.used(start)))
         big_list = [int(i) for i in big[np.argsort(-solo[big], kind="stable")[:MAX_BIG_SEEDS]]]
@@ -413,7 +417,7 @@ class StopFitter:
             plan = start.copy()
             plan.stops = self.insert(plan.stops, list(seed))
             for r in seed:
-                plan.stay[r] = SHORTEST_STAY_MINUTES
+                plan.stay[r] = self.shortest
             if self.used(plan) > self.budget:
                 continue
             plan = self.fill(plan, available, pairs)
@@ -430,7 +434,7 @@ class StopFitter:
             tries = []
             for r in [None, *(r for r in best.stops if r not in pinned)]:
                 kept = [x for x in best.stops if x != r]
-                short = _Plan(kept, {x: best.stay[x] if x in best.fixed else SHORTEST_STAY_MINUTES
+                short = _Plan(kept, {x: best.stay[x] if x in best.fixed else self.shortest
                                      for x in kept}, set(best.fixed))
                 same = _Plan(kept, {x: best.stay[x] for x in kept}, set(best.fixed))
                 tries.append(short)
@@ -458,7 +462,7 @@ class StopFitter:
         level = np.argmax(gains, 0)
         gain = gains[level, np.arange(len(level))]
         return [_Plan(self.insert(plan.stops, [int(h)]),
-                      {**plan.stay, int(h): SHORTEST_STAY_MINUTES}, set(plan.fixed))
+                      {**plan.stay, int(h): self.shortest}, set(plan.fixed))
                 for h in np.argsort(-gain, kind="stable")[:SWAPS_TRIED] if gain[h] > 0]
 
 
@@ -509,7 +513,7 @@ def plan_route(
     candidates: Mapping[int, RouteCandidate],
     direct_seconds: float,
     budget_seconds: float,
-    max_stops: int,
+    max_stops: int | None = None,
     pinned: dict[int, int | None] | None = None,
     drive_between: DriveBetween | None = None,
     target_species: list[str] | None = None,
@@ -577,7 +581,8 @@ def plan_route(
     fitter = StopFitter(rates, out_s, back_s, direct_seconds,
                         info["latitude"].to_numpy(np.float64),
                         info["longitude"].to_numpy(np.float64),
-                        between, budget_seconds, max_stops, prepare)
+                        between, budget_seconds, max_stops or len(info), prepare,
+                        shortest_stay(budget_seconds / 60))
     if drive_between is not None and hasattr(drive_between, "set_nearby"):
         drive_between.set_nearby({int(ids[r]): [int(ids[j]) for j in sorted(near)]
                                   for r, near in enumerate(fitter.near)})
@@ -635,7 +640,7 @@ def plan_route(
         with_it = fitter.insert(plan.stops, [r])
         alternatives.append(stop(
             r, stay, gain, seconds, fitter.drive(with_it) - drive, with_it,
-            fits=used + seconds <= budget_seconds and len(plan.stops) < max_stops,
+            fits=used + seconds <= budget_seconds and len(plan.stops) < fitter.max_stops,
         ))
     alternatives.sort(key=lambda s: -s.added_expected)
 
