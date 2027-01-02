@@ -28,6 +28,11 @@ Entries from before 1.0.0 are grouped by date only.
   behind them.
 
 ### Internal
+- New `/api/region-frequency` and `/api/regions` for Birdbrain's study sets. `/api/region-frequency` takes a
+  region (country, state, county or major region), optional `start` and `end` dates and `years` (0, 5 or 10,
+  default 10), and returns each species' eBird code, frequency over the eBird weeks those dates touch (all
+  detections over all complete checklists) and years present. `/api/regions` lists countries and major regions,
+  or the regions inside a `parent`. Both answer 503 on a database built before the region tables.
 - `/api/optimize` and `/api/search-hotspots` take an optional `exclude_synthetic`, which leaves out synthetic hotspots.
   It changes nothing on a database built before them.
 - Each country's pass counts each checklist once per hotspot and day of year, with the latest year it has there,

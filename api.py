@@ -196,6 +196,198 @@ def get_region_names():
     return lookup
 
 
+# --- Region frequency, for Birdbrain ---------------------------------------
+#
+# Birdbrain builds a study set for one region and a date range by calling
+# /api/region-frequency once, and keeps the answer on the phone. Nothing about
+# the person is sent or stored: the request is a region, two dates and a window.
+
+WEEKS_PER_YEAR = 48
+REGION_WINDOWS = (0, 5, 10)  # window_years the pipeline builds: all years, the latest 5, 10
+
+
+def ebird_week(d: date) -> int:
+    """The 1-48 eBird bar chart week of a date: days 1-7, 8-14, 15-21 and
+    22 to the end of each month (twin of frequency_data_pipeline.ebird_week)."""
+    return (d.month - 1) * 4 + min(3, (d.day - 1) // 7) + 1
+
+
+def ebird_weeks_between(start: date, end: date) -> list[int]:
+    """Every eBird week touched from start to end, both days included, in
+    order. A range of a year or more touches all 48."""
+    if (end - start).days >= 365:
+        return list(range(1, WEEKS_PER_YEAR + 1))
+    weeks: list[int] = []
+    day = start
+    while day <= end:
+        week = ebird_week(day)
+        if week not in weeks:
+            weeks.append(week)
+        day = date.fromordinal(day.toordinal() + 1)
+    return weeks
+
+
+class RegionInfo(BaseModel):
+    region_code: str
+    name: str
+    level: str  # major, country, subnational1 or subnational2
+    has_data: bool  # any complete checklist in the region, all years
+
+
+class RegionSpecies(BaseModel):
+    species_code: str  # eBird species code, e.g. amerob
+    common_name: str
+    # Share of the region's complete checklists in the weeks asked for that
+    # report the species: all detections over all checklists, as eBird's bar
+    # chart gives it for a date range.
+    frequency: float
+    # Distinct years, within the window, with a report in the region. For
+    # telling regulars from vagrants; no cutoff is applied here yet.
+    years_present: int | None
+
+
+class RegionFrequency(BaseModel):
+    region_code: str
+    name: str
+    level: str
+    window_years: int
+    weeks: list[int]
+    checklists: int  # complete checklists in the region over those weeks
+    years_with_data: int | None
+    ebd_release: str | None
+    species: list[RegionSpecies]  # taxonomic order; only species reported in those weeks
+
+
+def _region_lookup(con: duckdb.DuckDBPyConnection, region: str) -> tuple[str, str] | None:
+    """(level, name) of an eBird region or one of our major regions."""
+    row = con.execute("SELECT level, name FROM regions WHERE region_code = ?", [region]).fetchone()
+    if row is None and "name" in table_columns(con, "major_regions"):
+        major = con.execute("SELECT name FROM major_regions WHERE major_code = ?",
+                            [region]).fetchone()
+        row = ("major", major[0]) if major else None
+    return (row[0], row[1]) if row else None
+
+
+@app.get("/api/regions")
+def get_regions(parent: str | None = None) -> list[RegionInfo]:
+    """Regions to build a study set for: without parent, every country and our
+    own major regions; with one, the regions directly inside it (a country's
+    states, a state's counties)."""
+    con = get_cursor()
+    try:
+        if "level" not in table_columns(con, "regions") or \
+                "n" not in table_columns(con, "region_checklists"):
+            raise HTTPException(status_code=503,
+                                detail="Region frequency isn't available yet.")
+        with_data = "(SELECT DISTINCT region_code FROM region_checklists WHERE window_years = 0)"
+        if parent is None:
+            rows = con.execute(f"""
+                SELECT r.region_code, r.name, r.level, d.region_code IS NOT NULL
+                FROM regions r LEFT JOIN {with_data} d USING (region_code)
+                WHERE r.level = 'country'
+                ORDER BY r.name
+            """).fetchall()
+            if "name" in table_columns(con, "major_regions"):
+                rows = con.execute(f"""
+                    SELECT m.major_code, m.name, 'major', d.region_code IS NOT NULL
+                    FROM major_regions m LEFT JOIN {with_data} d
+                        ON d.region_code = m.major_code
+                    ORDER BY m.name
+                """).fetchall() + rows
+        else:
+            rows = con.execute(f"""
+                SELECT r.region_code, r.name, r.level, d.region_code IS NOT NULL
+                FROM regions r LEFT JOIN {with_data} d USING (region_code)
+                WHERE r.parent_code = ?
+                ORDER BY r.name
+            """, [parent]).fetchall()
+    finally:
+        con.close()
+    return [RegionInfo(region_code=r[0], name=r[1], level=r[2], has_data=bool(r[3]))
+            for r in rows]
+
+
+@app.get("/api/region-frequency")
+def get_region_frequency(
+    region: str,
+    start: date | None = None,
+    end: date | None = None,
+    years: int = 10,
+) -> RegionFrequency:
+    """Each species' frequency in one region over a date range (the whole year
+    without dates), from the region tables, for the latest `years` years of
+    data (0 for all years)."""
+    if years not in REGION_WINDOWS:
+        raise HTTPException(status_code=422, detail="years must be 0 (all years), 5 or 10.")
+    if (start is None) != (end is None):
+        raise HTTPException(status_code=422, detail="Give both start and end, or neither.")
+    if start is not None and end is not None and end < start:
+        raise HTTPException(status_code=422, detail="end is before start.")
+    weeks = (ebird_weeks_between(start, end) if start is not None and end is not None
+             else list(range(1, WEEKS_PER_YEAR + 1)))
+
+    con = get_cursor()
+    try:
+        tables = {t: table_columns(con, t) for t in (
+            "regions", "region_checklists", "region_detections", "region_years",
+            "region_species_years")}
+        if not ({"level"} <= tables["regions"] and {"n"} <= tables["region_checklists"]
+                and {"k"} <= tables["region_detections"]):
+            raise HTTPException(status_code=503,
+                                detail="Region frequency isn't available yet.")
+        found = _region_lookup(con, region)
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"No region {region!r}.")
+        level, name = found
+
+        row = con.execute("""
+            SELECT COALESCE(SUM(n), 0) FROM region_checklists
+            WHERE region_code = ? AND window_years = ?
+              AND week IN (SELECT UNNEST(?::UTINYINT[]))
+        """, [region, years, weeks]).fetchone()
+        checklists = int(row[0]) if row else 0
+
+        years_with_data = None
+        if "years_with_data" in tables["region_years"]:
+            row = con.execute("SELECT years_with_data FROM region_years "
+                              "WHERE region_code = ? AND window_years = ?",
+                              [region, years]).fetchone()
+            years_with_data = int(row[0]) if row else None
+
+        species: list[RegionSpecies] = []
+        if checklists > 0:
+            has_years = "years_present" in tables["region_species_years"]
+            years_join = ("LEFT JOIN region_species_years y ON y.region_code = d.region_code "
+                          "AND y.window_years = d.window_years AND y.common_name = d.common_name"
+                          if has_years else "")
+            years_col = "ANY_VALUE(y.years_present)" if has_years else "NULL"
+            rows = con.execute(f"""
+                SELECT s.species_code, d.common_name, SUM(d.k) AS k, {years_col}
+                FROM region_detections d
+                JOIN species s ON s.common_name = d.common_name AND s.category = 'species'
+                {years_join}
+                WHERE d.region_code = ? AND d.window_years = ?
+                  AND d.week IN (SELECT UNNEST(?::UTINYINT[]))
+                GROUP BY s.species_code, d.common_name
+                HAVING SUM(d.k) > 0
+                ORDER BY ANY_VALUE(s.taxon_order)
+            """, [region, years, weeks]).fetchall()
+            species = [
+                RegionSpecies(species_code=r[0], common_name=r[1],
+                              frequency=round(min(1.0, r[2] / checklists), 6),
+                              years_present=None if r[3] is None else int(r[3]))
+                for r in rows
+            ]
+    finally:
+        con.close()
+
+    return RegionFrequency(
+        region_code=region, name=name, level=level, window_years=years, weeks=weeks,
+        checklists=checklists, years_with_data=years_with_data,
+        ebd_release=get_dataset_info().get("release"), species=species,
+    )
+
+
 _search_areas_cache: dict[str, dict[str | None, list[str | None]]] | None = None
 
 

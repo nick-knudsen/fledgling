@@ -1,6 +1,7 @@
 import re
 import shutil
 import threading
+from datetime import date
 from typing import get_args
 
 import duckdb
@@ -814,3 +815,123 @@ def test_synthetic_hotspots_skip_the_ebird_lookup(monkeypatch):
 
     monkeypatch.setattr(api, "urlopen", fail)
     assert api.fetch_recent_species(-5001) is None
+
+
+# --- /api/region-frequency and /api/regions (for Birdbrain) ----------------
+
+
+@pytest.fixture
+def region_client(client, sample_db_path):
+    """The sample database plus region tables laid out as finalize_database
+    writes them: Vermont and one county, with data in weeks 18 and 19."""
+    con = duckdb.connect(sample_db_path)
+    try:
+        con.execute("""
+            CREATE TABLE regions (region_code VARCHAR, level VARCHAR, name VARCHAR,
+                                  parent_code VARCHAR);
+            INSERT INTO regions VALUES
+                ('US', 'country', 'United States', NULL),
+                ('US-VT', 'subnational1', 'Vermont', 'US'),
+                ('US-VT-007', 'subnational2', 'Chittenden', 'US-VT');
+            CREATE TABLE major_regions (major_code VARCHAR, name VARCHAR);
+            INSERT INTO major_regions VALUES ('L48', 'Lower 48');
+            CREATE TABLE region_checklists (region_code VARCHAR, window_years UTINYINT,
+                                            week UTINYINT, n UINTEGER);
+            INSERT INTO region_checklists VALUES
+                ('US-VT', 10, 18, 100), ('US-VT', 10, 19, 300), ('US-VT', 0, 18, 1000);
+            CREATE TABLE region_detections (region_code VARCHAR, window_years UTINYINT,
+                                            common_name VARCHAR, week UTINYINT, k UINTEGER);
+            INSERT INTO region_detections VALUES
+                ('US-VT', 10, 'American Robin', 18, 50),
+                ('US-VT', 10, 'American Robin', 19, 150),
+                ('US-VT', 10, 'Blue Jay', 19, 30),
+                ('US-VT', 10, 'Robin sp.', 18, 5),
+                ('US-VT', 10, 'Not A Species', 18, 5),
+                ('US-VT', 0, 'American Robin', 18, 100);
+            CREATE TABLE region_years (region_code VARCHAR, window_years UTINYINT,
+                                       year_mask UBIGINT, years_with_data UTINYINT);
+            INSERT INTO region_years VALUES ('US-VT', 10, 1023, 10);
+            CREATE TABLE region_species_years (region_code VARCHAR, window_years UTINYINT,
+                                               common_name VARCHAR, year_mask UBIGINT,
+                                               years_present UTINYINT);
+            INSERT INTO region_species_years VALUES
+                ('US-VT', 10, 'American Robin', 1023, 10), ('US-VT', 10, 'Blue Jay', 3, 2);
+        """)
+    finally:
+        con.close()
+    return client
+
+
+def test_region_frequency_pools_the_weeks_of_the_dates(region_client):
+    # May 8 to 21 is weeks 18 and 19: 200 of 400 checklists report the robin.
+    resp = region_client.get("/api/region-frequency",
+                             params={"region": "US-VT", "start": "2027-05-08", "end": "2027-05-21"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["name"] == "Vermont"
+    assert body["level"] == "subnational1"
+    assert body["window_years"] == 10
+    assert body["weeks"] == [18, 19]
+    assert body["checklists"] == 400
+    assert body["years_with_data"] == 10
+    assert body["species"] == [
+        {"species_code": "amerob", "common_name": "American Robin", "frequency": 0.5,
+         "years_present": 10},
+        {"species_code": "blujay", "common_name": "Blue Jay", "frequency": 0.075,
+         "years_present": 2},
+    ]
+
+
+def test_region_frequency_without_dates_is_the_whole_year(region_client):
+    body = region_client.get("/api/region-frequency", params={"region": "US-VT"}).json()
+    assert body["weeks"] == list(range(1, 49))
+    assert [s["frequency"] for s in body["species"]] == [0.5, 0.075]
+
+
+def test_region_frequency_can_use_all_years(region_client):
+    body = region_client.get("/api/region-frequency",
+                             params={"region": "US-VT", "years": 0}).json()
+    assert body["checklists"] == 1000
+    assert body["years_with_data"] is None
+    assert [(s["species_code"], s["frequency"], s["years_present"]) for s in body["species"]] \
+        == [("amerob", 0.1, None)]
+
+
+def test_region_frequency_with_no_checklists_has_no_species(region_client):
+    body = region_client.get("/api/region-frequency",
+                             params={"region": "US-VT-007"}).json()
+    assert body["checklists"] == 0
+    assert body["species"] == []
+
+
+@pytest.mark.parametrize("params,status", [
+    ({"region": "US-XX"}, 404),
+    ({"region": "US-VT", "years": 3}, 422),
+    ({"region": "US-VT", "start": "2027-05-08"}, 422),
+    ({"region": "US-VT", "start": "2027-05-21", "end": "2027-05-08"}, 422),
+])
+def test_region_frequency_refuses_bad_requests(region_client, params, status):
+    assert region_client.get("/api/region-frequency", params=params).status_code == status
+
+
+def test_region_endpoints_before_the_region_tables_are_built(client):
+    assert client.get("/api/region-frequency", params={"region": "US-VT"}).status_code == 503
+    assert client.get("/api/regions").status_code == 503
+
+
+def test_regions_lists_major_regions_and_countries_then_children(region_client):
+    top = region_client.get("/api/regions").json()
+    assert [(r["region_code"], r["level"], r["has_data"]) for r in top] == [
+        ("L48", "major", False), ("US", "country", False)]
+    states = region_client.get("/api/regions", params={"parent": "US"}).json()
+    assert [(r["region_code"], r["name"], r["has_data"]) for r in states] == [
+        ("US-VT", "Vermont", True)]
+    counties = region_client.get("/api/regions", params={"parent": "US-VT"}).json()
+    assert [r["region_code"] for r in counties] == ["US-VT-007"]
+
+
+def test_ebird_weeks_between():
+    assert api.ebird_weeks_between(date(2026, 12, 25), date(2027, 1, 3)) == [48, 1]
+    assert api.ebird_weeks_between(date(2027, 1, 1), date(2027, 12, 31)) == list(range(1, 49))
+    assert api.ebird_week(date(2028, 2, 29)) == 8
+    assert api.ebird_week(date(2027, 3, 22)) == 12
