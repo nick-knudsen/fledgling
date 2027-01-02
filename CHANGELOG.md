@@ -7,6 +7,28 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Added
+- Leave out types of hotspot in Advanced Settings: private, restricted access, stakeouts, general areas, pelagic and
+  historical, as well as unofficial ones. Your browser remembers your choices.
+
+### Fixed
+- Changing an advanced setting after opening a shared link or a saved trip no longer saves that search's other settings
+  as your own.
+
+### Internal
+- `exclude_types` on `/api/optimize` and `/api/search-hotspots` leaves out hotspots with those flags.
+- `hotspots.restricted_access`, `hotspots.private`, `hotspots.stakeout`, `hotspots.general_area` (catch-all hotspots
+  that ask for a more specific one) `hotspots.pelagic` (out at sea) and
+  `hotspots.historical` (kept for old checklists), matched from hotspot names.
+  `pelagic` also covers hotspots whose coordinates are at sea (`coast_distance.py`, with the coastline in the `pipeline`
+  dependency group). `--hotspots-only`
+  adds or updates them in seconds.
+- `notebooks/hotspot_names_eda.py`, a Marimo notebook, and `scripts/hotspot_access_names_eda.py` count how hotspot names
+  say restricted access, private, general area, stakeout or pelagic, in any language, to settle those flags' patterns.
+  With `--sampling`, the script also compares finding pelagic hotspots by name and by eBird's pelagic protocol.
+
 ## 1.5.2 - 2027-01-02
 
 ### Internal

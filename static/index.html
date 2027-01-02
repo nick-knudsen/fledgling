@@ -174,13 +174,38 @@
                     </select>
                     <div class="form-hint">How many hotspots each search shows.</div>
                 </div>
-                <div>
+                <fieldset class="hotspot-types" id="hotspot-types">
+                    <legend>Exclude Hotspot Types</legend>
                     <label class="checkbox-row">
                         <input type="checkbox" id="exclude-synthetic-checkbox" />
-                        Exclude unofficial hotspots
+                        <span>Unofficial <span class="type-hint">clusters of personal locations</span></span>
                     </label>
-                    <div class="form-hint">Leave out spots created by clustering personal locations.</div>
-                </div>
+                    <label class="checkbox-row">
+                        <input type="checkbox" value="private" />
+                        <span>Private <span class="type-hint">homes and private land</span></span>
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" value="restricted_access" />
+                        <span>Restricted access <span class="type-hint">by permission only</span></span>
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" value="stakeout" />
+                        <span>Stakeouts <span class="type-hint">made for one rare bird</span></span>
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" value="general_area" />
+                        <span>General areas <span class="type-hint">a whole park or town</span></span>
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" value="pelagic" />
+                        <span>Pelagic <span class="type-hint">out at sea, by boat</span></span>
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" value="historical" />
+                        <span>Historical <span class="type-hint">for old checklists only</span></span>
+                    </label>
+                    <div class="form-hint">Found mostly from hotspot names, so some are missed.</div>
+                </fieldset>
             </details>
 
             <button class="primary" id="optimize-btn" disabled>Find Hotspots</button>

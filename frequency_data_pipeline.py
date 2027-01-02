@@ -37,6 +37,7 @@ import duckdb as dk
 import numpy as np
 import pandas as pd
 
+import coast_distance
 import regions as regions_stage
 from hotspot_optimizer import window_count_columns
 from rolling_counts import rolling_counts
@@ -217,6 +218,145 @@ ALL_YEARS = 0
 
 
 EXOTIC_CODES = ("N", "P", "X")  # naturalized, provisional, escapee
+
+# Words in hotspot names, compared with accents stripped and ignoring case, from
+# a count of the wording in 353,000 names (scripts/hotspot_access_names_eda.py).
+#
+# Names that say access is restricted ("Smith Farm (restricted access)").
+# Flagged, not dropped. Names that say "private" are PRIVATE_PATTERNS' job; a
+# name can match both. "Roadside access only" isn't here: anyone can bird those
+# from the road.
+RESTRICTED_ACCESS_PATTERNS = (
+    r"\b(restricted|limited|no public|controlled|ltd|authorized|sanctioned)[\s-]+"
+    r"((public|military)[\s-]+)?(acc?ess|entry)\b",
+    r"\baccess[\s-]+(now[\s-]+)?(restrict|limited|by permission|by appointment|only with)",
+    r"[(\[]\s*restricted\s*[)\]]",
+    r"\brestricted[\s-]+area\b",
+    r"\bpermission\b",
+    r"\bby[\s-]+(permit|appointment)\b|\bpermit[\s-]+(only|required|needed|access)\b",
+    r"\b(registration|booking|reservations?)[\s-]+required\b|\brequires[\s-]+booking\b",
+    r"\bguided[\s-]+(tours?|hikes?|walks?)[\s-]+only\b",
+    r"\b(groups|members|guests|campers|employees|staff)[\s-]+only\b",
+    r"[(\[]\s*((now|currently|temporarily|permanently)[\s-]+)?closed\s*[)\]]",
+    r"\bclosed[\s-]+(to[\s-]+(the[\s-]+)?(public|birders)|indefinitely)\b",
+    r"\b(no[\s-]+longer[\s-]+(accessible|open)|no[\s-]+internal[\s-]+access)\b",
+    r"\b(perimeter|military)[\s-]+access[\s-]+only\b|\bby[\s-]+reservation[\s-]+only\b",
+    r"\bno[\s-]+(public[\s-]+)?(access|entry|trespassing)\b",
+    r"\bnot[\s-]+open[\s-]+to[\s-]+(the[\s-]+)?public\b",
+    r"\bresidents[\s-]+only\b",
+    r"\bmilitary[\s-]+zone\b|\bfiring[\s-]+zone\b",
+    # Spanish, Portuguese, Italian, French
+    r"\bacc?ess?o[\s-]+(restrit[oa]|condicionado|controlado|limitado|limitato|ristretto|regolamentato)\b",
+    r"\bres(t)?ringid[oa]\b|\bautorizac(ao|ion)\b",
+    r"\bacces[\s-]+(restreint|limite|interdit)\b",
+    # Polish, Hebrew ("firing zone", "closed"), Korean ("civilian entry control zone")
+    r"\bwstep[\s-]+ograniczony\b",
+    r"שטח אש|[(\[]סגור[)\]]|출입통제",
+)
+# Hotspot names that say the place is private: a note in brackets ("Oak Top
+# (private)", "Gramercy Park (private park)"), "private property" and the like
+# anywhere, or "private" at the end after a dash, comma or colon. "Private"
+# elsewhere is usually part of the name ("Little Private Beach", "Luangwa Lodge
+# and Private Reserve", "Reserva Privada Los Olingos"), so it doesn't count.
+PRIVATE_PATTERNS = (
+    r"[(\[][^()\[\]]*\b(private|privad[oa]s?|privee?)\b[^()\[\]]*[)\]]",
+    r"\bprivate[\s-]+(propert(y|ies)|lands?|road|residence|access|field|ranch(es)?|pond|wetlands?)\b",
+    r"\bpersonal[\s-]+residence\b",
+    r"\b(propiedad|propriedade)[\s-]+privada\b",
+    r"\bpropriete[\s-]+privee\b",
+    r"\bacc?ess?o[\s-]+privado\b",
+    r"[-,:]\s*private\s*$",
+)
+# eBird's stakeout hotspots, made for one rare bird: "stakeout Snowy Owl, ...".
+STAKEOUT_PATTERNS = (r"\bstake[\s-]?out\b",)
+# eBird's catch-all hotspots for a whole park or town, which ask birders to use
+# a more specific one: "Mount Mansfield--general area (please use more specific
+# hotspots)".
+GENERAL_AREA_PATTERNS = (
+    r"\bgeneral[\s-]+(area|location|vicinity)\b",
+    # A note or ending that is just "general", or starts with it
+    r"[(\[/]\s*general\s*[)\],;:-]|(--|\s[-–])\s*general\s*([^\sa-z]|$)",
+    r"([^e\s]\s+|/)general[\s-]+hotspot\b",  # not "use general hotspot for other areas"
+    r"\bmore[\s-]+(specific|precise)\b",
+    r"\b(use|using)[\s-]+(specific|precise)\b|\bwithout[\s-]+precise\b|\bunspecified[\s-]+location\b|\bwhole[\s-]+area\b",
+    # Spanish, Portuguese, Italian, French, Polish. "Area general" needs something
+    # other than a word after it, so "Area General Hospital" isn't one.
+    r"\barea[\s-]+general\s*([^a-z\s]|$)",
+    r"\barea[\s-]+(geral|generale|xeral)\b|\blocalidad[\s-]+general\b",
+    r"\b(secteur|domaine|zone)[\s-]+generale?\b",
+    r"\bobszar[\s-]+ogolny\b",
+    r"\b(mais|mas|plus)[\s-]+(precis|especif|specifi)",
+    r"\b((sub)?localidades|hotspots?|sitios)[\s-]+especifi",
+    r"\blocali(dade|zacao)[\s-]+precisa\b",
+    # German, Turkish, Hebrew, Arabic, Chinese ("please record by section")
+    r"\bgesamt\b|\ballgemeinen?[\s-]+bereich\b",
+    r"\bgenel[\s-]+(alan|area)\b|\bgenel\s*$",
+    r"כללי|فضاء عام",
+    r"全區|分(段|點|区|區|不同地點)[記记][錄录]",
+)
+# Hotspots out at sea, birded from a boat: "Monterey Bay pelagic (MTY Co., 2+ mi
+# offshore)", "Westport pelagic--Offshore waters". "Offshore" counts only as a
+# place of its own or after a distance, since offshore rocks are land and "beach
+# and offshore" is birded from shore. "Pelagi" alone would match the Isole
+# Pelagie. Names that just give the place ("Veatch Canyon") are left to
+# flag_offshore.
+PELAGIC_PATTERNS = (
+    r"\bpela[gj]i(c|k|que|sch|sk)",
+    r"\b(mi|miles?|nmi|km)\.?[\s-]+off[\s-]?shore\b",
+    r"(^|--|[(\[,])\s*off[\s-]?shore\s*($|--|[)\],])",
+    r"\boff[\s-]?shore[\s-]+(waters?|species|continental)\b",
+    r"\b(nmi|nautical[\s-]+miles?)\b",
+    r"\bseamounts?\b",
+    r"(^|[(\[]|[^t\s][\s-]+)at[\s-]+sea\s*([)\]]|$)|[(\[]en mer[)\]]",
+    r"\b(au[\s-]+large|ao[\s-]+largo|mar[\s-]+adentro)\b",
+)
+
+# Hotspots kept only for old checklists, which birders shouldn't use now: "Al Rams
+# Rubbish Tip (historical)", "Brumadinho--Apenas Listas Históricas", "(do not
+# use)". A historic place ("Fort Mose Historic SP") isn't one, nor is "do not use
+# for whole refuge".
+HISTORICAL_PATTERNS = (
+    r"([(\[,*]|\bor )\s*\"*historic(al|o|a)?\"*\s*"
+    r"([^\sa-z]|$|(to|until|before|from|only|no longer)\b)",
+    r"\bhistoric(al)?\"*[\s-]+(only|data|use|protocol|location|hotspots?|lists?|checklists?|"
+    r"records?|reports?|submissions?|entries|sightings)\b",
+    r"\b(listas?|datos|dados|registros|solo|apenas)[\s-]+historic[oa]s?\b",
+    r"\bdo not use\s*([^\sa-z]|$|(now|after|this|for current)\b)",
+    r"\bne pas utiliser\b",
+    r"\bno (usar|utilizar)\s*([^\sa-z]|$|para datos actuales)",
+    r"\bno longer (exists?|extant|in use)\b|\bretired hotspot\b",
+    r"[(\[][^()\[\]]*\b(retired|discontinued|inactive|defunct|deprecated|depracted)\s*[,;)\]-]",
+    r"היסטורי|歷史[記紀资資]",
+)
+
+# A hotspot at sea by its coordinates is pelagic too, whatever its name. The
+# coastline lacks some small islands and newly reclaimed land, which then look
+# like sea, so it takes this far from the coast and a word for water or a boat in
+# the name, or the longer distance and no word for land.
+PELAGIC_KM = 3
+PELAGIC_KM_UNNAMED = 10
+SEA_WORDS = (
+    r"\b(ferry|ferries|ferge|fergen|farjan|feribotu?|praam|fahre|veer(dienst|boot|pont)|"
+    r"travers(ee|ier|ata)|travessia|traghetto|transbordador|cross(ing)?|cruce|cruise|boat|"
+    r"barco|bateau|banks?|banco|canyon|cantiles|shelf|plataforma|waters?|eaux|aguas|sea|"
+    r"ocean|oceano|strait|estrecho|stretto|channel|canal|gulf|golfo|golfe|bight|"
+    r"off-?shore?|off|open|deep|nearshore|mar|mer|knoll|seamount|trench|trough|basin|"
+    r"ledge|acik(lari)?|denizi?)\b|フェリー|航路|海域|海峡|の沖|여객선|해상|항로|앞바다|航线",
+)
+LAND_WORDS = (
+    r"\b(islands?|isles?|islets?|islas?|islotes?|iles?|ilots?|ilhas?|isola|pulau|ko|"
+    r"cayes?|cays?|keys?|atoll|rocks?|rocas?|lighthouse|light|coast|beach|wetlands?|dam|"
+    r"dike|dijk|nwr|nature reserve|reserve|park|harbou?r|port|airport|kyst)\b|湿地|公园|岛$|"
+    r"остров",
+)
+
+
+def name_matches_sql(column: str, patterns: tuple[str, ...]) -> str:
+    """SQL that is true when `column`, without accents, matches any of the regex
+    patterns, in any case."""
+    joined = "|".join(f"({p})" for p in patterns).replace("'", "''")
+    return f"COALESCE(REGEXP_MATCHES(strip_accents({column}), '{joined}', 'i'), false)"
+
 
 # Checklist protocols kept (Nick, Dec 30): the standard Traveling and
 # Stationary counts, plus pelagic and nocturnal flight call counts, as eBird's
@@ -474,6 +614,59 @@ def build_region_names(con, observations: str = "SELECT * FROM observations") ->
     """)
 
 
+def apply_hotspot_flags(con) -> None:
+    """(Re)compute the hotspots table's flags: restricted_access, private,
+    stakeout, general_area, pelagic and historical, all from names, and pelagic from
+    coordinates too. The hotspot stage of the
+    pipeline: it reads only the small hotspots table, so new patterns apply in
+    seconds with `ebird_pipeline.py --hotspots-only`, without reprocessing
+    observations."""
+    columns = {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'hotspots'"
+    ).fetchall()}
+    for column in ("restricted_access", "private", "stakeout", "general_area", "pelagic",
+                   "historical"):
+        if column not in columns:
+            con.execute(f"ALTER TABLE hotspots ADD COLUMN {column} BOOLEAN")
+    con.execute(f"""
+        UPDATE hotspots SET
+            restricted_access = {name_matches_sql("locality", RESTRICTED_ACCESS_PATTERNS)},
+            private = {name_matches_sql("locality", PRIVATE_PATTERNS)},
+            stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)},
+            general_area = {name_matches_sql("locality", GENERAL_AREA_PATTERNS)},
+            pelagic = {name_matches_sql("locality", PELAGIC_PATTERNS)},
+            historical = {name_matches_sql("locality", HISTORICAL_PATTERNS)}
+    """)
+    flag_offshore(con)
+
+
+def offshore_sql(km: str = "km", name: str = "locality") -> str:
+    """SQL that is true for a hotspot at sea, from its distance to the coast and
+    its name (see PELAGIC_KM)."""
+    return (f"({km} >= {PELAGIC_KM} AND {name_matches_sql(name, SEA_WORDS)} "
+            f"OR {km} >= {PELAGIC_KM_UNNAMED} AND NOT {name_matches_sql(name, LAND_WORDS)})")
+
+
+def flag_offshore(con) -> None:
+    """Also flag as pelagic the hotspots whose coordinates are at sea. Without the
+    coastline (in the `pipeline` group), pelagic goes by name only."""
+    edges = coast_distance.load_edges()
+    if edges is None:
+        log.warning("  No coastline installed (uv sync --group pipeline), so pelagic hotspots "
+                    "are found by name only")
+        return
+    spots = con.execute("SELECT DISTINCT latitude, longitude FROM hotspots "
+                        "WHERE latitude IS NOT NULL AND longitude IS NOT NULL").fetchdf()
+    spots["km"] = coast_distance.km_offshore(spots["longitude"], spots["latitude"], edges)
+    con.register("_coast", spots[spots["km"] >= PELAGIC_KM])
+    con.execute(f"""
+        UPDATE hotspots SET pelagic = true FROM _coast c
+        WHERE hotspots.latitude = c.latitude AND hotspots.longitude = c.longitude
+            AND {offshore_sql("c.km", "hotspots.locality")}
+    """)
+    con.unregister("_coast")
+
+
 def assign_missing_counties(con, neighbours: int = 5, max_km: float = 50.0) -> dict[str, int]:
     """Fill in the county of hotspots eBird leaves without one (mostly large
     hotspots that straddle counties) from the nearest hotspots in the same
@@ -654,6 +847,7 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         FROM (SELECT DISTINCT common_name FROM staged_counts);
         """)
 
+        apply_hotspot_flags(con)
         assign_missing_counties(con)
 
         log.info("  Writing sorted detection_counts (this may take a while)...")

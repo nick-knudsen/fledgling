@@ -485,6 +485,141 @@ def test_exotic_filter_is_a_setting(pipeline_env):
 
 
 
+def test_hotspot_name_flags():
+    con = duckdb.connect()
+
+    def flags(name):
+        return con.execute(
+            f"SELECT {fdp.name_matches_sql('x', fdp.RESTRICTED_ACCESS_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.PRIVATE_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.STAKEOUT_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.GENERAL_AREA_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.PELAGIC_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.HISTORICAL_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
+            [name]).fetchone()
+
+    restricted, private, stakeout, general, pelagic, historical = (
+        tuple(i == n for i in range(6)) for n in range(6))
+    both = (True, True, False, False, False, False)
+    old_general = (False, False, False, True, False, True)
+    neither = (False,) * 6
+    for name, expected in [
+        ("Smith Farm (restricted access)", restricted),
+        ("Marsh--LIMITED ACCESS", restricted),
+        ("Howden Farm (owner permission required)", restricted),
+        ("Sebago Beach Recreation Area (No Public Access)", restricted),
+        ("Oak Top (private)", private),
+        ("Gramercy Park (private park)", private),
+        ("EECO Farm [Private], East Hampton", private),
+        ("Lake Tibet (private property)", private),
+        ("Gravel pit, private land off Route 7", private),
+        ("New Berlin Wetland Trust - Private", private),
+        ("Pond (private property, by permission only)", both),
+        ("Migratory Haven (Private/Restricted Access)", both),
+        ("Earl Reservoir Park (Private: Residents Only)", both),
+        ("Lanner Gorge (ltd access)", restricted),
+        ("Fort Liberty South (Restricted Military Access)", restricted),
+        ("USA RV Park (ask permission)", restricted),
+        ("Dorman's Pool (RSPB members only)", restricted),
+        ("Shady Lakes (currently closed)", restricted),
+        ("Rochester WTP (CLOSED ON WEEKENDS)", neither),
+        ("Oak Marsh (currently closed to birders)", restricted),
+        ("Mill Pond (no longer accessible)", restricted),
+        ("Mt Sequoyah bird feeders (feeders only, use general hotspot for other areas)", neither),
+        ("Děčín (celkový/general hotspot)", general),
+        ("Torre ZF-2 (acesso apenas com autorização)", restricted),
+        ("Lago Preola (accesso regolamentato)", restricted),
+        ("Stawy Bachury [wstęp ograniczony]", restricted),
+        ("철원--민간인출입통제구역(Cheorwon--CCZ)", restricted),
+        ("המישר - מערב (שטח אש)", restricted),
+        ("CR 711--Private Wetlands", private),
+        ("Porirua Harbour--General", general),
+        ("Denman WMA (general, use specific if applicable)", general),
+        ("Arthur--Attorney General Building", neither),
+        ("Plaza General Flores", neither),
+        ("Prado--listas históricas (considere usar uma localidade precisa)", old_general),
+        ("Terkos Gölü Genel Alan", general),
+        ("PN Khnifiss--domaine général", general),
+        ("Ness Ziona נס ציונה - כללי", general),
+        ("台北--坪林全區(Taipei--Pinglin)", general),
+        ("Carnon (en mer)", pelagic),
+        ("Al Rams Rubbish Tip (historical)", historical),
+        ("Barn Elms Reservoir (Historical to 1999 - DO NOT USE)", historical),
+        ("Brumadinho--Apenas Listas Históricas", historical),
+        ("Burgos--Ciudad y TM (Sólo históricas)", historical),
+        ("PN Cueva del Guácharo (NO USAR)", historical),
+        ("Hambacher Forst (no longer exists)", historical),
+        ("Areas L and M (retired, will be merged)", historical),
+        ("Armon Hanatziv (Historical ארמון הנציב (היסטורי", historical),
+        ("Fort Mose Historic SP", neither),
+        ("Cuenca ciudad--Casco histórico", neither),
+        ("Crosswicks Creek Park (including Historic Walnford)", neither),
+        ("Bitter Lake NWR--Visitor Center (do not use for whole refuge)", neither),
+        ("Canal Isabela (Reminder: do not use hotspots with eBird pelagic protocol)", pelagic),
+        ("stakeout Snowy Owl, Burlington", stakeout),
+        ("Mount Mansfield--general area", general),
+        ("Hinesburg (please use more specific hotspots)", general),
+        ("Nauset Heights--general area (private)", (False, True, False, True, False, False)),
+        ("Monterey Bay pelagic (MTY Co., 2+ mi offshore)", pelagic),
+        ("Westport pelagic--Offshore waters", pelagic),
+        ("Offshore--Eden", pelagic),
+        ("Ocean waters (3-10 nautical miles out)", pelagic),
+        ("Davidson Seamount", pelagic),
+        ("Atlantic Ocean (at sea)", pelagic),
+        ("Offshore Rocks Overlook", neither),
+        ("Lookout at Sea Ranch", neither),
+        ("Nogales WTP (restricted)", restricted),
+        ("Lomeda (Acceso restringido)", restricted),
+        ("RPPN Curucaca (acesso restrito)", restricted),
+        ("Ile Haute (accès restreint)", restricted),
+        ("Yakoo Lodge (propiedad privada)", private),
+        ("Laguna Grande (privado)", private),
+        ("Pointe Fraser (privé, accès restreint)", both),
+        ("Jaén--Área general", general),
+        ("Ivinhema--área geral (use uma localidade mais precisa)", general),
+        ("RN Kenauk (utilisez un site plus précis)", general),
+        ("Ładza (obszar ogólny)", general),
+        ("Apia (general)", general),
+        ("PN Conguillío [usar localidades específicas]", general),
+        ("Valparaíso--Pelágico", pelagic),
+        ("Banco Condor (saídas pelágicas)", pelagic),
+        ("Bermeo--Pelagikoa", pelagic),
+        ("Sortie pélagique Mor Braz", pelagic),
+        ("Moffen generell pelagiske--3 km til havs", pelagic),
+        ("Tarifa--Offshore", pelagic),
+        ("Cabo de Hornos--Mar (Cape Horn at sea)", pelagic),
+        ("Lake Lea (roadside access only)", neither),
+        ("Reserva Privada Los Olingos", neither),
+        ("Pumba Private Game Reserve", neither),
+        ("Smithtown Area General Hospital", neither),
+        ("Isole Pelagie--Lampedusa", neither),
+        ("Rodeo Lagoon (including beach and offshore)", neither),
+        ("Booterstown Marsh (do not include birds on the strand/offshore)", neither),
+        ("Peel Castle rocks (rocks north & out at sea)", neither),
+        ("Veatch Canyon", neither),  # at sea, but the name doesn't say so
+        ("Little Private Beach, Marblehead", neither),
+        ("Luangwa Lodge and Private Reserve", neither),
+        ("Privateer Park (north lot)", neither),
+        ("General Stark Area Park", neither),
+        ("Public Access Point", neither),
+        ("Limited Brook Park", neither),
+        (None, neither),
+    ]:
+        assert flags(name) == expected, name
+
+
+def test_apply_hotspot_flags_adds_columns_to_an_existing_database():
+    con = duckdb.connect()
+    con.execute("CREATE TABLE hotspots AS SELECT * FROM (VALUES "
+                "('Oak Top (private)'), ('Bergen Swamp (restricted access)')) t(locality)")
+    fdp.apply_hotspot_flags(con)
+    fdp.apply_hotspot_flags(con)  # safe to rerun
+    assert con.execute("SELECT restricted_access, private, stakeout, general_area, pelagic, "
+                       "historical "
+                       "FROM hotspots ORDER BY locality").fetchall() == [
+        (True, *[False] * 5), (False, True, *[False] * 4)]
+
+
 @pytest.mark.parametrize("rule", ["keep", "discard"])
 def test_synthetic_hotspots_join_the_hotspot_tables(pipeline_env, rule):
     paths, world, rows = pipeline_env

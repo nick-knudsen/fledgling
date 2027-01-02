@@ -34,6 +34,7 @@ graph-build = [
     "scipy>=1.18,<1.19",
 ]
 pipeline = [
+    "basemap-data-hires>=2,<3",
     "isal>=1.9,<2",
     "scikit-learn>=1.6,<2",
 ]
@@ -70,5 +71,5 @@ check_untyped_defs = true
 # Third-party libs here don't ship types (or we haven't checked yet) — revisit
 # per-package as stubs become available instead of blanket-ignoring forever.
 [[tool.mypy.overrides]]
-module = ["duckdb.*", "scipy.*", "sklearn.*"]
+module = ["duckdb.*", "marimo.*", "scipy.*", "sklearn.*"]
 ignore_missing_imports = true

@@ -7,10 +7,19 @@ import duckdb
 import numpy as np
 import pytest
 
+import coast_distance
+
 # api.py reads this at import time (module-level `os.environ["EBIRD_API_KEY"]`),
 # so it must be set before anything imports api - setdefault so a real key in
 # the environment (if any) isn't clobbered.
 os.environ.setdefault("EBIRD_API_KEY", "test-key")
+
+
+@pytest.fixture(autouse=True)
+def no_coastline(monkeypatch):
+    """The real coastline takes seconds to load, so only the tests of it do."""
+    monkeypatch.setattr(coast_distance, "load_edges", lambda: None)
+
 
 # Hotspots span two states (VT, NH) and one country (US), with distinct
 # checklist totals so ORDER BY total_checklists DESC is deterministic.

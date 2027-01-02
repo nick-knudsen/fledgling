@@ -1,8 +1,9 @@
 import logging
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from statistics import NormalDist
-from typing import Final
+from typing import Final, Literal
 
 import duckdb
 import numpy as np
@@ -118,6 +119,23 @@ def window_count_columns(recent_years: int | None) -> tuple[str, str]:
     return f"k_{int(recent_years)}y", f"n_{int(recent_years)}y"
 
 
+# Kinds of hotspot a search can leave out. Each is a column of `hotspots`, set by
+# the pipeline (see docs/pipeline-stages.md).
+HotspotType = Literal["private", "restricted_access", "stakeout", "general_area", "pelagic",
+                      "historical"]
+
+
+def hotspot_type_filter(con: duckdb.DuckDBPyConnection, exclude_synthetic: bool,
+                        exclude_types: Iterable[str], table: str = "hotspots") -> str:
+    """SQL starting with AND that leaves out hotspots of these types. `table` is the
+    name or alias of hotspots in the query. Types the database has no column for,
+    because it was built before they existed, change nothing."""
+    wanted = [*(["synthetic"] if exclude_synthetic else []), *exclude_types]
+    columns = table_columns(con, "hotspots") if wanted else set()
+    return "".join(f" AND NOT COALESCE({table}.{c}, false)"
+                   for c in dict.fromkeys(wanted) if c in columns)
+
+
 def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
     """Column names of `table`, so queries work on databases built before a
     column was added (the app deploys before the new database is swapped in)."""
@@ -175,13 +193,14 @@ def load_candidates(
     max_hotspots: int = MAX_HOTSPOTS,
     recent_years: int | None = None,
     exclude_synthetic: bool = False,
+    exclude_types: Sequence[HotspotType] = (),
     major_region_members: list[str] | None = None,
 ) -> Candidates:
     """Load and prepare the probability matrix from the database.
 
     recent_years (5 or 10) uses only the last that many years of data; None
-    uses all years. exclude_synthetic leaves out synthetic hotspots; on a
-    database built before they existed it changes nothing. major_region_members
+    uses all years. exclude_synthetic and exclude_types leave out hotspots, as
+    in hotspot_type_filter. major_region_members
     (from major_regions) applies when no other area is given.
 
     Registers life_list_names as a temporary view to avoid storing user data.
@@ -236,8 +255,7 @@ def load_candidates(
 
     synthetic_col = ("h.synthetic" if "synthetic" in table_columns(con, "hotspots")
                      else "false")
-    if exclude_synthetic:
-        geo_filter += f" AND NOT COALESCE({synthetic_col}, false)"
+    geo_filter += hotspot_type_filter(con, exclude_synthetic, exclude_types, "h")
 
     # Species are stored as integer ids (see taxa table); filters translate
     # names to ids up front so the big scan never touches strings.
@@ -420,6 +438,7 @@ def optimize_hotspots(
     confidence: int = DEFAULT_CONFIDENCE,
     recent_years: int | None = None,
     exclude_synthetic: bool = False,
+    exclude_types: Sequence[HotspotType] = (),
     major_region: dict | None = None,
 ) -> OptimizationResult:
     """Main entry point for the hotspot optimizer.
@@ -459,7 +478,7 @@ def optimize_hotspots(
                 locality_ids=locality_ids, target_species=target_species,
                 exclude_locality_ids=exclude_locality_ids, confidence=confidence,
                 max_hotspots=max_hotspots, recent_years=recent_years,
-                exclude_synthetic=exclude_synthetic,
+                exclude_synthetic=exclude_synthetic, exclude_types=exclude_types,
                 major_region_members=major_region["members"] if major_region else None,
             )
             if cands.prob_matrix.size == 0:

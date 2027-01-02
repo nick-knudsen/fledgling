@@ -9,9 +9,9 @@ observation pass are cheap to rerun on their own.
 | 2. Synthetic hotspots | the split, personal locations only | `data/synthetic/` | delete `data/synthetic/` and the staging DB |
 | 3. Observations | each country (or state, or batch of counties) of the split | `data/combined_staging.duckdb`, counts in `data/combined_staging_counts/` | (the long pass) |
 | 4. Finalize | staging | `data/combined_new.duckdb` | `--finalize-only` |
-| 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | inferred counties, `regions`, `major_regions`, `major_region_members` | `--hotspots-only [DB]`, seconds |
+| 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | hotspot flags, inferred counties, `regions`, `major_regions`, `major_region_members` | `--hotspots-only [DB]`, seconds |
 
-Stage 5 runs inside finalize too. It reads no observations, so county fixes or major regions
+Stage 5 runs inside finalize too. It reads no observations, so new flag patterns, county fixes or major regions
 apply with `--hotspots-only` without touching observations. It writes to the database it's given, so run it
 on `combined_new.duckdb` before the swap, or stop the app first if you point it at the live one.
 
@@ -194,6 +194,55 @@ close (far offshore, say) keeps no county. This uses data already in the pipelin
 same everywhere. County polygons would be exact at borders, but no permissively licensed
 worldwide set uses eBird's county codes: US counties match by FIPS code (Census TIGER/Line,
 public domain), and elsewhere they'd have to be matched by name.
+
+## Hotspot flags
+
+`restricted_access`, `private`, `stakeout`, `general_area`, `pelagic` and `historical` are matched against hotspot names, ignoring case
+and accents, and `pelagic` uses coordinates too. The patterns are in `frequency_data_pipeline.py`:
+
+| flag | matches names with |
+|---|---|
+| `restricted_access` | "restricted access", "limited access", "(restricted)", "by permission", "permit required", "closed to the public", "no trespassing", "members only", "by appointment", "registration required", "(closed)", "military zone", "acceso restringido", "acesso condicionado", "accès restreint", "wstęp ograniczony" |
+| `private` | "private", "privado" or "privé" in a bracketed note, such as "(private park)"; "private property", "private land", "private road", "private residence", "private access" or "propiedad privada" anywhere; "- private" at the end |
+| `stakeout` | "stakeout" or "stake-out" |
+| `general_area` | "general area", "general location", "(general)", "please use more specific hotspots", "área general", "área geral", "obszar ogólny", "localidade mais precisa", "genel alan", "全區" (whole area) |
+| `pelagic` | "pelagic" in many languages; "offshore" as a place ("Tarifa--Offshore", "offshore waters") or after a distance ("2+ mi offshore"); "nmi" or "nautical miles"; "seamount"; "(at sea)"; "au large", "ao largo", "mar adentro" |
+| `historical` | "(historical)", "historical data only", "listas históricas", "do not use", "no usar", "no longer exists", "(retired)"; not "Historic Park" or "do not use for whole refuge" |
+
+A name can have several: "(Private/Restricted Access)" is both private and restricted. "Private" as part of a name, such
+as "Little Private Beach" or "Pumba Private Game Reserve", isn't flagged, nor is "roadside access only". Searches
+leave these out when asked to (`exclude_types` in `/api/optimize`, and the boxes in Advanced Settings).
+
+Hotspots at sea are `pelagic` too, such as "Veatch Canyon". `coast_distance.py` measures how far each hotspot is from
+land with GSHHG's full-resolution coastline, in about 10 seconds for the world. A hotspot counts from 3 km out if its
+name has a word for water or a boat ("ferry", "bank", "channel"), and from 10 km out if it has no word for land. The
+words are needed because the coastline lacks some small islands (Monhegan) and land reclaimed since (China's coast).
+Ferry routes count. The Great Lakes are on land here. The coastline comes with the `pipeline` dependency group; without
+it, `pelagic` goes by name only and a warning says so.
+
+The pelagic protocol finds few pelagic hotspots. In relFeb-2026, 375 of the 468 hotspots named pelagic (with 5 or more
+checklists) had it on under 10% of them, and some names ask people not to use it at hotspots. Hotspots with it on half or
+more of their checklists would add 14 to the 525 found by name.
+
+The patterns come from counting the wording in the world's hotspot names. To count it again after a new build:
+
+```bash
+uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out data/eda/hotspot-names
+```
+
+With `uv run --group pipeline`, it also compares finding pelagic hotspots by name and by distance from land. It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases around words for each
+flag from lists in many languages and scripts, and what the current patterns already catch. `unflagged_by_country.csv` has the
+tags each country uses more than once that no flag covers: read it after a new build to find wording used in one country. It also takes an EBD file.
+
+With `--sampling` and eBird's sampling event file, it also counts each hotspot's pelagic-protocol checklists and compares
+finding pelagic hotspots by name, by protocol, by either and by both, at several cuts, with the hotspots each one adds:
+
+```bash
+uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out data/eda/hotspot-names \
+    --sampling data/ebd_sampling_relFeb-2026.txt
+```
+
+It reads that file once and keeps the counts in `--out`, so a later run is quick.
 
 ## Test runs on one state
 
