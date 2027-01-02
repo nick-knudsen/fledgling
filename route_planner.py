@@ -32,7 +32,8 @@ How stops are picked:
    so the hotspots with the most expected targets among those costing over
    B/3 are also tried as seeds, alone and in pairs, with the rest filled
    greedily.
-3. The plan with the most expected targets wins.
+3. The plan with the most expected targets is then improved: leave a stop out
+   or swap it for another, hand the time out again, and keep what finds more.
 
 ``max_stops`` caps the number of stops as a backup. Stops the user pinned are
 kept, at the stay they set if they set one; stops they removed are left out.
@@ -78,14 +79,19 @@ MAX_PAIR_HOTSPOTS = 20
 # Candidates kept, by expected targets per minute (and a third as many by
 # expected targets alone).
 MAX_CANDIDATES = 300
-# Over more dates than this, candidates are first picked from this many of them,
-# twice as many as are kept, and only those get looked up for every date.
-# Chances change little from one day to the next.
-RANKING_DAYS = 6
+# Over more dates than MANY_DAYS, candidates are first picked from RANKING_DAYS
+# of them, twice as many as are kept, and only those get looked up for every
+# date. Chances change little from one day to the next.
+MANY_DAYS = 14
+RANKING_DAYS = 10
 # How many of the expensive hotspots (over a third of the budget) are tried as
 # seeds alone, and how many of those in pairs.
 MAX_BIG_SEEDS = 20
 MAX_BIG_PAIR_SEEDS = 8
+# After that, stops are swapped for these many others at a time, in this many
+# rounds at most.
+SWAPS_TRIED = 3
+MAX_IMPROVE_ROUNDS = 5
 # Alternatives returned for swapping in.
 NUM_ALTERNATIVES = 20
 
@@ -382,7 +388,46 @@ class StopFitter:
             e = _expected(self.miss(plan))
             if e > best_exp + 1e-9:
                 best, best_exp = plan, e
+        return self.improve(best, available, pairs, {r for r, _ in pinned})
+
+    def improve(self, plan: _Plan, available: np.ndarray, pairs: list[tuple[int, int]],
+                pinned: set[int]) -> _Plan:
+        """Swap stops and hand their stays out again while that finds more."""
+        best, best_exp = plan, _expected(self.miss(plan))
+        for _ in range(MAX_IMPROVE_ROUNDS):
+            tries = []
+            for r in [None, *(r for r in best.stops if r not in pinned)]:
+                kept = [x for x in best.stops if x != r]
+                short = _Plan(kept, {x: best.stay[x] if x in best.fixed else STAY_CHUNK_MINUTES
+                                     for x in kept}, set(best.fixed))
+                same = _Plan(kept, {x: best.stay[x] for x in kept}, set(best.fixed))
+                tries.append(short)
+                if r is None:
+                    continue
+                tries += [same, *self._with_one_more(same, available, r),
+                          *self._with_one_more(short, available, r)]
+            found = [self.fill(p, available, pairs) for p in tries]
+            expected = [_expected(self.miss(p)) for p in found]
+            i = int(np.argmax(expected))
+            if expected[i] <= best_exp + 1e-9:
+                break
+            best, best_exp = found[i], expected[i]
         return best
+
+    def _with_one_more(self, plan: _Plan, available: np.ndarray, without: int) -> list[_Plan]:
+        """``plan`` plus each of the few hotspots that add the most in the time left."""
+        m = self.miss(plan)
+        cost = (self.insertion_costs(plan.stops) + STOP_OVERHEAD_SECONDS)[None, :] \
+            + self.levels[:, None] * 60.0
+        free = available.copy()
+        free[[*plan.stops, without]] = False
+        gains = np.where(free[None, :] & (cost <= self.budget - self.used(plan)),
+                         m.sum() - self.miss_at @ m, 0.0)
+        level = np.argmax(gains, 0)
+        gain = gains[level, np.arange(len(level))]
+        return [_Plan(self.insert(plan.stops, [int(h)]),
+                      {**plan.stay, int(h): STAY_CHUNK_MINUTES}, set(plan.fixed))
+                for h in np.argsort(-gain, kind="stable")[:SWAPS_TRIED] if gain[h] > 0]
 
 
 def _species(probs: np.ndarray, species_list: list[str]) -> list[SpeciesProb]:
@@ -464,7 +509,7 @@ def plan_route(
             pick=_pick_candidates(candidate_ids, detour, set(pinned), times))
 
     wanted, num_candidates = candidate_ids, 0
-    if len(days_of_year) > RANKING_DAYS and len(candidates) > 2 * MAX_CANDIDATES:
+    if len(days_of_year) > MANY_DAYS and len(candidates) > 2 * MAX_CANDIDATES:
         some = np.linspace(0, len(days_of_year) - 1, RANKING_DAYS).round().astype(int)
         first = load([days_of_year[i] for i in some], wanted, times=2)
         if first.num_qualifying:

@@ -328,7 +328,8 @@ def load_candidates(
     # hotspot_idx range and the scan skips most row groups.
     #
     # Only numbers come back here: names repeated on every row are slow to
-    # turn into Python strings, so they're looked up once each below.
+    # turn into Python strings, so they're looked up once each below. hotspot_idx
+    # is compared in its own type: as BIGINT, every row read would be converted.
     query = f"""
     SELECT
         r.hotspot_idx,
@@ -338,7 +339,7 @@ def load_candidates(
     WHERE r.day_of_year IN ({day_list})
       {window_filter}
       AND {species_filter}
-      AND r.hotspot_idx BETWEEN ? AND ?
+      AND r.hotspot_idx BETWEEN ?::UINTEGER AND ?::UINTEGER
       AND r.hotspot_idx IN (SELECT hotspot_idx FROM region_part_view)
     GROUP BY r.hotspot_idx, r.species_idx
     HAVING MAX(GREATEST({detection_prob}, 0)) > 0
@@ -348,7 +349,7 @@ def load_candidates(
         lambda idx, gains: pick(region_ids[np.searchsorted(region, idx)], gains)))
     for start in range(0, len(region), part_size):
         part = region[start:start + part_size]
-        con.register("region_part_view", pd.DataFrame({"hotspot_idx": part}))
+        con.register("region_part_view", pd.DataFrame({"hotspot_idx": part.astype(np.uint32)}))
         got: dict[str, Any] = con.execute(
             query, [*params, int(part[0]), int(part[-1])]).fetchnumpy()
         con.unregister("region_part_view")

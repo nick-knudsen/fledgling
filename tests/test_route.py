@@ -391,8 +391,9 @@ def test_a_stop_near_another_costs_only_the_hop_between_them():
 
 def test_nearby_pair_is_tried_as_one_step(monkeypatch):
     # A stop on the route beats either of two nearby hotspots off the route,
-    # but the two together beat it.
+    # but the two together beat it. The other ways of finding them are off.
     monkeypatch.setattr(route_planner, "MAX_BIG_SEEDS", 0)
+    monkeypatch.setattr(route_planner, "MAX_IMPROVE_ROUNDS", 0)
     p = np.zeros((3, 14))
     p[0, :6] = 0.25
     p[1, 4:9] = 0.6
@@ -679,3 +680,18 @@ def test_many_dates_are_ranked_on_a_few_first(monkeypatch, sample_con, start, lo
                       {i: _cand(1000.0 * i, 60.0) for i in (1, 2, 3)}, DIRECT, 3 * 3600.0, 3)
     assert plan.stops and plan.num_candidate_hotspots == 3
     assert asked == lookups
+
+
+def test_a_stop_is_swapped_when_another_finds_more(monkeypatch):
+    # Stops 1 and 2 have the same birds and no detour, so each looks good value
+    # at first, but 0 finds much more beside either of them.
+    p = np.array([[0.3, 0.9, 0.3, 0.0], [0.0, 0.0, 0.9, 0.3], [0.0, 0.0, 0.9, 0.3]])
+    args = (p, [20, 20, 40], [60, 40, 20], 60)
+    fitter = _fitter(*args, budget_min=120, max_stops=2)
+    better = fitter.fit([])
+    kept = fitter.fit([(1, 30), (2, 20)])
+    assert 0 in better.stops and len(better.stops) == 2
+    assert kept.stops == [1, 2] and kept.stay == {1: 30, 2: 20}  # the user's stops stay
+    monkeypatch.setattr(route_planner, "MAX_IMPROVE_ROUNDS", 0)
+    greedy = fitter.fit([])
+    assert _expected(fitter, better) > 1.2 * _expected(fitter, greedy)
