@@ -19,6 +19,13 @@ Entries from before 1.0.0 are grouped by date only.
   say restricted access, private, general area, stakeout or pelagic, in any language, to settle those flags' patterns.
   With `--sampling`, the script also compares finding pelagic hotspots by name and by eBird's pelagic protocol.
 
+## 1.5.2 - 2027-01-02
+
+### Internal
+- Searches are logged for 90 days in the `search-log` Docker volume (`search_log.py`): every parameter except the life
+  list, plus time taken and result count. Starting points are rounded to about 10 km, and IP addresses aren't logged.
+- With `DIGEST_TO` and `RESEND_API_KEY` set, the server emails a digest of the previous day's searches every morning.
+
 ## 1.5.1 - 2027-01-02
 
 ### Added
