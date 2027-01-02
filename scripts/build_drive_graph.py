@@ -83,6 +83,9 @@ MAX_HOTSPOT_SNAP_M = 20_000.0
 SNAP_CELL_DEG = 0.05
 EARTH_RADIUS_M = 6_371_000.0
 BATCH_WAYS = 200_000
+# A posted limit above this (100 mph is 161) is a typo in the map, and the
+# road gets its class's default speed. Texas had a few links near 3,000 km/h.
+MAX_POSTED_KMH = 165.0
 
 
 def parse_maxspeed(v: str | None) -> float | None:
@@ -173,7 +176,7 @@ def _model_tables(model: dict, countries: list[str] | None = None
 
 def _speed(cls: int, maxspeed: float, cap: float, tables, group: int = 0) -> float:
     default, factor = tables[0], tables[1]
-    v = maxspeed * factor[group, cls] if maxspeed > 0 else default[group, cls]
+    v = maxspeed * factor[group, cls] if 0 < maxspeed <= MAX_POSTED_KMH else default[group, cls]
     if cls == CLASS_ID["service_slow"]:
         v *= 0.5
     if cap > 0:
@@ -183,7 +186,8 @@ def _speed(cls: int, maxspeed: float, cap: float, tables, group: int = 0) -> flo
 
 def _speeds(cls, maxspeed, cap, tables, group) -> np.ndarray:
     default, factor = tables[0], tables[1]
-    v = np.where(maxspeed > 0, maxspeed * factor[group, cls], default[group, cls])
+    v = np.where((maxspeed > 0) & (maxspeed <= MAX_POSTED_KMH), maxspeed * factor[group, cls],
+                 default[group, cls])
     v = np.where(cls == CLASS_ID["service_slow"], v * 0.5, v)
     v = np.where(cap > 0, np.minimum(v, cap), v)
     return np.maximum(v, 1.0)
@@ -780,6 +784,9 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     np.save(tmp / "rev_indptr.npy", np.cumsum(rev_indptr))
     np.save(tmp / "rev_indices.npy", eu[ro].astype(np.int32))
     np.save(tmp / "rev_weights.npy", ew[ro].astype(np.float32))
+    # Ferry flags in the reversed order, so the way back from a stop reports
+    # its ferries too.
+    np.save(tmp / "rev_edge_ferry.npy", ef[ro])
     del ro, rev_indptr, indptr, eu, ev, ew, ef
     np.save(tmp / "node_lat.npy", node_lat)
     np.save(tmp / "node_lon.npy", node_lon)
@@ -949,6 +956,8 @@ def main(argv: list[str] | None = None) -> None:
                                     "North America calibration), e.g. scripts/drive_models/*.json")
     ap.add_argument("--countries", help="Natural Earth admin-0 countries GeoJSON (needed for a "
                                         "model with country groups; see country_grid.py)")
+    ap.add_argument("--no-shortcuts", action="store_true",
+                    help="leave out the last step, prepare_shortcuts.py")
     args = ap.parse_args(argv)
     model = None
     if args.model:
@@ -956,6 +965,10 @@ def main(argv: list[str] | None = None) -> None:
         model = {**default_model(), **json.loads(Path(args.model).read_text())}
     build(args.pbf, args.db, args.out, with_locations=args.with_locations, model=model,
           countries_geojson=args.countries)
+    if not args.no_shortcuts:
+        import prepare_shortcuts  # needs the app's requirements too
+
+        prepare_shortcuts.prepare(args.out)
 
 
 if __name__ == "__main__":

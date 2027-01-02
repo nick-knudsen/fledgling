@@ -52,6 +52,54 @@ and stops at the limit.
   a 2-hour search from Midtown Manhattan and ~46MB at 8 hours (the old whole-graph array
   was 252MB, held for the life of the process).
 
+### Shortcuts
+
+A long search over every road is slow: New York to Los Angeles reaches 50 of North America's
+63 million nodes. `scripts/prepare_shortcuts.py` works out shortcuts ahead of time (the idea of
+contraction hierarchies, as in OSRM), into `shortcuts/` inside the graph's folder:
+
+- Round by round, it takes out the nodes that matter least and links their neighbours directly
+  wherever the quickest way went through them, until about 1% are left: the *core*.
+- A search climbs from its start to the core (a few hundred nodes), searches the core, and works
+  out times at the nodes hotspots are on from the nodes above them. An along-route search does
+  this both ways at once. See `road_shortcuts.py`.
+- Times are the same as a search over every road, apart from rounding (within 0.14s of exact at
+  48 hours, where a plain search is up to 0.5s off).
+- `done.json` ties them to one build of the graph. Without shortcuts, or with ones from another
+  build, the app logs a warning and searches every road, as described below and above.
+- Drive times between stops near each other still search the roads themselves, so the graph's
+  other files are all still needed.
+
+`build_drive_graph.py` and `reweight_drive_graph.py` prepare them as their last step
+(`--no-shortcuts` leaves that out of a build). For a graph built before, run it on its own; no
+rebuild needed. North America takes about 4 minutes, 3GB of memory and 8GB of free disk, 3GB of it
+for the result:
+
+```bash
+uv run python scripts/prepare_shortcuts.py data/drivegraph
+```
+
+### Along-route search
+
+Birding along a route (`/api/route-plan`) needs each hotspot's *detour*: t(origin -> hotspot)
+\+ t(hotspot -> destination) - t(origin -> destination). `DriveTimeGraph.route_detours` gets the
+direct time with an A* search, then runs one search out from the origin and one back from the
+destination over the reversed graph (`rev_*.npy`, so one-ways count both ways), each limited to
+the direct time plus the budget. Both are *aimed* at the other end: straight-line distance at
+`GOAL_SPEED_KMH` (150 km/h, above any edge's speed) is a lower bound on the time still to go, so
+nodes that can't be on a route within the limit are skipped and the search covers an ellipse
+around the route instead of a disc. Every node it keeps still gets its exact time. A hotspot
+reached by its ferry landing in either direction uses the landing both ways. Ferries are reported
+both ways (`rev_edge_ferry.npy`; graphs built before it report none on the way back) and on the
+direct drive. A passenger ferry carries no car, so in the graph its landing is a dead end: a stop
+reached only that way is priced as a round trip on foot from the road terminal where the car is
+parked (found by walking back over the edges into the landing), both crossings and both boarding
+waits included. Ferry schedules aren't known. `DriveTimeGraph.hotspot_times` gives drive times
+from or to one hotspot, which the planner uses for stops near each other. On a synthetic road grid at
+North America's average density (12M nodes, 1,800 x 2,400 km), a 7.6-hour route takes ~1.5s at
+a 30-minute budget and ~2.3s at 2 hours, each aimed search ~3x faster than an unaimed one.
+`scripts/time_route_plan.py` times it on a real graph and database.
+
 ### Speed model
 
 Per-highway-class default speeds where a road has no `maxspeed` tag, and the posted limit

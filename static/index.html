@@ -108,6 +108,10 @@
                     </div>
                 </div>
                 <div id="driving-inputs" style="display: none;">
+                    <div class="list-type-toggle driving-kind-toggle">
+                        <button type="button" class="driving-kind-btn active" data-kind="location">From a location</button>
+                        <button type="button" class="driving-kind-btn" data-kind="route">Along a route</button>
+                    </div>
                     <div class="form-hint" style="margin-bottom: 0.3rem;">From...</div>
                     <div class="location-search">
                         <div class="location-input-row">
@@ -118,11 +122,24 @@
                         </div>
                         <div class="location-dropdown" id="location-dropdown"></div>
                     </div>
-                    <div id="location-selected" class="location-selected"></div>
-                    <div class="form-hint" style="margin-top: 0.5rem; margin-bottom: 0.3rem;">Up to...</div>
-                    <div class="driving-time-input">
-                        <input type="number" id="max-driving-minutes" min="1" max="480" value="20" />
-                        <span class="driving-time-suffix">minutes</span>
+                    <div id="radius-inputs">
+                        <div class="form-hint" style="margin-top: 0.5rem; margin-bottom: 0.3rem;">Up to...</div>
+                        <div class="driving-time-input">
+                            <input type="number" id="max-driving-minutes" min="1" max="480" value="20" />
+                            <span class="driving-time-suffix">minutes</span>
+                        </div>
+                    </div>
+                    <div id="route-inputs" style="display: none;">
+                        <div class="form-hint" style="margin-top: 0.5rem; margin-bottom: 0.3rem;">To...</div>
+                        <div class="location-search">
+                            <input type="text" id="destination-input" placeholder="Search for a destination..." autocomplete="off" />
+                            <div class="location-dropdown" id="destination-dropdown"></div>
+                        </div>
+                        <div class="form-hint" style="margin-top: 0.5rem; margin-bottom: 0.3rem;">With up to...</div>
+                        <div class="driving-time-input">
+                            <input type="number" id="route-extra-minutes" min="1" max="720" value="60" />
+                            <span class="driving-time-suffix">extra minutes</span>
+                        </div>
                     </div>
                 </div>
             </div>

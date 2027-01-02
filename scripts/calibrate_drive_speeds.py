@@ -124,6 +124,49 @@ def sample(graph_dir: Path, db: Path, out: Path, n: int, seed: int,
 # --- fitting ----------------------------------------------------------------
 
 @njit(cache=True)
+def _heap_push(keys, vals, size, key, val):
+    if size == keys.shape[0]:
+        new_keys = np.empty(size * 2, keys.dtype)
+        new_vals = np.empty(size * 2, vals.dtype)
+        new_keys[:size] = keys
+        new_vals[:size] = vals
+        keys, vals = new_keys, new_vals
+    i = size
+    keys[i] = key
+    vals[i] = val
+    while i > 0:
+        parent = (i - 1) >> 1
+        if keys[parent] <= keys[i]:
+            break
+        keys[parent], keys[i] = keys[i], keys[parent]
+        vals[parent], vals[i] = vals[i], vals[parent]
+        i = parent
+    return keys, vals, size + 1
+
+
+@njit(cache=True)
+def _heap_pop(keys, vals, size):
+    key, val = keys[0], vals[0]
+    size -= 1
+    keys[0] = keys[size]
+    vals[0] = vals[size]
+    i = 0
+    while True:
+        left = 2 * i + 1
+        if left >= size:
+            break
+        child = left
+        if left + 1 < size and keys[left + 1] < keys[left]:
+            child = left + 1
+        if keys[i] <= keys[child]:
+            break
+        keys[child], keys[i] = keys[i], keys[child]
+        vals[child], vals[i] = vals[i], vals[child]
+        i = child
+    return key, val, size
+
+
+@njit(cache=True)
 def _dijkstra_pred(indptr, indices, weights, source, limit, dist, pred, touched):
     keys = np.empty(1024, np.float32)
     vals = np.empty(1024, np.int32)
@@ -132,9 +175,9 @@ def _dijkstra_pred(indptr, indices, weights, source, limit, dist, pred, touched)
     pred[source] = -1
     touched[0] = source
     n_touched = 1
-    keys, vals, size = drive_time._heap_push(keys, vals, size, np.float32(0.0), np.int32(source))
+    keys, vals, size = _heap_push(keys, vals, size, np.float32(0.0), np.int32(source))
     while size > 0:
-        d, u, size = drive_time._heap_pop(keys, vals, size)
+        d, u, size = _heap_pop(keys, vals, size)
         if d > dist[u]:
             continue
         for e in range(indptr[u], indptr[u + 1]):
@@ -150,7 +193,7 @@ def _dijkstra_pred(indptr, indices, weights, source, limit, dist, pred, touched)
                     n_touched += 1
                 dist[v] = nd
                 pred[v] = u
-                keys, vals, size = drive_time._heap_push(keys, vals, size, nd, v)
+                keys, vals, size = _heap_push(keys, vals, size, nd, v)
     return touched, n_touched
 
 

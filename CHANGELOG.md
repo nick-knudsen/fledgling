@@ -7,6 +7,56 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Added
+- Birding along a route: under Driving Time, choose "Along a route", enter where you're starting and where you're
+  going, and how many extra minutes you have for stops (up to 12 hours). Fledgling suggests stops on the way and how
+  long to stay at each, counting the extra driving, a few minutes to park at each stop, and the time birding.
+- Each recommended hotspot shows how much time it adds to the drive and the targets it adds; open it to see the
+  recommended birding time. Click + to add it, or any of the other stops listed below, to your plan.
+- The map draws the drive as soon as route results load, with a car at the start and a flag at the end, and reroutes
+  it through the stops in your plan.
+- Trips that cross a ferry say so, with a reminder to check the ferry schedule.
+- Route searches can be shared too: the page address holds the route, and the link icon next to "Recommended Hotspots"
+  copies it.
+- The site tour's search-area stop now mentions searching along a route.
+
+### Changed
+- "Use my current location" now shows your coordinates in the location box, and a link to that search carries just
+  the coordinates. Links made earlier that say "Current location" open with the coordinates too.
+- On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
+  folding it while the search runs.
+- The sidebar no longer shows the green coordinates under a chosen starting point or destination.
+
+### Internal
+- Added `POST /api/route-plan` for birding along a route: an origin, a destination and a total extra time in, one
+  suggested set of stops out (in driving order, each with its stay, the time it takes from the budget and the
+  expected targets lost without it), plus alternatives to swap in. `pinned_stops` (with an optional stay) and
+  `exclude_locality_ids` refit the rest of the plan. `recent_years` and `exclude_synthetic` work as in
+  `/api/optimize`. `ferry_on_route` flags a ferry on the direct drive or any stop.
+- `route_planner` prices each stop by its insertion cost against the plan, with drive times between hotspots within
+  12 km (`DriveBetweenHotspots`, searched on demand), adds a 5-minute stop overhead, and hands out stay time in
+  10-minute chunks, with detection odds growing with time (a hotspot's probability counts as an hour's birding).
+  Nearby pairs are tried as one step, and the most valuable far stops as seeds. Then stops are left out or swapped,
+  and the time handed out again, while that finds more. The time limits the number of stops (`max_stops` can
+  too), and stays are at least 20 minutes on trips with 2 or more extra hours, 10 otherwise. Candidates are picked by
+  targets per minute, detour included.
+- A route's nearby hotspots and their drive times stay in the server's memory for five minutes (never on disk or in the
+  logs), so leaving a stop out and planning again skips the road search.
+- Route searches are in the search log and the daily digest, with both ends rounded to about 10 km.
+- Driving-time search can aim a search at a goal (`goal_dijkstra`), and `DriveTimeGraph.route_detours` uses it with
+  the reversed graph to get every hotspot's drive from the origin and on to the destination. A stop reached only by
+  passenger ferry counts as a round trip back to the car (both crossings and boarding waits).
+- Driving-time and along-route searches go through shortcuts worked out ahead of time (`road_shortcuts.py`), so a
+  cross-country search no longer covers every road on the way, and so do drives between nearby stops.
+  `scripts/prepare_shortcuts.py` adds them to an existing graph, and graph builds run it at the end. Without them,
+  searches work as before, only slower.
+- Searches over many hotspots and dates load their detection chances in parts, so a cross-country route and a month of
+  dates no longer takes over 2 GB of memory.
+- Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
+  reports its ferries. Older graphs still load and report none on the way back until rebuilt.
+
 ## 1.5.2 - 2027-01-02
 
 ### Internal

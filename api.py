@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import csv
 import hashlib
 import json
@@ -8,10 +9,10 @@ import re
 import tempfile
 import threading
 import tomllib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal, cast
@@ -24,8 +25,9 @@ from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import route_planner
 import search_log
-from drive_time import DriveTimeGraph, HotspotAccess, get_graph
+from drive_time import DriveTimeGraph, HotspotAccess, Reach, RouteReach, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
     RecentDataUnavailable,
@@ -36,6 +38,7 @@ from hotspot_optimizer import (
     optimize_hotspots,
     table_columns,
 )
+from route_planner import RouteCandidate, RouteStop, plan_route
 
 logger = logging.getLogger(__name__)
 
@@ -44,10 +47,10 @@ BASE_DIR = Path(__file__).resolve().parent
 # the same folder.
 DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
-# DuckDB would keep up to 80% of the machine's memory. Past this limit, the
-# biggest searches (a country or the world for a month) use temporary files
-# instead. Its default place for those is next to the database, which the
-# container mounts read-only.
+# DuckDB would keep up to 80% of the machine's memory, much of it pages it can
+# read again. The biggest searches need under 300 MB, so this leaves room for
+# two. Past this limit it uses temporary files instead. Its default place for
+# those is next to the database, which the container mounts read-only.
 DB_CONFIG: dict[str, str | bool | int | float | list[str]] = {
     "memory_limit": "600MB",
     "temp_directory": str(Path(tempfile.gettempdir()) / "fledgling-duckdb"),
@@ -63,6 +66,7 @@ with open(BASE_DIR / "pyproject.toml", "rb") as f:
 @asynccontextmanager
 async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     search_log.start_digests()
+    threading.Thread(target=_prepare_drive_times, daemon=True).start()
     yield
 
 
@@ -493,18 +497,35 @@ def _get_hotspot_positions(
                     raise DriveTimeUnavailable(region.name)
                 con = get_cursor()
                 try:
+                    boxes = " OR ".join(
+                        "(latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?)"
+                        for _ in region.boxes)
                     rows = con.execute(
-                        "SELECT locality_id, latitude, longitude FROM hotspots"
-                    ).fetchall()
+                        f"SELECT locality_id, latitude, longitude FROM hotspots WHERE {boxes}",
+                        [x for box in region.boxes for x in box],
+                    ).fetchnumpy()
                 finally:
                     con.close()
-                rows = [r for r in rows if region.contains(r[1], r[2])]
-                ids = np.array([r[0] for r in rows], np.int64)
-                lats = np.array([r[1] for r in rows], np.float64)
-                lons = np.array([r[2] for r in rows], np.float64)
-                cached = (graph, ids, graph.hotspot_positions(ids, lats, lons))
+                ids = np.asarray(rows["locality_id"], np.int64)
+                lats = np.asarray(rows["latitude"], np.float64)
+                lons = np.asarray(rows["longitude"], np.float64)
+                access = graph.hotspot_positions(ids, lats, lons)
+                graph.prepare(access)
+                cached = (graph, ids, access)
                 _hotspot_positions[region.name] = cached
     return cached
+
+
+def _prepare_drive_times() -> None:
+    """Open the road graphs and place their hotspots as the server starts, so
+    the first search after a restart doesn't wait for it."""
+    installed = [r for r in (WORLD_REGION, *DRIVE_REGIONS)
+                 if (r.graph_dir / "meta.json").exists()]
+    for region in installed[:1] if WORLD_REGION in installed else installed:
+        try:
+            _get_hotspot_positions(region)
+        except Exception:  # the search itself reports what's wrong
+            logger.exception("Couldn't prepare drive times for %s", region.name)
 
 
 # Off-road distances shorter than this aren't worth showing (most hotspots are
@@ -526,7 +547,7 @@ def drive_time_filter_hotspots(
     center_lat: float,
     center_lon: float,
     max_minutes: int,
-) -> dict[int, DriveInfo]:
+) -> Mapping[int, DriveInfo]:
     """Hotspots within ``max_minutes`` drive of the center, by locality_id.
 
     One time-bounded Dijkstra search over the precomputed road graph (see
@@ -542,16 +563,36 @@ def drive_time_filter_hotspots(
     if reach is None:
         return {}
     found = np.flatnonzero(np.isfinite(reach.seconds))
-    out = {}
-    for i in found:
-        km = float(reach.off_road_m[i]) / 1000
-        out[int(ids[i])] = DriveInfo(
-            minutes=max(1, round(float(reach.seconds[i]) / 60)),
-            off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
-            by_ferry=bool(reach.by_ferry[i]),
-            from_landing=bool(reach.via_landing[i]),
-        )
-    return out
+    return ByHotspot({i: int(row) for i, row in zip(ids[found].tolist(), found, strict=True)},
+                     lambda row: _drive_info(reach.seconds, reach, row))
+
+
+class ByHotspot[T](Mapping[int, T]):
+    """What a search found per locality_id, worked out from its arrays only for
+    the hotspots asked about: a long search reaches over 100,000."""
+
+    def __init__(self, index: dict[int, int], make: Callable[[int], T]):
+        self.index, self.make = index, make  # locality_id -> row, row -> value
+
+    def __getitem__(self, locality_id: int) -> T:
+        return self.make(self.index[locality_id])
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.index)
+
+    def __len__(self) -> int:
+        return len(self.index)
+
+
+def _drive_info(seconds: np.ndarray, reach: Reach | RouteReach, row: int) -> DriveInfo:
+    """How a hotspot is reached, ``seconds`` from the start."""
+    km = float(reach.off_road_m[row]) / 1000
+    return DriveInfo(
+        minutes=max(1, round(float(seconds[row]) / 60)),
+        off_road_km=round(km, 1) if km >= MIN_OFF_ROAD_KM_SHOWN else None,
+        by_ferry=bool(reach.by_ferry[row]),
+        from_landing=bool(reach.via_landing[row]),
+    )
 
 
 def _drive_fields(info: DriveInfo | None) -> dict:
@@ -585,7 +626,7 @@ def run_optimization(req: OptimizeRequest):
     search_log records the other parameters and how the search went.
     """
     locality_ids = None
-    drive_info: dict[int, DriveInfo] = {}
+    drive_info: Mapping[int, DriveInfo] = {}
     if (
         req.center_lat is not None
         and req.center_lon is not None
@@ -606,8 +647,8 @@ def run_optimization(req: OptimizeRequest):
                 status_code=503,
                 detail="Driving-time search is temporarily unavailable.",
             ) from None
-        locality_ids = list(drive_info)
-        if not locality_ids:
+        locality_ids = np.fromiter(drive_info, np.int64, len(drive_info))
+        if not len(locality_ids):
             return {
                 "total_expected_lifers": 0,
                 "num_candidate_hotspots": 0,
@@ -694,6 +735,353 @@ def run_optimization(req: OptimizeRequest):
             for sp in result.species_combined_probs
         ],
         "has_more": result.has_more,
+    }
+
+
+class PinnedStop(BaseModel):
+    locality_id: int
+    # The stay the user set, in minutes; leave out to let the optimizer pick it.
+    stay_minutes: int | None = Field(default=None, ge=1, le=600)
+
+
+class RoutePlanRequest(BaseModel):
+    life_list: list[str] = []
+    start_date: date
+    end_date: date
+    origin_lat: float
+    origin_lon: float
+    destination_lat: float
+    destination_lon: float
+    # Total extra time for every stop together, on top of the direct drive:
+    # the detours, a few minutes per stop to park, and the time birding.
+    extra_minutes: int = Field(ge=1, le=720)
+    max_stops: int | None = Field(default=None, ge=1, le=20)  # None: what the time allows
+    # Stops the user kept (their time comes out of the budget first) and
+    # removed, for swapping stops in and out and setting their stays.
+    pinned_stops: list[PinnedStop] = []
+    exclude_locality_ids: list[int] = []
+    target_species: list[str] | None = None
+    confidence: Confidence = DEFAULT_CONFIDENCE
+    recent_years: RecentYears | None = None  # as in OptimizeRequest
+    exclude_synthetic: bool = False  # as in OptimizeRequest
+    include_recent: bool = True  # as in OptimizeRequest; stops only, not alternatives
+
+
+# Drive times between nearby hotspots, for stops near each other: searches go
+# this far, enough for route_planner.PAIR_RADIUS_M on slow roads.
+PAIR_SEARCH_SECONDS = 25 * 60.0
+
+
+@dataclass(frozen=True)
+class RouteDetours:
+    direct_seconds: float
+    # locality_id -> (drive times, how it's reached)
+    hotspots: Mapping[int, tuple[RouteCandidate, DriveInfo]]
+    direct_by_ferry: bool = False
+    # (from, to) locality_id -> (seconds, by ferry) for nearby hotspots, or None
+    drive_between: "DriveBetweenHotspots | None" = None
+    # locality_ids, seconds from the origin and to the destination, in the
+    # order of ``hotspots``.
+    drive_times: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+
+class DriveBetweenHotspots:
+    """Drive times between hotspots near each other, searched on first use.
+
+    A search out from a hotspot gives the times from it to the others; once
+    a hotspot is a stop, a search back to it gives the times to it as well.
+    ``set_nearby`` says which hotspots each one will be asked about with, so
+    its searches can stop when they have those. Without it they cover
+    everything in ``ids``, up to ``PAIR_SEARCH_SECONDS``.
+
+    One of these serves one request. ``again`` makes one for a later request
+    about the same hotspots, which shares the times found so far.
+    """
+
+    def __init__(self, graph: DriveTimeGraph, index: dict[int, int], access: HotspotAccess):
+        self.graph, self.access = graph, access
+        self.index = index  # locality_id -> row of access
+        self._nearby: dict[int, list[int]] = {}
+        # Hotspot -> the others' (seconds, by ferry), out from it and back to it.
+        self._out: dict[int, dict[int, tuple[float, bool]]] = {}
+        self._in: dict[int, dict[int, tuple[float, bool]]] = {}
+        # (hotspot, back to it?) -> the same for every other one searched for,
+        # None if it's too far. Entries are replaced, never changed.
+        self._found: dict[tuple[int, bool], dict[int, tuple[float, bool] | None]] = {}
+
+    def again(self) -> "DriveBetweenHotspots":
+        other = copy.copy(self)
+        other._nearby, other._out, other._in = {}, {}, {}
+        return other
+
+    def set_nearby(self, nearby: dict[int, list[int]]) -> None:
+        self._nearby = nearby
+
+    def _times(self, lid: int, reverse: bool) -> dict[int, tuple[float, bool]]:
+        cache = self._in if reverse else self._out
+        if lid not in cache:
+            others = [i for i in self._nearby.get(lid, self.index) if i in self.index and i != lid]
+            found = self._found.get((lid, reverse), {})
+            if lid in self.index and not all(i in found for i in others):
+                rows = np.array([self.index[lid]] + [self.index[i] for i in others])
+                reach = self.graph.hotspot_times(self.access.subset(rows), 0,
+                                                 PAIR_SEARCH_SECONDS, reverse)
+                found = dict.fromkeys(others) if reach is None else {
+                    i: (float(s), bool(f)) if np.isfinite(s) else None
+                    for i, s, f in zip(others, reach.seconds[1:], reach.by_ferry[1:],
+                                       strict=True)}
+                self._found[lid, reverse] = {**self._found.get((lid, reverse), {}), **found}
+            cache[lid] = {i: t for i in others if (t := found.get(i)) is not None}
+        return cache[lid]
+
+    def prepare(self, lid: int) -> None:
+        """Search out from and back to a hotspot that will be asked about often."""
+        self._times(lid, False)
+        self._times(lid, True)
+
+    def __call__(self, a: int, b: int) -> tuple[float, bool] | None:
+        if a == b:
+            return 0.0, False
+        if a in self._out or b not in self._in:
+            return self._times(a, False).get(b)
+        return self._times(b, True).get(a)
+
+
+class RouteMemory:
+    """The last few routes' hotspots, so that leaving one out and planning
+    again doesn't repeat the road search.
+
+    This holds exactly where people are driving from and to, so it stays in
+    this process's memory: never on disk, in the database or in the logs (the
+    search log has the ends rounded). Each
+    route is deleted ``seconds`` after its search, whether or not another
+    request comes in. The oldest go sooner if there are more than
+    ``max_hotspots`` in all (roughly 0.3 KB each).
+    """
+
+    def __init__(self, seconds: float = 300, max_hotspots: int = 300_000):
+        self.seconds, self.max_hotspots = seconds, max_hotspots
+        self._lock = threading.Lock()
+        self._routes: dict[tuple, tuple[RouteDetours, threading.Timer]] = {}
+
+    def get(self, key: tuple) -> RouteDetours | None:
+        with self._lock:
+            kept = self._routes.get(key)
+        if kept is None:
+            return None
+        found = kept[0]
+        return replace(found, drive_between=found.drive_between and found.drive_between.again())
+
+    def put(self, key: tuple, found: RouteDetours) -> None:
+        if len(found.hotspots) > self.max_hotspots:
+            return
+        timer = threading.Timer(self.seconds, self._expire, (key, found))
+        timer.daemon = True
+        with self._lock:
+            self._drop(key)
+            self._routes[key] = (found, timer)
+            while sum(len(f.hotspots) for f, _ in self._routes.values()) > self.max_hotspots:
+                self._drop(next(iter(self._routes)))
+        timer.start()
+
+    def _expire(self, key: tuple, found: RouteDetours) -> None:
+        with self._lock:
+            if key in self._routes and self._routes[key][0] is found:
+                self._drop(key)
+
+    def _drop(self, key: tuple) -> None:
+        if key in self._routes:
+            self._routes.pop(key)[1].cancel()
+
+
+_route_memory = RouteMemory()
+
+
+def route_detour_hotspots(
+    origin: tuple[float, float], destination: tuple[float, float], extra_minutes: float,
+) -> RouteDetours | None:
+    """Hotspots a stop at which adds at most ``extra_minutes`` of driving.
+
+    None if either end isn't near a routable road or there's no drive between
+    them. Raises DriveTimeUnavailable if the region's graph isn't installed or
+    has no reversed graph.
+    """
+    region = driving_region(*origin)
+    if region is None:
+        return None
+    graph, ids, access = _get_hotspot_positions(region)
+    if not graph.has_reverse:
+        raise DriveTimeUnavailable(region.name)
+    key = (origin, destination, extra_minutes)
+    if (known := _route_memory.get(key)) is not None:
+        return known
+    reach = graph.route_detours(*origin, *destination, extra_minutes * 60, access)
+    if reach is None:
+        return None
+    near = np.flatnonzero(np.isfinite(reach.detour_seconds))
+    reach = reach.subset(near)
+
+    def values(row: int) -> tuple[RouteCandidate, DriveInfo]:
+        info = _drive_info(reach.from_origin_seconds, reach, row)
+        # A stop's own ferry flag is for a ferry the direct drive doesn't
+        # already cross (that one gets the trip's ferry note).
+        return RouteCandidate(float(reach.from_origin_seconds[row]),
+                              float(reach.to_destination_seconds[row]),
+                              info.by_ferry and not reach.direct_by_ferry), info
+
+    index = {i: row for row, i in enumerate(ids[near].tolist())}
+    found = RouteDetours(reach.direct_seconds, ByHotspot(index, values), reach.direct_by_ferry,
+                         DriveBetweenHotspots(graph, index, access.subset(near)),
+                         (ids[near], reach.from_origin_seconds, reach.to_destination_seconds))
+    _route_memory.put(key, found)
+    return found
+
+
+class _Candidates(Mapping[int, RouteCandidate]):
+    """A route's hotspots for the planner, without the ones left out."""
+
+    def __init__(self, found: RouteDetours, excluded: set[int]):
+        self.hotspots, self.excluded = found.hotspots, excluded
+        self._times = found.drive_times
+
+    def drive_times(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self._times is None:
+            drives = list(self.values())
+            return (np.array(list(self), np.int64),
+                    np.array([d.from_origin_seconds for d in drives]),
+                    np.array([d.to_destination_seconds for d in drives]))
+        keep = ~np.isin(self._times[0], np.array(sorted(self.excluded), np.int64))
+        ids, out_s, back_s = (values[keep] for values in self._times)
+        return ids, out_s, back_s
+
+    def __getitem__(self, locality_id: int) -> RouteCandidate:
+        if locality_id in self.excluded:
+            raise KeyError(locality_id)
+        return self.hotspots[locality_id][0]
+
+    def __iter__(self) -> Iterator[int]:
+        return (i for i in self.hotspots if i not in self.excluded)
+
+    def __len__(self) -> int:
+        return len(self.hotspots) - sum(i in self.hotspots for i in self.excluded)
+
+
+def _species_fields(species) -> list[dict]:
+    return [{"common_name": sp.common_name, "probability": round(sp.probability, 4)}
+            for sp in species]
+
+
+def _route_stop_fields(s: RouteStop, info: DriveInfo) -> dict:
+    return {
+        "locality": s.locality,
+        "locality_id": s.locality_id,
+        "latitude": s.latitude,
+        "longitude": s.longitude,
+        "county": s.county,
+        "state": s.state,
+        "synthetic": s.synthetic,
+        "stay_minutes": s.stay_minutes,
+        "stay_fixed": s.stay_fixed,
+        # What the stop takes from the budget (drive, parking and stay), and
+        # the drive part of it.
+        "added_minutes": round(s.added_seconds / 60),
+        "detour_minutes": round(s.drive_seconds / 60),
+        "minutes_from_start": round(s.from_origin_seconds / 60),
+        "added_expected": round(s.added_expected, 2),
+        "pinned": s.pinned,
+        "target_species": _species_fields(s.target_species),
+        "off_road_km": info.off_road_km,
+        "by_ferry": s.by_ferry,
+        "from_landing": info.from_landing,
+    }
+
+
+@app.post("/api/route-plan")
+@search_log.logged("stops", lambda req: f"{req.extra_minutes} min extra")
+def run_route_plan(req: RoutePlanRequest):
+    """Suggest birding stops, and how long to stay at each, for a drive.
+
+    Stops come back in driving order, within a total extra time for driving,
+    parking and birding. To swap stops or change a stay, send the stops to
+    keep as pinned_stops (with the stay, if the user set one) and the ones to
+    drop as exclude_locality_ids; the rest of the plan is fitted around them.
+    The exact route and the hotspots near it are only kept in memory, for five
+    minutes, so that changing the plan is quick. search_log records the search
+    with both ends rounded, and never the life list.
+    """
+    origin = (req.origin_lat, req.origin_lon)
+    destination = (req.destination_lat, req.destination_lon)
+    region = driving_region(*origin)
+    if region is None or driving_region(*destination) != region:
+        raise HTTPException(
+            status_code=422,
+            detail="Route planning needs both ends in one supported area "
+                   f"(currently {_SUPPORTED_REGIONS_TEXT}).",
+        )
+    try:
+        # Every stop takes time to park and bird, so that much can't go on driving.
+        stop_minutes = 0.0 if req.pinned_stops else (
+            route_planner.STOP_OVERHEAD_SECONDS / 60
+            + route_planner.shortest_stay(req.extra_minutes))
+        found = route_detour_hotspots(origin, destination,
+                                      max(req.extra_minutes - stop_minutes, 1))
+    except DriveTimeUnavailable:
+        raise HTTPException(
+            status_code=503, detail="Route planning is temporarily unavailable.",
+        ) from None
+    if found is None:
+        raise HTTPException(status_code=422, detail="Couldn't find a drive between those places.")
+
+    pinned = {p.locality_id: p.stay_minutes for p in req.pinned_stops}
+    excluded = set(req.exclude_locality_ids) - set(pinned)
+    candidates = _Candidates(found, excluded)
+    result = None
+    if candidates:
+        con = get_cursor()
+        try:
+            result = plan_route(
+                con, req.life_list, req.start_date, req.end_date, candidates,
+                found.direct_seconds, req.extra_minutes * 60, req.max_stops,
+                pinned=pinned, drive_between=found.drive_between,
+                target_species=req.target_species, confidence=req.confidence,
+                direct_by_ferry=found.direct_by_ferry, recent_years=req.recent_years,
+                exclude_synthetic=req.exclude_synthetic,
+            )
+        except RecentDataUnavailable as e:
+            raise HTTPException(
+                status_code=422, detail="Recent-years data isn't available yet.") from e
+        except Exception as e:
+            logger.exception("Route planning failed")
+            raise HTTPException(
+                status_code=500, detail="Route planning failed. Try a shorter extra time.",
+            ) from e
+        finally:
+            con.close()
+
+    def fields(s: RouteStop) -> dict:
+        return _route_stop_fields(s, found.hotspots[s.locality_id][1])
+
+    stops = [fields(s) for s in result.stops] if result else []
+    if req.include_recent and stops:
+        stops = add_recent_observations(stops)
+    return {
+        "direct_minutes": round(found.direct_seconds / 60),
+        "extra_minutes": req.extra_minutes,
+        "extra_minutes_used": round(result.used_seconds / 60) if result else 0,
+        "drive_minutes_added": round(result.drive_seconds / 60) if result else 0,
+        "stop_overhead_minutes": round(route_planner.STOP_OVERHEAD_SECONDS / 60),
+        # A ferry anywhere: the direct drive, or the way to or from a stop.
+        "ferry_on_route": result.ferry_on_route if result else found.direct_by_ferry,
+        "total_expected_lifers": round(result.total_expected, 2) if result else 0,
+        "num_candidate_hotspots": result.num_candidate_hotspots if result else 0,
+        "num_potential_lifers": result.num_potential_lifers if result else 0,
+        "date_range": [req.start_date.isoformat(), req.end_date.isoformat()],
+        "stops": stops,
+        "alternatives": [
+            {**fields(s), "fits": s.fits} for s in result.alternatives
+        ] if result else [],
+        "species_combined_probs": _species_fields(result.species_combined_probs)
+        if result else [],
     }
 
 

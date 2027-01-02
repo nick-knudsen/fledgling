@@ -2,6 +2,7 @@ import io
 import re
 import shutil
 import threading
+from pathlib import Path
 from typing import get_args
 
 import duckdb
@@ -10,6 +11,7 @@ from conftest import expected_prob
 from fastapi.testclient import TestClient
 
 import api
+import route_planner
 from hotspot_optimizer import CONFIDENCE_LEVELS
 
 
@@ -846,6 +848,33 @@ def test_unknown_synthetic_hotspot_has_no_sightings(monkeypatch, sample_db_path)
     assert urls == []
 
 
+def test_route_plan_uses_recent_years_and_marks_or_excludes_synthetic(
+        client, sample_db_path, monkeypatch):
+    drive = route_planner.RouteCandidate(1000.0, 2600.0)
+    info = api.DriveInfo(minutes=17, off_road_km=None, by_ferry=False)
+    monkeypatch.setattr(api, "route_detour_hotspots", lambda o, d, m: api.RouteDetours(
+        3600.0, {i: (drive, info) for i in (1, 2, 3)}))
+
+    def plan(**settings):
+        resp = client.post("/api/route-plan", json={
+            "start_date": "2023-04-10", "end_date": "2023-04-10", "origin_lat": 44.5,
+            "origin_lon": -73.2, "destination_lat": 42.4, "destination_lon": -71.1,
+            "extra_minutes": 120, "include_recent": False, **settings})
+        if resp.status_code != 200:
+            return resp.status_code
+        body = resp.json()
+        return {s["locality_id"]: s["synthetic"] for s in body["stops"] + body["alternatives"]}
+
+    assert plan(recent_years=5) == 422  # a database from before recent years
+    assert api._db is not None
+    api._db.close()
+    _add_recent_windows_and_synthetic(sample_db_path)
+    monkeypatch.setattr(api, "_db", None)
+    assert plan() == {1: False, 2: False, 3: True}
+    assert plan(exclude_synthetic=True) == {1: False, 2: False}
+    assert plan(recent_years=5) == {1: False}
+
+
 # --- Major regions -----------------------------------------------------------
 
 
@@ -917,3 +946,16 @@ def test_search_hotspots_filters_by_major_region(client, sample_db_path):
 
     assert ids(major_region="MIX") == [3, 5]
     assert ids(major_region="MIX", countries=["Name of CA"]) == [4]
+
+
+def test_docker_image_has_every_module_the_app_imports():
+    root = Path(api.__file__).parent
+    copied = set(re.findall(r"\w+\.py", (root / "Dockerfile").read_text()))
+    needed, todo = set(), ["api.py"]
+    while todo:
+        name = todo.pop()
+        needed.add(name)
+        imports = re.findall(r"^(?:import|from) (\w+)", (root / name).read_text("utf-8"), re.M)
+        todo += [f"{m}.py" for m in imports
+                 if (root / f"{m}.py").exists() and f"{m}.py" not in needed]
+    assert needed <= copied

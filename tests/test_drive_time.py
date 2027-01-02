@@ -4,6 +4,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import numpy as np
@@ -191,7 +192,7 @@ def test_bounded_dijkstra_matches_scipy_on_random_graph():
     got = np.where(dist > 0, dist.astype(np.float64) - 1, np.inf)
     np.testing.assert_allclose(got, expected, rtol=1e-4)
     assert n_reached == np.isfinite(expected).sum()
-    assert ferry[0] == 0 and ferry[dist == 0].sum() == 0  # unreached nodes stay 0
+    assert ferry[0] & 1 == 0 and ferry[dist == 0].sum() == 0  # unreached nodes stay 0
 
 
 def test_hotspot_in_dense_cluster_still_gets_a_road_position(tmp_path):
@@ -596,3 +597,46 @@ def test_implausibly_slow_ferry_duration_is_capped(tmp_path):
     crossing = _km(b, c) / build_drive_graph.FERRY_MIN_KMH * 3600
     assert reach.seconds[0] == pytest.approx(drive + crossing + build_drive_graph.FERRY_WAIT_S,
                                              rel=0.01)
+
+
+def test_impossible_posted_limits_are_ignored():
+    posted = np.array([0.0, 100.0, 3540.0], np.float32)  # none, fine, a typo
+    cls = np.full(3, build_drive_graph.CLASS_ID["motorway"])
+    none, fine, typo = build_drive_graph.piece_speeds(
+        cls, posted, np.zeros(3, np.float32), build_drive_graph.default_model())
+    assert typo == none
+    assert 60 < fine <= 100
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_kernels_compiled_ahead_fit_a_built_graph(tmp_path, older):
+    drive_time.compile_kernels()
+    a, b = (44.0, -73.0), (44.0, -72.99)
+    osm = tmp_path / "t.osm"
+    osm.write_text(f"""<osm version="0.6">
+<node id="1" lat="{a[0]}" lon="{a[1]}" version="1"/>
+<node id="2" lat="{b[0]}" lon="{b[1]}" version="1"/>
+<way id="1" version="1"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/></way>
+</osm>""")
+    con = duckdb.connect(str(tmp_path / "h.duckdb"))
+    con.execute("CREATE TABLE hotspots (locality_id BIGINT, latitude FLOAT, longitude FLOAT)")
+    con.execute("INSERT INTO hotspots VALUES (1, ?, ?)", [b[0], b[1]])
+    con.close()
+    build_drive_graph.build(str(osm), str(tmp_path / "h.duckdb"), str(tmp_path / "g"),
+                            with_locations=True, min_component_nodes=1)
+    if older:  # no ferry flags, and wider cell offsets
+        for name in ("edge_ferry", "rev_edge_ferry"):
+            (tmp_path / "g" / f"{name}.npy").unlink()
+        cells = np.load(tmp_path / "g" / "snap_cell_start.npy")
+        np.save(tmp_path / "g" / "snap_cell_start.npy", cells.astype(np.int64))
+    g = drive_time.DriveTimeGraph(tmp_path / "g")
+    kernels: list[Any] = [drive_time._road_search, drive_time._snap_points]
+    before = [set(k.signatures) for k in kernels]
+    access = g.hotspot_positions(np.array([1, 2]), np.array([b[0]] * 2), np.array([b[1]] * 2))
+    assert g.reachable(*a, 3600, access) is not None
+    assert g.route_detours(*a, *b, 600, access) is not None
+    for reverse in (False, True):
+        g.hotspot_times(access, 0, 600, reverse=reverse)
+    # Anything compiled now would hold up the first search after a deploy.
+    assert [set(k.signatures) - known for k, known in zip(kernels, before, strict=True)] == [
+        set(), set()]

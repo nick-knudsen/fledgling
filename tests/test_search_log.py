@@ -257,3 +257,41 @@ def test_major_region_search(client, folder, monkeypatch):
     [logged] = entries(folder)
     assert (logged["area"], logged["region_name"]) == ("major region", "Lower 48")
     assert " | Lower 48 | " in search_log.build_digest(date(2027, 1, 2), [logged]).text
+
+
+ROUTE = {**SEARCH, "origin_lat": 44.4759, "origin_lon": -73.2121, "destination_lat": 40.7128,
+         "destination_lon": -74.006, "extra_minutes": 90}
+
+
+def test_route_search_is_logged_with_rounded_ends(client, folder, monkeypatch):
+    drive = api.RouteCandidate(1000.0, 2600.0), api.DriveInfo(17, None, False)
+    monkeypatch.setattr(api, "route_detour_hotspots",
+                        lambda o, d, m: api.RouteDetours(3600.0, {1: drive, 2: drive}))
+    resp = client.post("/api/route-plan", json={**ROUTE, "life_list": ["Cedar Waxwing"],
+                                                "include_recent": False})
+    assert resp.status_code == 200
+    [logged] = entries(folder)
+    assert logged["params"].items() >= {
+        "origin_lat": 44.5, "origin_lon": -73.2, "destination_lat": 40.7,
+        "destination_lon": -74.0, "extra_minutes": 90}.items()
+    assert logged["results"] == len(resp.json()["stops"]) > 0
+    assert logged["life_list_size"] == 1
+    text = "".join(path.read_text() for path in folder.glob("*"))
+    for private in ("44.4759", "73.2121", "40.7128", "74.006", "Cedar Waxwing"):
+        assert private not in text
+    digest = search_log.build_digest(date(2027, 1, 2), [logged])
+    assert "Route from 44.5, -73.2 to 40.7, -74.0, 90 min extra" in digest.text
+
+
+def test_failed_route_search_is_logged(client, folder, monkeypatch):
+    monkeypatch.setattr(api, "route_detour_hotspots", lambda o, d, m: None)
+    assert client.post("/api/route-plan", json=ROUTE).status_code == 422
+    [logged] = entries(folder)
+    assert (logged["status"], logged["params"]["origin_lat"]) == (422, 44.5)
+
+
+def test_digest_links_a_route_to_directions():
+    route = entry({"state_counties": None, "origin_lat": 44.5, "origin_lon": -73.2,
+                   "destination_lat": 40.7, "destination_lon": -74.0}, area="90 min extra")
+    html = search_log.build_digest(date(2027, 1, 2), [route]).html
+    assert 'href="https://www.google.com/maps/dir/44.5%2C-73.2/40.7%2C-74.0"' in html
