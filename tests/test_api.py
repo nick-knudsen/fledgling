@@ -865,6 +865,7 @@ def test_route_plan_uses_recent_years_and_marks_or_excludes_synthetic(
         return {s["locality_id"]: s["synthetic"] for s in body["stops"] + body["alternatives"]}
 
     assert plan(recent_years=5) == 422  # a database from before recent years
+    assert api._db is not None
     api._db.close()
     _add_recent_windows_and_synthetic(sample_db_path)
     monkeypatch.setattr(api, "_db", None)
