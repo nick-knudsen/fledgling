@@ -81,6 +81,85 @@ def _climb(start, ip, ix, w, f, level):
 
 
 @njit(cache=True, nogil=True)
+def _nearby(start, targets, up_ip, up_ix, up_w, up_f, down_ip, down_ix, down_w, down_f,
+            ip, ix, w, f, core_ids, level, limit):
+    """(seconds + 1, or 0 if not within ``limit``; ferry) at a few ``targets``
+    (-1: none) close to ``start``: a climb from each, and a search of the core
+    between them that stops once no target can get a better time."""
+    n = targets.shape[0]
+    best = np.full(n, np.float32(np.inf))
+    flag = np.zeros(n, np.uint8)
+    places, seconds, ferry = _climb(start, up_ip, up_ix, up_w, up_f, level)
+    # Dicts and lists start with an entry for no place, which gives numba their types.
+    none = np.int64(-1)
+    below = {none: 0}  # place under the core -> its row in places
+    time, by = {none: np.float32(0)}, {none: np.uint8(0)}
+    todo = [(np.float32(0), none)]
+    todo.pop()
+    for i in range(places.shape[0]):
+        p = places[i]
+        if level[p] < 0:
+            c = np.int64(np.searchsorted(core_ids, np.int32(p)))
+            time[c], by[c] = seconds[i], ferry[i]
+            heapq.heappush(todo, (seconds[i], c))
+        else:
+            below[p] = i
+    # Core place -> the targets under it, as a linked list.
+    first = {none: 0}
+    who, rest, last, then = [0], [np.float32(0)], [np.uint8(0)], [0]
+    for k in range(n):
+        if targets[k] < 0:
+            continue
+        places_k, seconds_k, ferry_k = _climb(targets[k], down_ip, down_ix, down_w, down_f, level)
+        for i in range(places_k.shape[0]):
+            p = places_k[i]
+            if level[p] < 0:
+                c = np.int64(np.searchsorted(core_ids, np.int32(p)))
+                who.append(k)
+                rest.append(seconds_k[i])
+                last.append(ferry_k[i])
+                then.append(first.get(c, 0))
+                first[c] = len(who) - 1
+            elif p in below:
+                j = below[p]
+                t = seconds[j] + seconds_k[i]
+                if t < best[k]:
+                    best[k], flag[k] = t, ferry[j] | ferry_k[i]
+    worst = np.float32(np.inf)
+    settled = 0
+    while todo:
+        t, u = heapq.heappop(todo)
+        if t > limit:
+            break
+        if t > time[u]:
+            continue
+        j = first.get(u, 0)
+        while j > 0:
+            k = who[j]
+            if t + rest[j] < best[k]:
+                best[k], flag[k] = t + rest[j], by[u] | last[j]
+            j = then[j]
+        settled += 1
+        if settled % 16 == 0 or u in first:  # not every time: it goes over all the targets
+            worst = np.float32(0)
+            for k in range(n):
+                if targets[k] >= 0:
+                    worst = max(worst, best[k])
+        if t >= worst:
+            break
+        for e in range(ip[u], ip[u + 1]):
+            v, nt = np.int64(ix[e]), t + w[e]
+            if nt <= limit and (v not in time or nt < time[v]):
+                time[v], by[v] = nt, by[u] | f[e]
+                heapq.heappush(todo, (nt, v))
+    out = np.zeros(n, np.float32)
+    for k in range(n):
+        if best[k] <= limit:
+            out[k] = best[k] + 1
+    return out, flag
+
+
+@njit(cache=True, nogil=True)
 def _search_core(ip, ix, w, f, starts, start_s, start_f, limit, dist, ferry, ends, end_s, extra):
     """Shortest times over the core from several starts, up to ``limit``.
 
@@ -261,6 +340,7 @@ class _Side:
         self.up, self.down, self.core = (links_of(files, name) for name in (up, down, core))
         self.n_core = len(core_ids)
         self.at = Lookup()
+        self.core_ids = core_ids
         self.at.add(core_ids)
         name = "base_back" if back else "base_out"
         self.base = Layer(*(files[f"{name}_{k}"] for k in ("places", "ip", "ix", "w", "f")))
@@ -304,6 +384,12 @@ class _Side:
         below = at >= self.n_core
         found.dist[at[below]], found.ferry[at[below]] = seconds[below] + 1, ferry[below]
         return found
+
+    def nearby(self, start: int, targets: np.ndarray, limit: float
+               ) -> tuple[np.ndarray, np.ndarray]:
+        """(seconds + 1, or 0 if not within ``limit``; ferry) at a few places near ``start``."""
+        return _nearby(start, targets.astype(np.int64), *self.up, *self.down, *self.core,
+                       self.core_ids, self.level, np.float32(limit))
 
     def work_out(self, found: Found, limit: float, rows: np.ndarray | None = None) -> None:
         """Fill in the times below the core, all of them or what ``rows`` need.
@@ -370,6 +456,7 @@ def compile_kernels() -> None:
                    ("ix", file([], np.int32)), ("w", file([], np.float32)),
                    ("f", file([], np.uint8)))}
     side = _Side(files, files["core_ids"], False, np.array([0]))
+    side.nearby(0, np.array([2, -1]), 9.0)
     found = side.search(0, 9.0, 1, 1.0)
     side.work_out(found, 9.0, np.array([2]))
     side.work_out(found, 9.0)

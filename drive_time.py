@@ -461,6 +461,7 @@ class DriveTimeGraph:
         d = Path(graph_dir)
         self.graph_dir = d
         self.meta = json.loads((d / "meta.json").read_text())
+        self._roads: RoadShortcuts | None = None  # see prepare
 
         def load(name: str) -> np.ndarray:
             return np.asarray(np.load(d / f"{name}.npy", mmap_mode="r"))
@@ -744,6 +745,7 @@ class DriveTimeGraph:
         ends, boarding = access.ends(), self._boarding(access).node
         targets = np.unique(np.concatenate([ends.u, ends.v, ends.land, ends.land_sink, boarding]))
         roads = RoadShortcuts(self.graph_dir / SHORTCUTS, targets[targets >= 0])
+        self._roads = roads
         out, back = (_Ends(side.at(ends.u), side.at(ends.v), side.at(ends.land),
                            side.at(ends.land_sink)) for side in (roads.out, roads.back))
         access.by_shortcuts = _ByShortcuts(roads, out, back, roads.out.at(boarding),
@@ -817,8 +819,16 @@ class DriveTimeGraph:
         # reached by u and left by v.
         ends, rest = (access.v, access.tv) if reverse else (access.u, access.tu)
         on_road = ends >= 0
-        at = self._search(start, max_seconds, access, reverse=reverse,
-                          wanted=(ends[on_road], rest[on_road]))
+        if self._roads is not None:
+            n = len(access.u)
+            side = self._roads.back if reverse else self._roads.out
+            seconds, ferry = side.nearby(start, np.concatenate([access.u, access.v]), max_seconds)
+            none, no = np.zeros(n, np.float32), np.zeros(n, np.uint8)
+            at = _AtNodes(du=seconds[:n], fu=ferry[:n] & 1, dv=seconds[n:], fv=ferry[n:] & 1,
+                          dl=none, fl=no, ds=none)
+        else:
+            at = self._search(start, max_seconds, access, reverse=reverse,
+                              wanted=(ends[on_road], rest[on_road]))
         reach, _ = self._access_times(at, access, start, max_seconds, reverse,
                                       landing=np.zeros(len(access.u), bool))
         reach.seconds = reach.seconds + offset

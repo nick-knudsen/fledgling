@@ -126,6 +126,29 @@ def test_route_detours_match_a_search_over_every_road(town, monkeypatch, few, ex
             np.testing.assert_array_equal(getattr(a, field)[reached], getattr(b, field)[reached])
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("minutes", [4, 25, 200])
+def test_drives_between_hotspots_match_a_search_over_every_road(town, monkeypatch, minutes,
+                                                                reverse):
+    graph, plain, quick = _both(town)
+    rng = np.random.default_rng(minutes)
+    compared = 0
+    for _ in range(30):
+        rows = rng.choice(640, 25, replace=False)  # some aren't in the graph
+        b = graph.hotspot_times(quick.subset(rows), 0, minutes * 60, reverse)
+        with monkeypatch.context() as m:
+            m.setattr(graph, "_roads", None)
+            a = graph.hotspot_times(plain.subset(rows), 0, minutes * 60, reverse)
+        if a is None:
+            assert b is None
+            continue
+        _same(a.seconds, b.seconds, minutes * 60)
+        reached = np.isfinite(a.seconds) & np.isfinite(b.seconds)
+        np.testing.assert_array_equal(a.by_ferry[reached], b.by_ferry[reached])
+        compared += reached.sum() - 1
+    assert compared
+
+
 def test_shortcuts_from_another_build_are_ignored(town):
     graph, *hotspots = town
     done = graph.graph_dir / road_shortcuts.FOLDER / "done.json"
@@ -144,10 +167,11 @@ def test_nothing_left_to_compile_for_a_prepared_graph(town):
     drive_time.compile_kernels()
     kernels: list[Any] = [
         road_shortcuts._climb, road_shortcuts._search_core, road_shortcuts._work_out,
-        road_shortcuts._rows_above, road_shortcuts.places_above]
+        road_shortcuts._rows_above, road_shortcuts.places_above, road_shortcuts._nearby]
     before = [len(k.signatures) for k in kernels]
     graph, _, quick = _both(town)
     for minutes in (3, 200):
         graph.reachable(44.2, -72.7, minutes * 60, quick)
         graph.route_detours(44.05, -72.9, 44.4, -72.5, minutes * 60, quick)
+        graph.hotspot_times(quick.subset(np.arange(30)), 0, minutes * 60)
     assert [len(k.signatures) for k in kernels] == before
