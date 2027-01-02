@@ -640,3 +640,128 @@ def test_kernels_compiled_ahead_fit_a_built_graph(tmp_path, older):
     # Anything compiled now would hold up the first search after a deploy.
     assert [set(k.signatures) - known for k, known in zip(kernels, before, strict=True)] == [
         set(), set()]
+
+
+# --- Delays: traffic lights, signs, crossings and bends ---------------------
+
+# A 2.2 km road east along 44N in four parts, with a side road at each junction
+# (nodes 3 and 5), and a hairpin road off its west end.
+DELAY_XML = """<?xml version='1.0' encoding='UTF-8'?>
+<osm version="0.6">
+  <node id="1" lat="44.0" lon="-73.0000" version="1"/>
+  <node id="2" lat="44.0" lon="-72.9950" version="1"><tag k="highway" v="crossing"/></node>
+  <node id="3" lat="44.0" lon="-72.9900" version="1"><tag k="highway" v="traffic_signals"/></node>
+  <node id="4" lat="44.0" lon="-72.9850" version="1"><tag k="highway" v="stop"/></node>
+  <node id="5" lat="44.0" lon="-72.9800" version="1"/>
+  <node id="6" lat="44.0" lon="-72.9750" version="1">
+    <tag k="highway" v="crossing"/><tag k="crossing" v="unmarked"/></node>
+  <node id="7" lat="44.0" lon="-72.9700" version="1"/>
+  <node id="8" lat="44.01" lon="-72.9900" version="1"/>
+  <node id="9" lat="44.01" lon="-72.9800" version="1"/>
+  <node id="21" lat="43.9950" lon="-73.0000" version="1"/>
+  <node id="22" lat="43.9950" lon="-72.9999" version="1"/>
+  <node id="23" lat="43.9990" lon="-72.9999" version="1"/>
+  <way id="10" version="1">
+    <nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="5"/><nd ref="6"/><nd ref="7"/>
+    <tag k="highway" v="secondary"/>
+  </way>
+  <way id="11" version="1"><nd ref="3"/><nd ref="8"/><tag k="highway" v="residential"/></way>
+  <way id="12" version="1"><nd ref="5"/><nd ref="9"/><tag k="highway" v="residential"/></way>
+  <way id="13" version="1"><nd ref="1"/><nd ref="21"/><nd ref="22"/><nd ref="23"/>
+    <tag k="highway" v="secondary"/></way>
+</osm>
+"""
+DELAYS = {"signal": 10.0, "stop": 6.0, "yield": 2.0, "crossing": 1.0, "curves": 1.0}
+
+
+@pytest.fixture(scope="module")
+def delay_build(tmp_path_factory):
+    d = tmp_path_factory.mktemp("delays")
+    (d / "net.osm").write_text(DELAY_XML)
+    con = duckdb.connect(str(d / "hotspots.duckdb"))
+    con.execute("CREATE TABLE hotspots AS SELECT 1::BIGINT AS locality_id, "
+                "44.0005 AS latitude, -72.9870 AS longitude")
+    con.close()
+
+    def build(name, model=None):
+        build_drive_graph.build(str(d / "net.osm"), str(d / "hotspots.duckdb"), str(d / name),
+                                with_locations=True, min_component_nodes=1, model=model)
+        return d / name
+
+    build("plain")
+    build("delayed", {**build_drive_graph.default_model(), "delays": DELAYS})
+    return d
+
+
+def _pieces(folder):
+    """{(from, to) OSM node ids: row} of a build's road pieces, and its files."""
+    art = folder.with_name(folder.name + "-build-artifacts")
+    files = {p.stem: np.load(p) for p in art.glob("*.npy")}
+    ids = files["node_osm_ids"]
+    return {(int(ids[u]), int(ids[v])): i for i, (u, v) in
+            enumerate(zip(files["piece_u"], files["piece_v"], strict=True))}, files
+
+
+def test_builder_records_controls_bends_and_density(delay_build):
+    row, files = _pieces(delay_build / "plain")
+    # Halves: [signals, stops, yields, crossings].
+    controls = {k: files["piece_controls"][i].tolist() for k, i in row.items()}
+    assert controls[(1, 3)] == [1, 0, 0, 2]  # half the light, the whole crossing
+    assert controls[(3, 5)] == [1, 1, 0, 0]  # a stop sign faces one way
+    assert controls[(5, 7)] == [0, 0, 0, 0]  # an unmarked crossing doesn't count
+    assert controls[(3, 8)] == [1, 0, 0, 0]
+    curves = files["piece_curves"]
+    assert curves[row[(1, 3)]].sum() == 0  # straight
+    assert curves[row[(1, 23)]][0] > 0  # the hairpin's corners are in the slowest band
+    assert (files["piece_density"] > 0).all()
+
+
+def test_delays_change_times_by_what_was_recorded(delay_build):
+    row, plain = _pieces(delay_build / "plain")
+    row2, delayed = _pieces(delay_build / "delayed")
+    extra = {k: delayed["piece_t"][row2[k]] - plain["piece_t"][i] for k, i in row.items()}
+    assert extra[(1, 3)] == pytest.approx(5 + 1, abs=1e-3)
+    assert extra[(3, 5)] == pytest.approx(5 + 3, abs=1e-3)
+    assert extra[(5, 7)] == pytest.approx(0, abs=1e-3)
+    assert 2 < extra[(1, 23)] < 30
+
+
+def test_reweighting_with_delays_matches_building_with_them(delay_build, tmp_path):
+    import reweight_drive_graph
+
+    model = {**build_drive_graph.default_model(), "delays": DELAYS}
+    out = tmp_path / "reweighted"
+    reweight_drive_graph.reweight(delay_build / "plain", model, out)
+    for name in ("weights", "rev_weights"):
+        np.testing.assert_allclose(np.load(out / f"{name}.npy"),
+                                   np.load(delay_build / "delayed" / f"{name}.npy"), rtol=1e-5)
+    a, b = np.load(out / "hotspots.npz"), np.load(delay_build / "delayed" / "hotspots.npz")
+    for k in ("tu", "tv"):
+        np.testing.assert_allclose(a[k], b[k], rtol=1e-4, atol=1e-3)
+
+
+def test_delays_need_a_graph_that_recorded_them(delay_build, tmp_path):
+    import shutil
+
+    import reweight_drive_graph
+
+    shutil.copytree(delay_build / "plain", tmp_path / "old")
+    art = tmp_path / "old-build-artifacts"
+    shutil.copytree(delay_build / "plain-build-artifacts", art)
+    (art / "piece_controls.npy").unlink()
+    with pytest.raises(RuntimeError, match="before the builder recorded"):
+        reweight_drive_graph.reweight(
+            tmp_path / "old", {**build_drive_graph.default_model(), "delays": DELAYS},
+            tmp_path / "out")
+
+
+@pytest.mark.parametrize("step_m", [3.0, 12.0, 40.0])
+def test_bend_speed_follows_the_radius_however_it_is_drawn(step_m):
+    radius = 60.0
+    a = np.arange(0, 2.5, step_m / radius)
+    lat = 44.0 + radius * np.sin(a) / 111_195.0
+    lon = -73.0 + radius * np.cos(a) / (111_195.0 * np.cos(np.radians(44.0)))
+    cum = np.arange(len(a)) * 2 * radius * np.sin(step_m / radius / 2)
+    kmh = build_drive_graph._bend_kmh(cum, lat, lon)
+    middle = kmh[len(a) // 2]
+    assert middle == pytest.approx(3.6 * np.sqrt(build_drive_graph.CURVE_ACCEL * radius), rel=0.12)

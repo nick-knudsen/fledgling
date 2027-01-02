@@ -24,6 +24,7 @@ import math
 import re
 import shutil
 import time
+from array import array
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,7 +32,7 @@ import duckdb
 import numpy as np
 import osmium
 from country_grid import country_at, load_country_grid
-from numba import njit
+from numba import njit, prange
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
@@ -86,6 +87,31 @@ BATCH_WAYS = 200_000
 # A posted limit above this (100 mph is 161) is a typo in the map, and the
 # road gets its class's default speed. Texas had a few links near 3,000 km/h.
 MAX_POSTED_KMH = 165.0
+
+# --- What slows drivers down ------------------------------------------------
+# Recorded for every road piece in the build artifacts, so delays for them can be
+# added or changed with reweight_drive_graph.py, without reading the map again.
+# Controls are counted in halves: a junction's control counts half on each piece
+# that meets there, so driving through it costs the whole delay once.
+CONTROLS = ["signal", "stop", "yield", "crossing"]
+# Set on a control that faces one direction of traffic.
+ONE_WAY_CONTROL = 8
+# Crossings drivers needn't slow for.
+QUIET_CROSSINGS = {"unmarked", "no", "informal"}
+# Bends: the share of a piece (in 1/255) that can only be driven at up to each of
+# these speeds (km/h), at CURVE_ACCEL sideways. Straighter parts aren't counted.
+CURVE_MAX_KMH = [25.0, 40.0, 55.0, 75.0]
+# What a part in each band is driven at.
+CURVE_KMH = [18.0, 32.0, 47.0, 65.0]
+CURVE_ACCEL = 2.5  # m/s2
+# A bend is measured between the points this far along the road on either side,
+# so that small wobbles in the drawing don't count; further, up to the second
+# distance, where the road is drawn with points further apart.
+CURVE_REACH_M = 15.0
+CURVE_MAX_REACH_M = 40.0
+# Plain forms of the above for the compiled functions.
+_N_CONTROLS = len(CONTROLS)
+_CURVE_LIMITS = np.array(CURVE_MAX_KMH)
 
 
 def parse_maxspeed(v: str | None) -> float | None:
@@ -157,6 +183,26 @@ def _class_tables(model: dict) -> tuple[np.ndarray, np.ndarray]:
             default[i] = speeds.get(base, 1.0)
         factor[i] = f.get(base, f.get("default", 1.0)) if isinstance(f, dict) else f
     return default, factor
+
+
+def piece_delays(speed_kmh: np.ndarray, length_m: np.ndarray, controls: np.ndarray,
+                 curves: np.ndarray, model: dict) -> np.ndarray:
+    """Seconds each road piece takes beyond driving its length at ``speed_kmh``.
+
+    ``model["delays"]`` holds seconds per control (see ``CONTROLS``) and
+    ``"curves"``: how much of the time lost in bends counts (0 to 1). A model
+    without it has no delays.
+    """
+    d = model.get("delays") or {}
+    out = np.zeros(len(speed_kmh))
+    for i, name in enumerate(CONTROLS):
+        if d.get(name):
+            out += controls[:, i] * (d[name] / 2)
+    if d.get("curves"):
+        for i, kmh in enumerate(CURVE_KMH):
+            slower = np.maximum(3.6 / kmh - 3.6 / speed_kmh, 0.0)
+            out += d["curves"] * length_m * (curves[:, i] / 255.0) * slower
+    return out
 
 
 def _model_tables(model: dict, countries: list[str] | None = None
@@ -327,6 +373,52 @@ def _batch(ids, lats, lons, offsets, speed, oneway, ferry, cls, maxsp, cap):
             np.array(ferry, np.float64), cls_a, ms_a, cap_a, country)
 
 
+def control_code(tags) -> int:
+    """1 + the index in ``CONTROLS`` of what a node makes drivers do, plus
+    ``ONE_WAY_CONTROL`` if it faces one direction; 0 for nothing."""
+    hw = tags.get("highway")
+    if hw == "traffic_signals":
+        facing = tags.get("traffic_signals:direction") or tags.get("direction")
+        return 1 | (ONE_WAY_CONTROL if facing in {"forward", "backward"} else 0)
+    if hw == "stop":
+        # Nearly always drawn on the approach it applies to, often untagged.
+        return 2 | (0 if tags.get("stop") == "all" else ONE_WAY_CONTROL)
+    if hw == "give_way":
+        return 3 | ONE_WAY_CONTROL
+    if hw == "mini_roundabout":
+        return 3
+    if hw == "crossing" and tags.get("crossing") not in QUIET_CROSSINGS:
+        return 4
+    return 0
+
+
+def read_controls(pbf: str) -> tuple[np.ndarray, np.ndarray]:
+    """(sorted OSM node ids, control codes) of every control in the file."""
+    fp = osmium.FileProcessor(pbf, osmium.osm.NODE).with_filter(osmium.filter.TagFilter(
+        *(("highway", v) for v in ("traffic_signals", "stop", "give_way", "mini_roundabout",
+                                   "crossing"))))
+    ids, codes = array("q"), array("B")
+    for node in fp:
+        code = control_code(node.tags)
+        if code:
+            ids.append(node.id)
+            codes.append(code)
+    ids_a, codes_a = np.array(ids, np.int64), np.array(codes, np.uint8)
+    order = np.argsort(ids_a, kind="stable")
+    return ids_a[order], codes_a[order]
+
+
+@njit(cache=True, parallel=True)
+def _codes_at(ids, control_ids, control_codes):
+    """Each node's control code, 0 if it has none."""
+    out = np.zeros(ids.shape[0], np.uint8)
+    for i in prange(ids.shape[0]):
+        k = np.searchsorted(control_ids, ids[i])
+        if k < control_ids.shape[0] and control_ids[k] == ids[i]:
+            out[i] = control_codes[k]
+    return out
+
+
 # --- Pass 1: intersection bitmaps -------------------------------------------
 
 
@@ -367,13 +459,55 @@ def _haversine_m(lat1, lon1, lat2, lon2):
 
 
 @njit(cache=True)
-def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
+def _point_along(cum_m, x, y, at, j):
+    """The point ``at`` metres along a way, looking outwards from vertex ``j``."""
+    k = j
+    if at <= cum_m[j]:
+        while k > 1 and cum_m[k - 1] > at:
+            k -= 1
+        a, b = max(k - 1, 0), k
+    else:
+        while k < cum_m.shape[0] - 2 and cum_m[k + 1] < at:
+            k += 1
+        a, b = k, k + 1
+    span = cum_m[b] - cum_m[a]
+    f = (at - cum_m[a]) / span if span > 0 else 0.0
+    return x[a] + f * (x[b] - x[a]), y[a] + f * (y[b] - y[a])
+
+
+@njit(cache=True)
+def _bend_kmh(cum_m, wlat, wlon):
+    """Speed each vertex of a way can be driven at, inf where it's near straight."""
+    k = cum_m.shape[0]
+    out = np.full(k, np.inf)
+    if k < 3:
+        return out
+    east = 111_195.0 * math.cos(math.radians(wlat[0]))
+    x, y = (wlon - wlon[0]) * east, (wlat - wlat[0]) * 111_195.0
+    for j in range(1, k - 1):
+        drawn = min(cum_m[j] - cum_m[j - 1], cum_m[j + 1] - cum_m[j], CURVE_MAX_REACH_M)
+        reach = min(max(CURVE_REACH_M, drawn), cum_m[j], cum_m[k - 1] - cum_m[j])
+        if reach < CURVE_REACH_M / 3:
+            continue
+        x0, y0 = _point_along(cum_m, x, y, cum_m[j] - reach, j)
+        x1, y1 = _point_along(cum_m, x, y, cum_m[j] + reach, j)
+        ax, ay, bx, by = x[j] - x0, y[j] - y0, x1 - x[j], y1 - y[j]
+        turn = abs(math.atan2(ax * by - ay * bx, ax * bx + ay * by))
+        if turn > 0.01:
+            out[j] = 3.6 * math.sqrt(CURVE_ACCEL * reach / turn)
+    return out
+
+
+@njit(cache=True)
+def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi, codes):
     """Split ways at intersections.
 
     Returns per-piece arrays (u_osm, v_osm, seconds, oneway, is_ferry,
     u_lat, u_lon, v_lat, v_lon), per-point arrays (piece index, seconds from
     piece start, lat, lon) for every shape point on non-ferry pieces, each
-    piece's way index within the batch, and each piece's length in metres. Ways tagged
+    piece's way index within the batch, each piece's length in metres, and its
+    controls and bends (see ``CONTROLS`` and ``CURVE_MAX_KMH``). Times leave out
+    any delays. ``codes`` holds each node's ``control_code``. Ways tagged
     oneway=-1 are reversed so every piece permits travel u -> v.
     """
     n_ways = offsets.shape[0] - 1
@@ -386,6 +520,9 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
     p_coords = np.empty((n_pts, 4), np.float64)
     p_way = np.empty(n_pts, np.int32)
     p_len = np.empty(n_pts, np.float64)
+    p_controls = np.zeros((n_pts, _N_CONTROLS), np.uint8)
+    p_curves = np.zeros((n_pts, _CURVE_LIMITS.shape[0]), np.uint8)
+    curve_m = np.zeros(_CURVE_LIMITS.shape[0], np.float64)
     # Intersection points are emitted once per adjacent piece, so output
     # points <= n_pts + n_pieces <= 2 * n_pts.
     pt_piece = np.full(2 * n_pts, -1, np.int64)
@@ -419,6 +556,7 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
             scale = dur / cum[k - 1]
             for j in range(k):
                 cum[j] *= scale
+        bend_kmh = np.full(k, np.inf) if is_ferry else _bend_kmh(cum_m, wlat, wlon)
         start = 0
         for j in range(1, k):
             nid = wid[j]
@@ -437,6 +575,30 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
             p_coords[n_pieces, 2] = wlat[j]
             p_coords[n_pieces, 3] = wlon[j]
             if not is_ferry:
+                curve_m[:] = 0.0
+                for q in range(start, j + 1):
+                    code = codes[b - 1 - q if rev else a + q]
+                    if code:
+                        at_end = q in (start, j)
+                        facing = (code & ONE_WAY_CONTROL) and oneway[w] == 0
+                        c = (code & 7) - 1
+                        # Halves. One that faces one way on a two-way road
+                        # averages out to half for each direction.
+                        halves = 1 if at_end or facing else 2
+                        p_controls[n_pieces, c] = min(p_controls[n_pieces, c] + halves, 255)
+                    for band in range(curve_m.shape[0]):
+                        if bend_kmh[q] <= _CURVE_LIMITS[band]:
+                            if q > start:
+                                curve_m[band] += min((cum_m[q] - cum_m[q - 1]) / 2,
+                                                     CURVE_MAX_REACH_M)
+                            if q < j:
+                                curve_m[band] += min((cum_m[q + 1] - cum_m[q]) / 2,
+                                                     CURVE_MAX_REACH_M)
+                            break
+                if p_len[n_pieces] > 0:
+                    for band in range(curve_m.shape[0]):
+                        p_curves[n_pieces, band] = int(
+                            255 * min(curve_m[band] / p_len[n_pieces], 1.0) + 0.5)
                 for q in range(start, j + 1):
                     pt_piece[n_out_pts] = n_pieces
                     pt_t[n_out_pts] = cum[q] - cum[start]
@@ -448,7 +610,21 @@ def _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry_dur, multi):
     return (p_u[:n_pieces], p_v[:n_pieces], p_t[:n_pieces], p_ow[:n_pieces],
             p_ferry[:n_pieces], p_coords[:n_pieces],
             pt_piece[:n_out_pts], pt_t[:n_out_pts], pt_lat[:n_out_pts], pt_lon[:n_out_pts],
-            p_way[:n_pieces], p_len[:n_pieces])
+            p_way[:n_pieces], p_len[:n_pieces], p_controls[:n_pieces], p_curves[:n_pieces])
+
+
+def _cut_with_delays(ids, lat, lon, offsets, speed, oneway, ferry, multi, controls, model):
+    """``_cut_ways`` with the model's delays in its times, the shape points' too
+    (spread evenly over their piece, as ``reweight_drive_graph.py`` does)."""
+    cut = list(_cut_ways(ids, lat, lon, offsets, speed, oneway, ferry, multi,
+                         _codes_at(ids, *controls)))
+    if model.get("delays"):
+        driving = cut[2]
+        delay = np.where(cut[4], 0.0,
+                         piece_delays(speed[cut[10]], cut[11], cut[12], cut[13], model))
+        cut[2] = driving + delay
+        cut[7] = cut[7] * (cut[2] / driving)[cut[6]]
+    return cut
 
 
 def _xyz(lat, lon):
@@ -457,6 +633,23 @@ def _xyz(lat, lon):
 
 
 # --- Assembly ---------------------------------------------------------------
+
+
+@njit(cache=True)
+def _junction_density(qy, qx, lat):
+    """Road junctions per km2 in each node's ~1km grid cell. Nodes must be in
+    Morton order on that grid, which puts a cell's nodes together."""
+    n = qy.shape[0]
+    out = np.empty(n, np.uint16)
+    i = 0
+    while i < n:
+        j = i
+        while j < n and qy[j] == qy[i] and qx[j] == qx[i]:
+            j += 1
+        km2 = 1.112 * 1.112 * max(math.cos(math.radians(lat[i])), 0.01)
+        out[i:j] = min((j - i) / km2, 65535.0)
+        i = j
+    return out
 
 
 @njit(cache=True)
@@ -625,6 +818,9 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
 
+    controls = read_controls(pbf)
+    log(f"{len(controls[0]):,} traffic lights, stop and give way signs, and crossings")
+
     # Pass 1
     seen = np.zeros(1 << 20, np.uint8)
     multi = np.zeros(1 << 20, np.uint8)
@@ -644,7 +840,8 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     for (ids, lat, lon, offsets, speed, oneway, ferry,
          w_cls, *_) in iter_way_batches(pbf, with_locations):
         multi = _ensure_size(multi, int(ids.max()))
-        cut = _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry, multi)
+        cut = _cut_with_delays(ids, lat, lon, offsets, speed, oneway, ferry, multi, controls,
+                               model)
         p_u, p_v, p_t, p_ow, p_ferry, p_coords = cut[:6]
         p_way = cut[10]
         p_foot = w_cls[p_way] == CLASS_ID["foot_ferry"]
@@ -696,6 +893,7 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     node_lat, node_lon = node_lat[order], node_lon[order]
     node_osm = node_osm[order]
     pu, pv = rank[pu], rank[pv]
+    np.save(tmp / "_density.npy", _junction_density(qy[order], qx[order], node_lat))
     del order, rank, qy, qx
 
     # Passenger-ferry landings: each end of a passenger ferry gets an extra
@@ -831,17 +1029,21 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     piece_base = 0
     a_country = np.zeros(n_pieces, np.uint16)
     a_ferry_s = np.full(n_pieces, -1.0, np.float32)
+    a_controls = np.zeros((n_pieces, len(CONTROLS)), np.uint8)
+    a_curves = np.zeros((n_pieces, len(CURVE_MAX_KMH)), np.uint8)
     for (ids, lat, lon, offsets, speed, oneway, ferry,
          w_cls, w_maxspeed, w_cap, w_country) in iter_way_batches(pbf, with_locations):
-        cut = _cut_ways(ids, lat, lon, offsets, speed, oneway, ferry, multi)
+        cut = _cut_with_delays(ids, lat, lon, offsets, speed, oneway, ferry, multi, controls,
+                               model)
         n_batch_pieces = len(cut[0])
-        pt_piece, pt_t, pt_lat, pt_lon, p_way, p_len = cut[6:]
+        pt_piece, pt_t, pt_lat, pt_lon, p_way, p_len, p_controls, p_curves = cut[6:]
         sl = slice(piece_base, piece_base + n_batch_pieces)
         a_cls[sl] = w_cls[p_way]
         a_maxspeed[sl] = w_maxspeed[p_way]
         a_cap[sl] = w_cap[p_way]
         a_country[sl] = w_country[p_way]
         a_len[sl] = p_len
+        a_controls[sl], a_curves[sl] = p_controls, p_curves
         # Crossing time from the ferry's duration tag (-1: none, use ferry_kmh).
         a_ferry_s[sl] = np.where(cut[4] & (ferry[p_way] > 0), cut[2], -1.0)
         del cut
@@ -915,6 +1117,8 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
     # Not part of the graph. (node_osm stays readable: the mapping outlives the name.)
     (tmp / "_node_osm.npy").unlink()
+    density = np.load(tmp / "_density.npy")
+    (tmp / "_density.npy").unlink()
     if out.exists():
         shutil.rmtree(out)
     tmp.rename(out)
@@ -929,7 +1133,10 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
     for name, arr in {"piece_u": pu, "piece_v": pv, "piece_oneway": p_ow, "piece_ferry": p_ferry,
                       "piece_t": p_t, "piece_len_m": a_len, "piece_class": a_cls,
                       "piece_maxspeed": a_maxspeed, "piece_cap": a_cap,
-                      "piece_country": a_country, "piece_ferry_s": a_ferry_s}.items():
+                      "piece_country": a_country, "piece_ferry_s": a_ferry_s,
+                      "piece_controls": a_controls, "piece_curves": a_curves,
+                      # The denser end's: how built-up the area is.
+                      "piece_density": np.maximum(density[pu], density[pv])}.items():
         np.save(artifacts / f"{name}.npy", arr)
     np.save(artifacts / "node_landing.npy", landing_of)  # road node -> its landing, or -1
     # Walking links to ferry terminals (not road pieces; reweighting keeps them).
@@ -940,7 +1147,8 @@ def build(pbf: str, db_path: str, out_dir: str, with_locations: bool = False,
              frac=np.where(road, best_t[has] / np.maximum(p_t[bp], 1e-6), 0).astype(np.float32))
     (artifacts / "meta.json").write_text(json.dumps(
         {"graph_built_at": meta["built_at"], "source_pbf": meta["source_pbf"],
-         "classes": CLASSES, "countries": codes or [""]}, indent=2))
+         "classes": CLASSES, "countries": codes or [""], "controls": CONTROLS,
+         "curve_max_kmh": CURVE_MAX_KMH}, indent=2))
     log(f"wrote {out}")
     return meta
 

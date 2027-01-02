@@ -30,6 +30,8 @@ Entries from before 1.0.0 are grouped by date only.
 - The sidebar no longer shows the green coordinates under a chosen starting point or destination.
 
 ### Internal
+- The road graph builder records traffic lights, stop and give way signs, crossings, bends and how built-up each road's
+  surroundings are, and a speed model can add delays for them (`delays`). Off by default, so drive times are unchanged.
 - Added `POST /api/route-plan` for birding along a route: an origin, a destination and a total extra time in, one
   suggested set of stops out (in driving order, each with its stay, the time it takes from the budget and the
   expected targets lost without it), plus alternatives to swap in. `pinned_stops` (with an optional stay) and

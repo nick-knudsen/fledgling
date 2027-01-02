@@ -25,6 +25,7 @@ from build_drive_graph import (
     FERRY_WAIT_S,
     default_model,
     directed_edges,
+    piece_delays,
     piece_speeds,
 )
 from numba import njit
@@ -77,6 +78,12 @@ def piece_times(artifacts: Path, model: dict) -> np.ndarray:
     speed = piece_speeds(load("piece_class"), load("piece_maxspeed"), load("piece_cap"), model,
                          country, countries)
     t = np.maximum(load("piece_len_m") / (speed / 3.6), 0.01)
+    if model.get("delays"):
+        if not (artifacts / "piece_controls.npy").exists():
+            raise RuntimeError("the model has delays, but this graph was built before the "
+                               "builder recorded traffic lights, signs and bends")
+        t = t + piece_delays(speed, load("piece_len_m"), load("piece_controls"),
+                             load("piece_curves"), model)
     ferry = load("piece_ferry")
     if not (artifacts / "piece_ferry_s.npy").exists():
         return np.where(ferry, load("piece_t"), t).astype(np.float32)  # older builds
