@@ -15,6 +15,7 @@ Entries from before 1.0.0 are grouped by date only.
   adds or updates them in seconds.
 - `notebooks/hotspot_names_eda.py`, a Marimo notebook, and `scripts/hotspot_access_names_eda.py` count how hotspot names
   say restricted access, private, general area, stakeout or pelagic, in any language, to settle those flags' patterns.
+  With `--sampling`, the script also compares finding pelagic hotspots by name and by eBird's pelagic protocol.
 
 ## 1.5.0 - 2027-01-02
 

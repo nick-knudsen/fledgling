@@ -211,7 +211,8 @@ names. The patterns are in `frequency_data_pipeline.py`:
 A name can have several: "(Private/Restricted Access)" is both private and restricted. "Private" as part of a name, such
 as "Little Private Beach", isn't flagged. Neither are pelagic
 hotspots named only for the place, such as "Veatch Canyon": finding those takes the share of a hotspot's checklists that
-use the pelagic protocol, which the database doesn't keep, or its distance from the coast. The flags are data only: nothing filters on them yet.
+use the pelagic protocol, which the database doesn't keep (the EDA below can compare it), or its distance from the
+coast. The flags are data only: nothing filters on them yet.
 
 The patterns are English for now. Names in other languages say the same things ("acceso restringido"), so before they're
 settled, run the name EDA on the world database:
@@ -222,6 +223,16 @@ uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out dat
 
 It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases around words for each
 flag from lists in many languages and scripts, and what the current patterns already catch. It also takes an EBD file.
+
+With `--sampling` and eBird's sampling event file, it also counts each hotspot's pelagic-protocol checklists and compares
+finding pelagic hotspots by name, by protocol, by either and by both, at several cuts, with the hotspots each one adds:
+
+```bash
+uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out data/eda/hotspot-names \
+    --sampling data/ebd_sampling_relFeb-2026.txt
+```
+
+It reads that file once and keeps the counts in `--out`, so a later run is quick.
 
 ## Test runs on one state
 

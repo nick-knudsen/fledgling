@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 
 import duckdb
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import hotspot_access_names_eda as eda  # noqa: E402
@@ -74,3 +75,54 @@ def test_writes_report_and_csvs(tmp_path):
     assert "## Bracketed tags that look like private" in text
     assert "## Bracketed tags that look like pelagic" in text
     assert (tmp_path / "out" / "phrases.csv").exists()
+
+
+def _sampling(tmp_path: Path, protocol_column: str = "PROTOCOL NAME") -> Path:
+    """Checklists at hotspots 1 (canyon at sea, all pelagic), 2 (named pelagic, none
+    by protocol), 3 (shore, one of ten pelagic) and 4 (too few to judge)."""
+    columns = ["LOCALITY ID", "LOCALITY TYPE", "OBSERVATION DATE", "SAMPLING EVENT IDENTIFIER",
+               protocol_column, "GROUP IDENTIFIER"]
+    rows = [("L1", "H", "eBird Pelagic Protocol", "")] * 6
+    rows += [("L2", "H", "Traveling", "")] * 8
+    rows += [("L3", "H", "Stationary", "")] * 9 + [("L3", "H", "eBird Pelagic Protocol", "")]
+    rows += [("L4", "H", "eBird Pelagic Protocol", "G7")] * 9  # one shared checklist
+    rows += [("L1", "H", "Incidental", "")] * 20 + [("L9", "P", "eBird Pelagic Protocol", "")]
+    path = tmp_path / "ebd_sampling_relFeb-2026.txt"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\t".join(columns) + "\t\n")
+        for i, (loc, kind, protocol, group) in enumerate(rows):
+            f.write("\t".join([loc, kind, "2020-05-01", f"S{i + 1}", protocol, group]) + "\t\n")
+    return path
+
+
+@pytest.mark.parametrize("column", ["PROTOCOL NAME", "PROTOCOL TYPE"])
+def test_compares_pelagic_by_name_and_protocol(tmp_path, column):
+    source = tmp_path / "combined.duckdb"
+    con = duckdb.connect(str(source))
+    con.execute("CREATE TABLE hotspots (locality_id BIGINT, locality VARCHAR, country VARCHAR, "
+                "latitude FLOAT, longitude FLOAT, synthetic BOOLEAN)")
+    con.executemany("INSERT INTO hotspots VALUES (?, ?, 'x', 0, 0, false)", [
+        (1, "Veatch Canyon"), (2, "Ocean City pelagic"), (3, "Lighthouse Pt."), (4, "Shoal"),
+        (5, "Empty pelagic")])
+    con.close()
+    sampling = _sampling(tmp_path, column)
+    out = tmp_path / "out"
+    counts = eda.protocol_counts(sampling, out)
+    result = eda.compare_pelagic(source, counts)
+
+    spots = result["pelagic"].set_index("locality_id")
+    assert set(spots.index) == {1, 2, 3, 4, 5}
+    assert (spots.loc[1, "checklists"], spots.loc[1, "pct_pelagic"]) == (6, 100)  # no Incidental
+    assert spots.loc[3, "pct_pelagic"] == 10
+    assert spots.loc[4, "checklists"] == 1
+    half = result["pelagic_rules"].set_index("pelagic_share").loc["50% or more"]
+    assert half.to_dict() == {"name_only_rule": 2, "protocol_rule": 1, "name_or_protocol": 3,
+                              "name_and_protocol": 0, "protocol_adds": 1}
+
+    result |= eda.analyse(source)
+    text = eda.write_outputs(result, source, out).read_text(encoding="utf-8")
+    adds = text.split("### Half or more pelagic")[1].split("###")[0]
+    assert "Veatch Canyon" in adds and "Shoal" not in adds
+    assert (out / "pelagic.csv").exists()
+    written = counts.stat().st_mtime_ns
+    assert eda.protocol_counts(sampling, out).stat().st_mtime_ns == written  # not read again

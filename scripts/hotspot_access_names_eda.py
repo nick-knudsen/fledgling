@@ -20,12 +20,24 @@ It doesn't guess languages. It counts three things:
    propiedad privada", "Parque Y--area geral").
 3. What the current filters catch, by country.
 
+With --sampling, eBird's sampling event file (one row per checklist), it also
+compares ways to find pelagic hotspots: by name, by the share of a hotspot's
+checklists that use the pelagic protocol, and by both:
+
+    uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb \\
+        --out data/eda/hotspot-names --sampling data/ebd_sampling_relFeb-2026.txt
+
+That reads the whole file once and keeps the counts per hotspot in --out, so a
+later run with the same file is quick.
+
 Each tag or phrase is marked with how much of it the current filters already
-match. Outputs, in --out: report.md, tags.csv and phrases.csv. Nothing is
-uploaded anywhere.
+match. Outputs, in --out: report.md, tags.csv and phrases.csv, and with
+--sampling pelagic.csv. Nothing is uploaded anywhere.
 """
 
 import argparse
+import gzip
+import os
 import sys
 from pathlib import Path
 
@@ -129,20 +141,28 @@ CATEGORIES = {
 }
 
 
-def names_sql(path: Path, con: duckdb.DuckDBPyConnection) -> str:
-    """A (locality, country) relation with one row per real eBird hotspot.
-    A .duckdb file is attached to `con` read-only as `src`."""
+# Shares of pelagic-protocol checklists to try as the cut for a pelagic hotspot.
+PELAGIC_CUTS = (0.1, 0.25, 0.5, 0.75, 0.9)
+# Below this many checklists a share says little, so only the name counts.
+MIN_CHECKLISTS = 5
+RECENT_YEARS = 10
+
+
+def names_sql(path: Path, con: duckdb.DuckDBPyConnection,
+              columns_sql: str = "locality, country") -> str:
+    """The distinct `columns_sql` of real eBird hotspots. A .duckdb file is
+    attached to `con` read-only as `src`."""
     if path.suffix == ".duckdb":
-        con.execute(f"ATTACH '{path}' AS src (READ_ONLY)")
+        con.execute(f"ATTACH IF NOT EXISTS '{path}' AS src (READ_ONLY)")
         columns = {r[0] for r in con.execute(
             "SELECT column_name FROM duckdb_columns() "
             "WHERE database_name = 'src' AND table_name = 'hotspots'").fetchall()}
         real = "WHERE NOT COALESCE(synthetic, false)" if "synthetic" in columns else ""
-        return f"SELECT DISTINCT locality, country FROM src.hotspots {real}"
+        return f"SELECT DISTINCT {columns_sql} FROM src.hotspots {real}"
     if path.suffix == ".parquet":
-        return (f"SELECT DISTINCT locality, country FROM read_parquet('{path}') "
+        return (f"SELECT DISTINCT {columns_sql} FROM read_parquet('{path}') "
                 "WHERE locality_type = 'H'")
-    return (f"SELECT DISTINCT locality, country FROM ({fdp.ebd_source_sql(path)}) "
+    return (f"SELECT DISTINCT {columns_sql} FROM ({fdp.ebd_source_sql(path)}) "
             "WHERE locality_type = 'H'")
 
 
@@ -209,6 +229,101 @@ def analyse(path: Path, top: int = 300) -> dict[str, pd.DataFrame]:
             "by_country": by_country}
 
 
+def protocol_counts(sampling: Path, out: Path) -> Path:
+    """Checklists per hotspot and year, and how many used the pelagic protocol,
+    from eBird's sampling event file (.txt or .txt.gz), as a Parquet file in
+    `out`. Kept there, named after the file and its size, because the world's
+    file is over 40 GB. A shared checklist counts once. Only the protocols the
+    pipeline keeps count, complete or not."""
+    out.mkdir(parents=True, exist_ok=True)
+    name = f"{sampling.name.split('.')[0]}_{sampling.stat().st_size}"
+    counts = out / f"protocol_counts_{name}.parquet"
+    if counts.exists():
+        return counts
+    opener = gzip.open if sampling.suffix == ".gz" else open
+    with opener(sampling, "rt", encoding="utf-8") as f:
+        header = f.readline().rstrip("\r\n").split("\t")
+    # Older releases call the column PROTOCOL TYPE.
+    protocol = next((c for c in ("PROTOCOL NAME", "PROTOCOL TYPE") if c in header), None)
+    if protocol is None or "LOCALITY ID" not in header:
+        raise SystemExit(f"{sampling} doesn't look like eBird's sampling event file")
+
+    def number(column: str) -> str:
+        return f"TRY_CAST(regexp_extract(\"{column}\", '(\\d+)$', 1) AS BIGINT)"
+
+    con = duckdb.connect()
+    fdp.configure(con, "3GB", str(out / "tmp"))
+    partial = counts.with_suffix(".partial")
+    con.execute(f"""COPY (
+        WITH checklists AS (
+            SELECT {number("LOCALITY ID")} AS locality_id,
+                COALESCE(-{number("GROUP IDENTIFIER")},
+                         {number("SAMPLING EVENT IDENTIFIER")}) AS checklist_id,
+                min(year(TRY_CAST("OBSERVATION DATE" AS DATE))) AS year,
+                bool_or("{protocol}" ILIKE '%pelagic%') AS pelagic
+            FROM read_csv('{sampling}', delim='\t', quote='', escape='', header=true,
+                          all_varchar=true, ignore_errors=true)
+            WHERE "LOCALITY TYPE" = 'H' AND ("{protocol}" ILIKE '%pelagic%'
+                OR (true {fdp.protocol_filter(f'"{protocol}"')}))
+            GROUP BY 1, 2
+        )
+        SELECT locality_id, year, count(*) AS checklists,
+            count(*) FILTER (pelagic) AS pelagic_checklists
+        FROM checklists GROUP BY 1, 2
+    ) TO '{partial}' (FORMAT parquet)""")
+    con.close()
+    os.replace(partial, counts)
+    return counts
+
+
+def compare_pelagic(path: Path, counts: Path) -> dict[str, pd.DataFrame]:
+    """Pelagic hotspots by name, by protocol and by both, for hotspots in `path`
+    with the checklists in `counts` (see protocol_counts)."""
+    con = duckdb.connect()
+    sql = names_sql(path, con, "locality_id, locality, country, latitude, longitude")
+    con.execute(f"""CREATE TABLE spots AS
+        WITH per_hotspot AS (
+            SELECT locality_id, sum(checklists)::BIGINT AS checklists,
+                sum(pelagic_checklists)::BIGINT AS pelagic_checklists,
+                sum(checklists) FILTER (recent)::BIGINT AS recent_checklists,
+                sum(pelagic_checklists) FILTER (recent)::BIGINT AS recent_pelagic
+            FROM (SELECT *, year > max(year) OVER () - {RECENT_YEARS} AS recent
+                  FROM read_parquet('{counts}'))
+            GROUP BY 1
+        )
+        SELECT h.*, {fdp.name_matches_sql('locality', fdp.PELAGIC_PATTERNS)} AS by_name,
+            COALESCE(checklists, 0) AS checklists,
+            COALESCE(pelagic_checklists, 0) AS pelagic_checklists,
+            pelagic_checklists / checklists AS share,
+            recent_pelagic / recent_checklists AS recent_share,
+            COALESCE(checklists, 0) >= {MIN_CHECKLISTS} AS enough
+        FROM ({sql}) h LEFT JOIN per_hotspot USING (locality_id)""")
+
+    rules = con.execute(f"""
+        SELECT printf('%d%% or more', round(100 * cut)::INT) AS pelagic_share,
+            count(*) FILTER (by_name) AS name_only_rule,
+            count(*) FILTER (enough AND share >= cut) AS protocol_rule,
+            count(*) FILTER (by_name OR (enough AND share >= cut)) AS name_or_protocol,
+            count(*) FILTER (by_name AND enough AND share >= cut) AS name_and_protocol,
+            count(*) FILTER (NOT by_name AND enough AND share >= cut) AS protocol_adds
+        FROM spots, (SELECT unnest([{', '.join(map(str, PELAGIC_CUTS))}]) AS cut)
+        GROUP BY cut ORDER BY cut""").fetchdf()
+    shares = con.execute("""
+        SELECT CASE WHEN share = 0 THEN 'none' WHEN share = 1 THEN 'all'
+                    ELSE printf('%d-%d%%', 10 * floor(10 * share)::INT,
+                                10 * floor(10 * share)::INT + 10) END AS pelagic_share,
+            count(*) AS hotspots, count(*) FILTER (by_name) AS named_pelagic
+        FROM spots WHERE enough GROUP BY 1 ORDER BY min(share)""").fetchdf()
+    spots = con.execute("""
+        SELECT locality_id, locality, country, latitude, longitude, by_name, checklists,
+            pelagic_checklists, round(100 * share) AS pct_pelagic,
+            round(100 * recent_share) AS pct_pelagic_recent
+        FROM spots WHERE by_name OR pelagic_checklists > 0
+        ORDER BY checklists DESC, locality_id""").fetchdf()
+    con.close()
+    return {"pelagic_rules": rules, "pelagic_shares": shares, "pelagic": spots}
+
+
 def table(df: pd.DataFrame, limit: int) -> str:
     """A Markdown table of the first `limit` rows."""
     if df.empty:
@@ -221,6 +336,31 @@ def table(df: pd.DataFrame, limit: int) -> str:
     lines = ["| " + " | ".join(rows.columns) + " |", "|" + "---|" * len(rows.columns)]
     lines += ["| " + " | ".join(cell(v) for v in r) + " |" for r in rows.itertuples(index=False)]
     return "\n".join(lines)
+
+
+def pelagic_report(result: dict[str, pd.DataFrame]) -> list[str]:
+    """The report's lines comparing the ways to find pelagic hotspots."""
+    spots = result["pelagic"][["locality", "country", "by_name", "checklists",
+                               "pct_pelagic", "pct_pelagic_recent"]]
+    enough = spots["checklists"] >= MIN_CHECKLISTS
+    by_name, pct = spots["by_name"], spots["pct_pelagic"]
+    return [
+        "## Pelagic hotspots: name, protocol or both", "",
+        "`pct_pelagic` is the share of a hotspot's checklists that use eBird's pelagic protocol, "
+        f"and `pct_pelagic_recent` the same for the latest {RECENT_YEARS} years. Hotspots with "
+        f"fewer than {MIN_CHECKLISTS} checklists are judged by name only.", "",
+        "How many hotspots each rule finds, by where the share is cut:", "",
+        table(result["pelagic_rules"], 20), "",
+        "How the share is spread. A good cut is where few hotspots fall:", "",
+        table(result["pelagic_shares"], 20), "",
+        "### Half or more pelagic checklists, but the name doesn't say so", "",
+        table(spots[enough & ~by_name & (pct >= 50)], 100), "",
+        "### In between (10-50%), and the name doesn't say so", "",
+        "Often a mix of boat trips and lists from shore.", "",
+        table(spots[enough & ~by_name & (pct >= 10) & (pct < 50)], 100), "",
+        "### Named pelagic, but under 10% pelagic checklists", "",
+        "Either the name pattern is wrong, or the lists used another protocol.", "",
+        table(spots[enough & by_name & (pct < 10)], 100), ""]
 
 
 def report(result: dict[str, pd.DataFrame], source: Path) -> str:
@@ -236,6 +376,8 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
                   f"## {name} phrases the filter mostly misses", "",
                   table(phrases[(phrases["category"] == name)
                                 & (phrases["pct_already_flagged"] < 50)], 150), ""]
+    if "pelagic" in result:
+        lines += pelagic_report(result)
     lines += ["## All bracketed tags, most used first",
               "Scan these for notes in a language the word lists miss.", "",
               table(tags, 150), "",
@@ -245,10 +387,13 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
 
 
 def write_outputs(result: dict[str, pd.DataFrame], source: Path, out: Path) -> Path:
-    """Write report.md, tags.csv and phrases.csv to `out`; return the report's path."""
+    """Write report.md, tags.csv, phrases.csv and, if compared, pelagic.csv to
+    `out`; return the report's path."""
     out.mkdir(parents=True, exist_ok=True)
     result["tags"].to_csv(out / "tags.csv", index=False)
     result["phrases"].to_csv(out / "phrases.csv", index=False)
+    if "pelagic" in result:
+        result["pelagic"].to_csv(out / "pelagic.csv", index=False)
     path = out / "report.md"
     path.write_text(report(result, source), encoding="utf-8")
     return path
@@ -261,8 +406,15 @@ def main() -> None:
                         help="combined.duckdb, an EBD .txt/.txt.gz, or observations.parquet")
     parser.add_argument("--out", type=Path, default=Path("data/eda/hotspot-names"))
     parser.add_argument("--top", type=int, default=300, help="How many tags to keep")
+    parser.add_argument("--sampling", type=Path,
+                        help="eBird's sampling event file (.txt or .txt.gz), to compare finding "
+                             "pelagic hotspots by name, by protocol and by both")
     args = parser.parse_args()
-    print(f"Wrote {write_outputs(analyse(args.source, args.top), args.source, args.out)}")
+    result = analyse(args.source, args.top)
+    if args.sampling:
+        print(f"Counting protocols in {args.sampling.name}...", flush=True)
+        result |= compare_pelagic(args.source, protocol_counts(args.sampling, args.out))
+    print(f"Wrote {write_outputs(result, args.source, args.out)}")
 
 
 if __name__ == "__main__":

@@ -54,19 +54,25 @@ def _(mo, root):
                         full_width=True)
     out = mo.ui.text(value=str(root / "data" / "eda" / "hotspot-names"), label="Output folder",
                      full_width=True)
+    sampling = mo.ui.text(value="", label="Sampling event file, to compare pelagic hotspots by "
+                          "name and by protocol (optional, one long read)", full_width=True)
     top = mo.ui.number(start=50, stop=5000, step=50, value=300, label="Tags to keep")
     run = mo.ui.run_button(label="Run")
-    mo.vstack([source, out, top, run])
-    return out, run, source, top
+    mo.vstack([source, out, sampling, top, run])
+    return out, run, sampling, source, top
 
 
 @app.cell
-def _(Path, eda, mo, run, source, top):
+def _(Path, eda, mo, out, run, sampling, source, top):
     mo.stop(not run.value, mo.md("Press **Run** to scan the hotspot names."))
     src = Path(source.value).expanduser()
     mo.stop(not src.exists(), mo.md(f"**Not found:** `{src}`"))
     with mo.status.spinner(title=f"Scanning {src.name}..."):
         result = eda.analyse(src, int(top.value))
+        if sampling.value:
+            counts = eda.protocol_counts(Path(sampling.value).expanduser(),
+                                         Path(out.value).expanduser())
+            result |= eda.compare_pelagic(src, counts)
     return result, src
 
 
@@ -87,6 +93,11 @@ def _(eda, mo, result):
             tags[tags["looks_like"].fillna("").str.contains(name)], page_size=25)
         tabs[f"{name}: phrases"] = mo.ui.table(
             phrases[phrases["category"] == name], page_size=25)
+    if "pelagic" in result:
+        tabs["pelagic: name or protocol"] = mo.vstack([
+            mo.ui.table(result["pelagic_rules"], selection=None),
+            mo.ui.table(result["pelagic_shares"], selection=None),
+            mo.ui.table(result["pelagic"], page_size=25)])
     tabs["All tags"] = mo.ui.table(tags, page_size=25)
     tabs["By country"] = mo.ui.table(result["by_country"], page_size=25)
     mo.ui.tabs(tabs)
