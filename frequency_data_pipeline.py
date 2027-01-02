@@ -228,17 +228,19 @@ EXOTIC_CODES = ("N", "P", "X")  # naturalized, provisional, escapee
 # from the road.
 RESTRICTED_ACCESS_PATTERNS = (
     r"\b(restricted|limited|no public|controlled|ltd|authorized|sanctioned)[\s-]+"
-    r"((public|military)[\s-]+)?(access|entry)\b",
-    r"\baccess[\s-]+(restrict|limited|by permission|by appointment|only with)",
+    r"((public|military)[\s-]+)?(acc?ess|entry)\b",
+    r"\baccess[\s-]+(now[\s-]+)?(restrict|limited|by permission|by appointment|only with)",
     r"[(\[]\s*restricted\s*[)\]]",
     r"\brestricted[\s-]+area\b",
     r"\bpermission\b",
     r"\bby[\s-]+(permit|appointment)\b|\bpermit[\s-]+(only|required|needed|access)\b",
     r"\b(registration|booking|reservations?)[\s-]+required\b|\brequires[\s-]+booking\b",
     r"\bguided[\s-]+(tours?|hikes?|walks?)[\s-]+only\b",
-    r"\b(groups|members|guests|employees|staff)[\s-]+only\b",
-    r"[(\[]\s*((currently|temporarily|permanently)[\s-]+)?closed\s*[)\]]",
-    r"\bclosed[\s-]+to[\s-]+(the[\s-]+)?public\b",
+    r"\b(groups|members|guests|campers|employees|staff)[\s-]+only\b",
+    r"[(\[]\s*((now|currently|temporarily|permanently)[\s-]+)?closed\s*[)\]]",
+    r"\bclosed[\s-]+(to[\s-]+(the[\s-]+)?(public|birders)|indefinitely)\b",
+    r"\b(no[\s-]+longer[\s-]+accessible|no[\s-]+internal[\s-]+access)\b",
+    r"\b(perimeter|military)[\s-]+access[\s-]+only\b|\bby[\s-]+reservation[\s-]+only\b",
     r"\bno[\s-]+(public[\s-]+)?(access|entry|trespassing)\b",
     r"\bnot[\s-]+open[\s-]+to[\s-]+(the[\s-]+)?public\b",
     r"\bresidents[\s-]+only\b",
@@ -273,9 +275,10 @@ STAKEOUT_PATTERNS = (r"\bstake[\s-]?out\b",)
 GENERAL_AREA_PATTERNS = (
     r"\bgeneral[\s-]+(area|location|vicinity)\b",
     # A note or ending that is just "general", or starts with it
-    r"[(\[/]\s*general\s*[)\],;:-]|(--|\s[-–])\s*general\s*([^\sa-z]|$)|\bgeneral[\s-]+hotspot\b",
+    r"[(\[/]\s*general\s*[)\],;:-]|(--|\s[-–])\s*general\s*([^\sa-z]|$)",
+    r"([^e\s]\s+|/)general[\s-]+hotspot\b",  # not "use general hotspot for other areas"
     r"\bmore[\s-]+(specific|precise)\b",
-    r"\b(use|using)[\s-]+(specific|precise)\b|\bunspecified[\s-]+location\b|\bwhole[\s-]+area\b",
+    r"\b(use|using)[\s-]+(specific|precise)\b|\bwithout[\s-]+precise\b|\bunspecified[\s-]+location\b|\bwhole[\s-]+area\b",
     # Spanish, Portuguese, Italian, French, Polish. "Area general" needs something
     # other than a word after it, so "Area General Hospital" isn't one.
     r"\barea[\s-]+general\s*([^a-z\s]|$)",
