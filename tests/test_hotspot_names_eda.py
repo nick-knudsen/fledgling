@@ -11,6 +11,8 @@ NAMES = [
     ("Fazenda Boa Vista (acesso restrito)", "Brazil"),
     ("Finca El Roble--propiedad privada", "Colombia"),
     ("Smith Farm (restricted access)", "United States"),
+    ("Oak Top (private)", "United States"),
+    ("Fazenda Santa Rita (propriedade privada)", "Brazil"),
     ("Mount Mansfield--general area", "United States"),
     ("Parque Nacional Iguazú (área general)", "Argentina"),
     ("Hinesburg (please use more specific hotspots)", "United States"),
@@ -38,6 +40,12 @@ def test_finds_wording_in_other_languages(tmp_path):
     assert tags.loc["acceso restringido", "looks_like"] == "restricted_access"
     assert tags.loc["acceso restringido", "pct_restricted_access"] == 0  # missed for now
     assert tags.loc["restricted access", "pct_restricted_access"] == 100
+    assert tags.loc["private", "looks_like"] == "private"
+    assert tags.loc["private", "pct_private"] == 100
+    assert tags.loc["private", "pct_restricted_access"] == 0
+    assert tags.loc["propriedade privada", "looks_like"] == "private"
+    assert tags.loc["propriedade privada", "pct_private"] == 0  # missed for now
+    assert int(result["summary"].iloc[0]["private"]) == 1
     assert tags.loc["area general", "looks_like"] == "general_area"
     assert tags.loc["please use more specific hotspots", "pct_general_area"] == 100
     assert tags.loc["vermont", "looks_like"] is None
@@ -47,6 +55,8 @@ def test_finds_wording_in_other_languages(tmp_path):
     phrases = result["phrases"]
     missed = set(phrases[phrases["pct_already_flagged"] < 50]["phrase"])
     assert {"propiedad privada", "acesso restrito"} <= missed
+    private = phrases[phrases["category"] == "private"]
+    assert "propiedad privada" in set(private["phrase"])
 
 
 def test_writes_report_and_csvs(tmp_path):
@@ -55,4 +65,5 @@ def test_writes_report_and_csvs(tmp_path):
     text = report.read_text(encoding="utf-8")
     assert "acceso restringido" in text and "area general" in text and "rareza" in text
     assert "## Bracketed tags that look like stakeout" in text
+    assert "## Bracketed tags that look like private" in text
     assert (tmp_path / "out" / "phrases.csv").exists()
