@@ -28,6 +28,7 @@ Entries from before 1.0.0 are grouped by date only.
   near a real hotspot to it. `hotspots.synthetic` marks them. `docs/pipeline-stages.md` has the rules and how to
   reproduce the map of them. Needs the new `pipeline` dependency group (scikit-learn, isal).
 - `detection_counts` also holds the latest 10 and 5 years, as `k_10y, n_10y, k_5y, n_5y` beside `k, n`.
+- The app's database connection uses at most 600 MB of memory, then temporary files, instead of 80% of the machine's.
 - New `regions`, `major_regions` and `major_region_members` tables. Major regions, such as Lower 48 and ABA Area, are
   defined in `region_data/major_regions.csv`.
 - Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +39,16 @@ BASE_DIR = Path(__file__).resolve().parent
 # the same folder.
 DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
+# DuckDB would keep up to 80% of the machine's memory. Past this limit, the
+# biggest searches (a country or the world for a month) use temporary files
+# instead. Its default place for those is next to the database, which the
+# container mounts read-only.
+DB_CONFIG: dict[str, str | bool | int | float | list[str]] = {
+    "memory_limit": "600MB",
+    "temp_directory": str(Path(tempfile.gettempdir()) / "fledgling-duckdb"),
+}
+DB_TEMP_LIMIT = "10GB"
+
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
 with open(BASE_DIR / "pyproject.toml", "rb") as f:
@@ -61,7 +72,9 @@ def get_cursor() -> duckdb.DuckDBPyConnection:
     global _db
     with _db_lock:
         if _db is None:
-            _db = duckdb.connect(DB_PATH, read_only=True)
+            _db = duckdb.connect(DB_PATH, read_only=True, config=DB_CONFIG)
+            # DuckDB 1.4.5 ignores this one in config.
+            _db.execute(f"SET max_temp_directory_size = '{DB_TEMP_LIMIT}'")
         return _db.cursor()
 
 
