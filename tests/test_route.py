@@ -695,3 +695,20 @@ def test_a_stop_is_swapped_when_another_finds_more(monkeypatch):
     monkeypatch.setattr(route_planner, "MAX_IMPROVE_ROUNDS", 0)
     greedy = fitter.fit([])
     assert _expected(fitter, better) > 1.2 * _expected(fitter, greedy)
+
+
+@pytest.mark.parametrize("request_body, stops", [
+    ({"extra_minutes": 359}, 5), ({"extra_minutes": 360}, 8),
+    ({"extra_minutes": 360, "max_stops": 2}, 2)])
+def test_route_plan_allows_more_stops_on_a_long_trip(client, monkeypatch, request_body, stops):
+    asked = []
+    plan = route_planner.plan_route
+
+    def spy(*args, **kwargs):
+        asked.append(args[7])
+        return plan(*args, **kwargs)
+
+    monkeypatch.setattr(api, "route_detour_hotspots", lambda o, d, m: _found(h1=(3000.0, 600.0)))
+    monkeypatch.setattr(api, "plan_route", spy)
+    assert client.post("/api/route-plan", json={**ROUTE, **request_body}).status_code == 200
+    assert asked == [stops]

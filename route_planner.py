@@ -92,6 +92,11 @@ MAX_BIG_PAIR_SEEDS = 8
 # rounds at most.
 SWAPS_TRIED = 3
 MAX_IMPROVE_ROUNDS = 5
+# Stops suggested at most, unless the request says otherwise. With this much
+# extra time more stops find about 3% more targets, still at around 30 minutes
+# each; with less they'd mostly be 10 to 20 minute stops.
+MAX_STOPS, MAX_STOPS_LONG_TRIP = 5, 8
+LONG_TRIP_EXTRA_MINUTES = 360
 # Alternatives returned for swapping in.
 NUM_ALTERNATIVES = 20
 
@@ -186,6 +191,10 @@ def _haversine_vec(lat: float, lon: float, lats: np.ndarray, lons: np.ndarray) -
     a = (np.sin((p2 - p1) / 2) ** 2
          + np.cos(p1) * np.cos(p2) * np.sin(np.radians(lons - lon) / 2) ** 2)
     return 2 * 6_371_000.0 * np.arcsin(np.sqrt(np.minimum(a, 1.0)))
+
+
+def default_max_stops(extra_minutes: float) -> int:
+    return MAX_STOPS_LONG_TRIP if extra_minutes >= LONG_TRIP_EXTRA_MINUTES else MAX_STOPS
 
 
 def effort(minutes):

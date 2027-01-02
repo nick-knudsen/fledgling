@@ -706,7 +706,8 @@ class RoutePlanRequest(BaseModel):
     # Total extra time for every stop together, on top of the direct drive:
     # the detours, a few minutes per stop to park, and the time birding.
     extra_minutes: int = Field(ge=1, le=480)
-    max_stops: int = Field(default=5, ge=1, le=20)
+    # None: route_planner.default_max_stops, more for a long trip.
+    max_stops: int | None = Field(default=None, ge=1, le=20)
     # Stops the user kept (their time comes out of the budget first) and
     # removed, for swapping stops in and out and setting their stays.
     pinned_stops: list[PinnedStop] = []
@@ -987,7 +988,8 @@ def run_route_plan(req: RoutePlanRequest):
         try:
             result = plan_route(
                 con, req.life_list, req.start_date, req.end_date, candidates,
-                found.direct_seconds, req.extra_minutes * 60, req.max_stops,
+                found.direct_seconds, req.extra_minutes * 60,
+                req.max_stops or route_planner.default_max_stops(req.extra_minutes),
                 pinned=pinned, drive_between=found.drive_between,
                 target_species=req.target_species, confidence=req.confidence,
                 direct_by_ferry=found.direct_by_ferry, recent_years=req.recent_years,
