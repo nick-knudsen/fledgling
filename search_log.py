@@ -21,15 +21,18 @@ import os
 import statistics
 import threading
 import time
-from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from html import escape
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
+
+from hotspot_optimizer import DEFAULT_CONFIDENCE
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +122,8 @@ def logged(results_key: str, area_type: Callable[[Any], str]):
                     if response is not None:
                         entry["results"] = len(response[results_key])
                         entry["candidates"] = response["num_candidate_hotspots"]
+                        if getattr(req, "major_region", None):  # only its code is in params
+                            entry["region_name"] = response["geographic_filter"]
                 except Exception:
                     logger.exception("Couldn't describe a search for the log")
                 else:
@@ -163,29 +168,18 @@ def read_day(folder: Path, day: date) -> list[dict[str, Any]]:
     return entries
 
 
-def _tally(values: list[str]) -> str:
-    return ", ".join(f"{value} ({count})" for value, count in Counter(values).most_common())
-
-
-def _month(e: dict[str, Any]) -> str:
-    return f"{date.fromisoformat(e['params']['start_date']):%b}"
-
-
 def _is_load_more(e: dict[str, Any]) -> bool:
     return e["params"].get("offset", 0) > 0
 
 
-def _places(e: dict[str, Any]) -> list[str]:
-    """The regions searched. Empty for a driving search or the whole world."""
-    p = e["params"]
-    if "center_lat" in p:
-        return []
-    if p.get("state_counties"):
-        names = [f"{c['county']}, {c['state']}" for c in p["state_counties"]]
-    else:
-        one = p.get("country") or p.get("major_region")  # a major region's code, like "ABA"
-        names = p.get("states") or p.get("countries") or ([one] if one else [])
-    return [_clean(name) for name in names]
+def _clean(name: str) -> str:
+    """Names come from the request, so keep a made-up one from filling the email."""
+    return " ".join(name.split())[:60]
+
+
+def _first_few(names: list[str], separator: str = ", ") -> str:
+    more = f" +{len(names) - 3} more" if len(names) > 3 else ""
+    return separator.join(_clean(name) for name in names[:3]) + more
 
 
 def _start(e: dict[str, Any]) -> str | None:
@@ -194,76 +188,148 @@ def _start(e: dict[str, Any]) -> str | None:
     return f"{p['center_lat']}, {p['center_lon']}" if "center_lat" in p else None
 
 
-def _clean(name: str) -> str:
-    """Names come from the request, so keep a made-up one from filling the email."""
-    return " ".join(name.split())[:60]
-
-
-def _top(names: list[str], limit: int = 10) -> list[str]:
-    return [f"- {name} ({count})" for name, count in Counter(names).most_common(limit)]
-
-
-def _one_line(e: dict[str, Any]) -> str:
-    p, places = e["params"], _places(e)
-    where = "; ".join(places[:3]) + (f" and {len(places) - 3} more" if len(places) > 3 else "")
+def _where(e: dict[str, Any]) -> str:
+    p = e["params"]
     if start := _start(e):
-        where = f"{e['area']} from {start}"
-    return (f"{e['seconds']:.1f} s, {where or e['area']}, {e['looking_for']}, "
-            f"{p['start_date']} to {p['end_date']}")
+        return f"{e['area']} from {start}"
+    if p.get("state_counties"):
+        return _first_few([f"{c['county']}, {c['state']}" for c in p["state_counties"]], "; ")
+    if names := p.get("states") or p.get("countries"):
+        return _first_few(names)
+    return _clean(p.get("country") or e.get("region_name") or p.get("major_region")
+                  or "Everywhere")
 
 
-def build_digest(day: date, entries: list[dict[str, Any]]) -> tuple[str, str]:
-    """The digest's subject and plain text."""
+def _looking_for(e: dict[str, Any]) -> str:
+    if species := e["params"].get("target_species"):
+        return _first_few(species)
+    if size := e["life_list_size"]:
+        return f"Life list ({size} species)"
+    return "All species"
+
+
+def _trip_dates(e: dict[str, Any]) -> str:
+    start, end = (date.fromisoformat(e["params"][key]) for key in ("start_date", "end_date"))
+    first, last = f"{start:%b} {start.day}", f"{end:%b} {end.day}"
+    if start.year != end.year:
+        return f"{first}, {start.year} to {last}, {end.year}"
+    return (first if start == end else f"{first} to {last}") + f", {start.year}"
+
+
+def _changed_settings(e: dict[str, Any]) -> str:
+    """The settings that aren't the site's defaults."""
+    p = e["params"]
+    changed = []
+    if p["confidence"] != DEFAULT_CONFIDENCE:
+        changed.append(f"{p['confidence']}% confidence")
+    if years := p.get("recent_years"):
+        changed.append(f"last {years} years")
+    if p["exclude_synthetic"]:
+        changed.append("no unofficial hotspots")
+    if removed := p.get("exclude_locality_ids"):
+        changed.append(f"{len(removed)} removed")
+    return ", ".join(changed)
+
+
+def _outcome(e: dict[str, Any]) -> str:
+    if e["status"] != 200:
+        return f"Error {e['status']}"
+    return str(e["results"] or "None")
+
+
+def _hour(e: dict[str, Any]) -> str:
+    hour = int(e["hour"][-2:])
+    return f"{hour % 12 or 12} {'AM' if hour < 12 else 'PM'}"
+
+
+def _text_row(e: dict[str, Any]) -> str:
+    settings = _changed_settings(e)
+    return " | ".join([
+        _hour(e), _where(e) + (f" ({settings})" if settings else ""), _looking_for(e),
+        _trip_dates(e), _outcome(e), f"{e['seconds']:.1f} s"])
+
+
+def _html_row(e: dict[str, Any]) -> str:
+    where = escape(_where(e))
+    if start := _start(e):
+        query = quote(start.replace(" ", ""))
+        where = f'<a href="https://www.google.com/maps?q={query}">{where}</a>'
+    if settings := _changed_settings(e):
+        where += f"<small>{escape(settings)}</small>"
+    css = "" if e["status"] == 200 and e["results"] else " class=bad"
+    return (f"<tr><td class=n>{_hour(e)}<td>{where}<td>{escape(_looking_for(e))}"
+            f"<td>{_trip_dates(e)}<td class=n><b{css}>{_outcome(e)}</b>"
+            f"<small>{e['seconds']:.1f} s</small></tr>\n")
+
+
+# Gmail cuts off an email over about 100 KB, and a row takes up to about 700 bytes.
+MAX_ROWS = 120
+
+_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<style>
+body {{ margin: 0; padding: 16px; background: #f8f8f8; color: #1a1a1a;
+  font: 14px/1.4 -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }}
+h1 {{ margin: 0 0 4px; font-size: 20px; }}
+p {{ margin: 0 0 14px; color: #666; }}
+a {{ color: #1a73e8; text-decoration: none; }}
+table {{ width: 100%; max-width: 860px; border-collapse: collapse; background: #fff;
+  border: 1px solid #e0e0e0; }}
+th {{ padding: 8px 10px; background: #2e7d32; color: #fff; font-size: 12px; text-align: left; }}
+td {{ padding: 8px 10px; border-top: 1px solid #e8e8e8; vertical-align: top; }}
+small {{ display: block; color: #666; font-size: 12px; }}
+.n {{ white-space: nowrap; }}
+.bad {{ color: #c62828; }}
+@media (max-width: 500px) {{
+  body {{ padding: 8px; font-size: 12px; }}
+  th, td {{ padding: 6px 5px; }}
+  small {{ font-size: 11px; }}
+}}
+</style></head><body>
+<h1>{title}</h1>
+<p>{summary}</p>
+{table}</body></html>
+"""
+
+
+class Digest(NamedTuple):
+    subject: str
+    text: str  # for mail apps that don't show HTML, and for printing
+    html: str
+
+
+def build_digest(day: date, entries: list[dict[str, Any]]) -> Digest:
+    """The digest email: a summary line, then a row per search. Presses of Load
+    more repeat a search, so they're only counted."""
     searches = [e for e in entries if not _is_load_more(e)]
-    count = f"{len(searches)} search{'' if len(searches) == 1 else 'es'}"
-    subject = f"Fledgling: {count} on {day:%a, %b} {day.day}"
-    if not entries:
-        return subject, "Nobody searched.\n"
-
-    failed = [e for e in entries if e["status"] != 200]
-    worked = [e for e in entries if e["status"] == 200]
-    empty = [e for e in worked if not e["results"] and not _is_load_more(e)]
-    lines = [f"Searches: {len(searches)}"]
+    title = (f"{len(searches)} search{'' if len(searches) == 1 else 'es'} "
+             f"on {day:%a, %b} {day.day}")
+    summary = []
+    if empty := sum(e["status"] == 200 and not e["results"] for e in searches):
+        summary.append(f"{empty} found nothing")
+    if failed := sum(e["status"] != 200 for e in entries):
+        summary.append(f"{failed} failed")
     if more := len(entries) - len(searches):
-        lines.append(f"Load more: {more}")
-    lines.append(f"Found nothing: {len(empty)}")
-    lines.append(f"Failed: {len(failed)}" + (
-        f", {_tally([f'error {e["status"]}' for e in failed])}" if failed else ""))
-    if worked:
-        seconds = [e["seconds"] for e in worked]
-        lines.append(f"Time: {statistics.median(seconds):.1f} s typical, "
-                     f"{max(seconds):.1f} s slowest")
+        summary.append(f"Load more pressed {more} time{'' if more == 1 else 's'}")
+    if seconds := [e["seconds"] for e in entries if e["status"] == 200]:
+        summary.append(f"typically {statistics.median(seconds):.1f} s")
+    summary_line = ", ".join(summary) or "Nobody searched."
 
-    if searches:
-        lines += [
-            "",
-            f"Area: {_tally([e['area'] for e in searches])}",
-            f"Looking for: {_tally([e['looking_for'] for e in searches])}",
-            f"Trip month: {_tally([_month(e) for e in searches])}",
-            f"Confidence: {_tally([f'{e["params"]["confidence"]}%' for e in searches])}",
-            "Years of data: " + _tally(
-                [f"last {years}" if (years := e["params"].get("recent_years")) else "all"
-                 for e in searches]),
-            "Left out unofficial hotspots: "
-            f"{sum(e['params']['exclude_synthetic'] for e in searches)}",
-        ]
-        if places := _top([name for e in searches for name in _places(e)]):
-            lines += ["", "Top places:", *places]
-        if starts := _top([start for e in searches if (start := _start(e))]):
-            lines += ["", "Top starting points (rounded to about 10 km):", *starts]
-        if species := _top([_clean(name) for e in searches
-                            for name in e["params"].get("target_species", [])]):
-            lines += ["", "Top chosen species:", *species]
-
-    slowest = sorted(worked, key=lambda e: e["seconds"], reverse=True)[:5]
-    for title, listed in (("Slowest", slowest), ("Found nothing", empty[:5]),
-                          ("Failed", failed[:5])):
-        if listed:
-            lines += ["", f"{title}:", *(f"- {_one_line(e)}" for e in listed)]
-    return subject, "\n".join(lines) + "\n"
+    shown = searches[:MAX_ROWS]
+    left_out = len(searches) - len(shown)
+    note = f"{left_out} more in the log on the server." if left_out else ""
+    text = "\n".join([summary_line, "", *map(_text_row, shown), note]).rstrip() + "\n"
+    table = ""
+    if shown:
+        table = ("<table><tr><th>Time<th>Where<th>Looking for<th>Trip dates<th>Results</tr>\n"
+                 + "".join(map(_html_row, shown)) + "</table>\n")
+    if note:
+        table += f"<p>{note}</p>\n"
+    html = _HTML.format(title=title, summary=summary_line, table=table)
+    return Digest(f"Fledgling: {title}", text, html)
 
 
-def send_email(to: str, api_key: str, subject: str, text: str, once_key: str | None = None) -> None:
+def send_email(to: str, api_key: str, digest: Digest, once_key: str | None = None) -> None:
     """Send through Resend's web API, which works where mail ports are blocked.
 
     Resend sends only one email per ``once_key`` within a day, so a retry after
@@ -276,7 +342,7 @@ def send_email(to: str, api_key: str, subject: str, text: str, once_key: str | N
     }
     if once_key:
         headers["Idempotency-Key"] = once_key
-    body = {"from": DIGEST_FROM, "to": [to], "subject": subject, "text": text}
+    body = {"from": DIGEST_FROM, "to": [to], **digest._asdict()}
     request = Request("https://api.resend.com/emails", json.dumps(body).encode(), headers)
     with urlopen(request, timeout=30):
         pass
@@ -302,8 +368,8 @@ def send_due_digests(folder: Path, to: str, api_key: str) -> None:
     day = max(last_sent + timedelta(days=1),
               yesterday - timedelta(days=DIGEST_MAX_DAYS_LATE - 1))
     while day <= yesterday:
-        subject, text = build_digest(day, read_day(folder, day))
-        send_email(to, api_key, subject, text, once_key=f"fledgling-digest-{day}")
+        digest = build_digest(day, read_day(folder, day))
+        send_email(to, api_key, digest, once_key=f"fledgling-digest-{day}")
         marker.write_text(day.isoformat(), encoding="utf-8")
         day += timedelta(days=1)
 
@@ -334,13 +400,13 @@ def main() -> None:
     if folder is None:
         parser.error("SEARCH_LOG_DIR is not set")
     today = _now().date()
-    subject, text = build_digest(today, read_day(folder, today))
-    print(f"{subject}\n\n{text}")
+    digest = build_digest(today, read_day(folder, today))
+    print(f"{digest.subject}\n\n{digest.text}")
     if args.send:
         to, api_key = os.environ.get("DIGEST_TO"), os.environ.get("RESEND_API_KEY")
         if not (to and api_key):
             parser.error("DIGEST_TO and RESEND_API_KEY must both be set")
-        send_email(to, api_key, f"{subject} (so far)", text)
+        send_email(to, api_key, digest._replace(subject=f"{digest.subject} (so far)"))
         print("Sent.")
 
 

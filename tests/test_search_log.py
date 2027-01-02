@@ -36,8 +36,8 @@ def clock(monkeypatch):
 @pytest.fixture
 def sent(monkeypatch):
     emails: list[dict] = []
-    monkeypatch.setattr(search_log, "send_email", lambda to, key, subject, text, once_key=None:
-                        emails.append({"to": to, "subject": subject, "text": text}))
+    monkeypatch.setattr(search_log, "send_email", lambda to, key, digest, once_key=None:
+                        emails.append({"to": to, "subject": digest.subject}))
     return emails
 
 
@@ -128,34 +128,59 @@ def test_a_day_stops_at_the_size_limit(folder, clock, monkeypatch):
     assert 0 < len(entries(folder)) < 10
 
 
-def test_digest_text():
-    subject, text = search_log.build_digest(date(2027, 1, 2), [
+def test_digest_has_a_row_per_search():
+    digest = search_log.build_digest(date(2027, 1, 2), [
         entry(), entry({"offset": 10}),
-        entry({"state_counties": None, "states": ["Maine\n  (x)"], "target_species": ["Blue Jay"]},
-              area="state", looking_for="chosen species", seconds=4.25, results=0),
-        entry(status=500, seconds=61.0, results=None),
+        entry({"state_counties": None, "states": ["Maine", "Ohio", "Utah", "Iowa", "Texas"],
+               "target_species": ["Blue Jay"], "confidence": 75, "recent_years": 5,
+               "end_date": "2027-05-01"},
+              hour="2027-01-02T00", seconds=4.25, results=0),
+        entry(status=500, seconds=61.0, results=None, hour="2027-01-02T15"),
     ])
-    assert subject == "Fledgling: 3 searches on Sat, Jan 2"
-    assert "Load more: 1\nFound nothing: 1\nFailed: 1, error 500 (1)\n" in text
-    assert "Time: 0.5 s typical, 4.2 s slowest" in text
-    assert "Area: county (2), state (1)" in text
-    assert "Trip month: May (3)" in text
-    assert "Found nothing:\n- 4.2 s, Maine (x), chosen species, 2027-05-01 to" in text
-    assert "Top places:\n- Addison, Vermont (2)\n- Maine (x) (1)\n" in text
-    assert "Top chosen species:\n- Blue Jay (1)\n" in text
+    assert digest.subject == "Fledgling: 3 searches on Sat, Jan 2"
+    assert digest.text.splitlines() == [
+        "1 found nothing, 1 failed, Load more pressed 1 time, typically 0.5 s",
+        "",
+        "9 AM | Addison, Vermont | Life list (400 species) | May 1 to May 7, 2027 | 10 | 0.5 s",
+        "12 AM | Maine, Ohio, Utah +2 more (75% confidence, last 5 years) | Blue Jay | May 1, 2027"
+        " | None | 4.2 s",
+        "3 PM | Addison, Vermont | Life list (400 species) | May 1 to May 7, 2027 | Error 500"
+        " | 61.0 s",
+    ]
+    assert digest.html.count("<tr><td") == 3
+    assert "Maine, Ohio, Utah +2 more<small>75% confidence, last 5 years</small>" in digest.html
 
 
-def test_digest_shows_starting_points():
+def test_digest_links_starting_points_to_a_map():
     driving = entry({"state_counties": None, "center_lat": 44.5, "center_lon": -73.2},
                     area="60 min drive")
-    _, text = search_log.build_digest(date(2027, 1, 2), [driving])
-    assert "Top starting points (rounded to about 10 km):\n- 44.5, -73.2 (1)\n" in text
-    assert "- 0.5 s, 60 min drive from 44.5, -73.2, life list, 2027-05-01" in text
+    html = search_log.build_digest(date(2027, 1, 2), [driving]).html
+    assert ('<a href="https://www.google.com/maps?q=44.5%2C-73.2">'
+            "60 min drive from 44.5, -73.2</a>") in html
+
+
+def test_digest_escapes_names_from_requests():
+    made_up = entry({"state_counties": None, "states": ["<img src=x>"],
+                     "target_species": ["<script>\n" + "x" * 500]})
+    html = search_log.build_digest(date(2027, 1, 2), [made_up]).html
+    assert "<img" not in html and "<script" not in html
+    assert "&lt;img src=x&gt;" in html
+    assert "x" * 60 not in html
+
+
+def test_digest_stays_under_gmails_size_limit():
+    digest = search_log.build_digest(date(2027, 1, 2), [entry()] * 500)
+    assert digest.subject.startswith("Fledgling: 500 searches")
+    assert "380 more in the log on the server." in digest.html
+    assert digest.text.endswith("380 more in the log on the server.\n")
+    assert len(digest.html) < 100_000
 
 
 def test_digest_for_a_quiet_day():
-    assert search_log.build_digest(date(2027, 1, 2), []) == (
+    digest = search_log.build_digest(date(2027, 1, 2), [])
+    assert (digest.subject, digest.text) == (
         "Fledgling: 0 searches on Sat, Jan 2", "Nobody searched.\n")
+    assert "<table>" not in digest.html
 
 
 def test_digest_is_sent_once_after_the_hour(folder, clock, sent):
@@ -210,20 +235,25 @@ def test_email_request(monkeypatch):
         return Answer()
 
     monkeypatch.setattr(search_log, "urlopen", fake_urlopen)
-    search_log.send_email("someone@example.com", "re_key", "Hi", "Text", once_key="day")
+    search_log.send_email(
+        "someone@example.com", "re_key", search_log.Digest("Hi", "Text", "<p>Text"), once_key="day")
     [request] = requests
     assert request.get_method() == "POST"
-    assert json.loads(request.data)["to"] == ["someone@example.com"]
+    assert json.loads(request.data) == {
+        "from": search_log.DIGEST_FROM, "to": ["someone@example.com"],
+        "subject": "Hi", "text": "Text", "html": "<p>Text"}
     assert dict(request.header_items()) | {"Authorization": "Bearer re_key",
                                            "Idempotency-key": "day",
                                            "User-agent": "fledgling"} == dict(
                                                request.header_items())
 
 
-def test_major_region_search():
-    request = api.OptimizeRequest(start_date=date(2027, 5, 1), end_date=date(2027, 5, 7),
-                                  major_region="L48")
-    assert api._area_type(request) == "major region"
-    _, text = search_log.build_digest(
-        date(2027, 1, 2), [entry({"state_counties": None, "major_region": "L48"})])
-    assert "Top places:\n- L48 (1)\n" in text
+def test_major_region_search(client, folder, monkeypatch):
+    monkeypatch.setattr(api, "find_major_region", lambda con, code: {
+        "code": code, "name": "Lower 48", "members": ["US"]})
+    monkeypatch.setattr("hotspot_optimizer.major_region_filter", lambda members: ("true", []))
+    resp = client.post("/api/optimize", json={**SEARCH, "major_region": "L48"})
+    assert resp.status_code == 200
+    [logged] = entries(folder)
+    assert (logged["area"], logged["region_name"]) == ("major region", "Lower 48")
+    assert " | Lower 48 | " in search_log.build_digest(date(2027, 1, 2), [logged]).text
