@@ -1,11 +1,11 @@
-"""Marimo notebook: restricted-access, general-area and stakeout wording in hotspot names.
+"""Marimo notebook: restricted-access, private, general-area and stakeout wording in hotspot names.
 
 Run it on your own computer, from the repository root:
 
-    uv run --group eda marimo edit notebooks/hotspot_names_eda.py
+    uv run --with marimo marimo edit notebooks/hotspot_names_eda.py
 
 Point it at the world database (data/combined.duckdb), an EBD file, or the
-observations.parquet that scripts/synthetic_hotspots_eda.py makes. The work is
+Parquet copy of one. The work is
 done by scripts/hotspot_access_names_eda.py, which also runs without the
 notebook.
 """
@@ -33,7 +33,7 @@ def _():
 @app.cell
 def _(mo):
     mo.md("""
-    # Hotspot names: restricted access, general areas and stakeouts, in every language
+    # Hotspot names: restricted access, private, general areas and stakeouts, in every language
 
     Bracketed tags are counted whatever language they're in, so access,
     general-area and stakeout notes show up near the top of the tag list even

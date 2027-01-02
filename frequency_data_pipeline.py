@@ -200,19 +200,18 @@ def remove_staging(staging_db_path) -> None:
     shutil.rmtree(staged_counts_dir(staging_db_path), ignore_errors=True)
 
 
-# Columns the observation source must have. A world split written before the
-# region tables existed lacks these (it only held hotspot rows).
+# Columns the observation source must have. A world split written before
+# synthetic hotspots existed lacks these (it only held hotspot rows).
 REQUIRED_SOURCE_COLUMNS = (
     "locality_type", "observer_id", "exotic_code", "protocol",
 )
 
-# Every count table is built for all years (window_years = 0) and for the last
-# 10 and last 5 years, so the app can offer "recent data only" without summing
-# per-period rows on every query. detection_counts keeps one row per hotspot, day and species,
-# with a (k, n) pair of columns per window (see window_count_columns), which
-# stores the shared keys once. A window
-# covers the latest year in the data (the EBD release's year) and the years
-# before it: with data through 2026, the 5-year window is 2022-2026.
+# Counts are built for all years and for the last 10 and last 5 years, so the app
+# can offer "recent data only" without summing per-period rows on every query.
+# detection_counts keeps one row per hotspot, day and species, with a (k, n) pair
+# of columns per window (see window_count_columns). A window covers the latest
+# year in the data (the EBD release's year) and the years before it: with data
+# through 2026, the 5-year window is 2022-2026.
 RECENT_WINDOWS = (10, 5)
 ALL_YEARS = 0
 
@@ -220,18 +219,28 @@ ALL_YEARS = 0
 EXOTIC_CODES = ("N", "P", "X")  # naturalized, provisional, escapee
 
 # Hotspot names that say access is restricted ("Smith Farm (restricted
-# access)"), matched case-insensitively. Flagged, not dropped.
+# access)"), matched case-insensitively. Flagged, not dropped. Names that say
+# "private" are PRIVATE_PATTERNS' job; a name can match both.
 RESTRICTED_ACCESS_PATTERNS = (
-    r"\b(restricted|limited|private|no public|controlled)[\s-]+access\b",
+    r"\b(restricted|limited|no public|controlled)[\s-]+access\b",
     r"\baccess[\s-]+(restricted|limited|by permission|by appointment|only with)",
     r"\b(by|with)[\s-]+permission\b",
     r"\bpermission[\s-]+(only|required|needed)\b",
     r"\bpermit[\s-]+(only|required|needed)\b",
-    r"\bprivate[\s-]+(property|land|road|residence)\b",
     r"\bclosed[\s-]+to[\s-]+(the[\s-]+)?public\b",
     r"\bno[\s-]+(public[\s-]+)?(access|entry|trespassing)\b",
     r"\bnot[\s-]+open[\s-]+to[\s-]+(the[\s-]+)?public\b",
     r"\bresidents[\s-]+only\b",
+)
+# Hotspot names that say the place is private: a note in brackets ("Oak Top
+# (private)", "Gramercy Park (private park)"), "private property" and the like
+# anywhere, or "private" at the end after a dash, comma or colon. "Private"
+# elsewhere is usually part of the name ("Little Private Beach", "Luangwa Lodge
+# and Private Reserve"), so it doesn't count.
+PRIVATE_PATTERNS = (
+    r"[(\[][^()\[\]]*\bprivate\b[^()\[\]]*[)\]]",
+    r"\bprivate[\s-]+(property|land|road|residence|access)\b",
+    r"[-,:]\s*private\s*$",
 )
 # eBird's stakeout hotspots, made for one rare bird: "stakeout Snowy Owl, ...".
 STAKEOUT_PATTERNS = (r"\bstake[\s-]?out\b",)
@@ -509,18 +518,19 @@ def build_region_names(con, observations: str = "SELECT * FROM observations") ->
 
 def apply_hotspot_flags(con) -> None:
     """(Re)compute the hotspots table's name-based flags: restricted_access,
-    stakeout and general_area. The hotspot stage of the pipeline: it reads only the small
-    hotspots table, so new patterns apply in seconds with
+    private, stakeout and general_area. The hotspot stage of the pipeline: it
+    reads only the small hotspots table, so new patterns apply in seconds with
     `ebird_pipeline.py --hotspots-only`, without reprocessing observations."""
     columns = {r[0] for r in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'hotspots'"
     ).fetchall()}
-    for column in ("restricted_access", "stakeout", "general_area"):
+    for column in ("restricted_access", "private", "stakeout", "general_area"):
         if column not in columns:
             con.execute(f"ALTER TABLE hotspots ADD COLUMN {column} BOOLEAN")
     con.execute(f"""
         UPDATE hotspots SET
             restricted_access = {name_matches_sql("locality", RESTRICTED_ACCESS_PATTERNS)},
+            private = {name_matches_sql("locality", PRIVATE_PATTERNS)},
             stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)},
             general_area = {name_matches_sql("locality", GENERAL_AREA_PATTERNS)}
     """)
@@ -618,8 +628,8 @@ def _insert_into_combined(con, combined_db_path, region_code):
 
 
 def staged_counts_sql(con, staging_db_path) -> str:
-    """A SELECT of every region's counts, for a con with the staging DB attached
-    as stg."""
+    """A SELECT of every region's counts and the file they came from, for a con
+    with the staging DB attached as stg."""
     tables = {r[0] for r in con.execute(
         "SELECT table_name FROM duckdb_tables() WHERE database_name = 'stg'").fetchall()}
     files = [str(staged_counts_dir(staging_db_path) / f) for (f,) in con.execute(
@@ -628,12 +638,39 @@ def staged_counts_sql(con, staging_db_path) -> str:
     parts = []
     if files:
         listed = ", ".join("'" + f.replace("'", "''") + "'" for f in files)
-        parts.append(f"SELECT * FROM read_parquet([{listed}], hive_partitioning = false)")
+        parts.append(f"SELECT * FROM read_parquet([{listed}], hive_partitioning = false, "
+                     "filename = true)")
     if "region_counts" in tables:  # from before the counts had files of their own
-        parts.append("SELECT * FROM stg.region_counts")
+        parts.append("SELECT *, '' AS filename FROM stg.region_counts")
     if not parts:
         raise RuntimeError(f"{staging_db_path} has no processed regions")
     return " UNION ALL BY NAME ".join(parts)
+
+
+def drop_repeated_hotspots(con) -> int:
+    """Choose one copy of each hotspot staged by more than one region: list the
+    counts to leave out in `dropped_counts` (locality_id, filename, rows), and
+    return how many rows that is.
+
+    eBird gives a few locations more than one county, state or country, so each
+    region they're in stages a hotspot of its own, usually from a handful of
+    checklists in all but one. Their counts can't be added up exactly (n is only
+    known for days with a detection), so the copy with the most rows is kept."""
+    con.execute("""--sql
+    CREATE TEMP TABLE dropped_counts AS
+    SELECT locality_id, filename, COUNT(*) AS rows FROM staged_counts
+    WHERE locality_id IN (
+        SELECT locality_id FROM stg.hotspots GROUP BY locality_id HAVING COUNT(*) > 1)
+    GROUP BY locality_id, filename
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY locality_id ORDER BY COUNT(*) DESC, filename) > 1
+    """)
+    hotspots, rows = con.execute(
+        "SELECT COUNT(DISTINCT locality_id), COALESCE(SUM(rows), 0)::BIGINT FROM dropped_counts"
+    ).fetchone()
+    if hotspots:
+        log.warning(f"  {hotspots:,} hotspots are in more than one region: keeping the biggest "
+                    f"copy of each, without {rows:,} count rows of the others")
+    return rows
 
 
 def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
@@ -655,6 +692,8 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
         con.execute("CREATE TEMP VIEW staged_counts AS "
                     + staged_counts_sql(con, staging_db_path))
 
+        dropped = drop_repeated_hotspots(con)
+
         log.info("  Assigning hotspot and species ids...")
         # Geographic order: a country/state/county filter then selects a
         # contiguous hotspot_idx range.
@@ -665,7 +704,11 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
                 ORDER BY country, state, county, latitude, longitude, locality_id
             ))::UINTEGER AS hotspot_idx,
             *
-        FROM stg.hotspots;
+        FROM (
+            SELECT * FROM stg.hotspots
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY locality_id ORDER BY total_checklists DESC,
+                country, state, county) = 1
+        );
 
         CREATE TABLE taxa AS
         SELECT (ROW_NUMBER() OVER (ORDER BY common_name))::USMALLINT AS species_idx,
@@ -678,17 +721,18 @@ def finalize_database(staging_db_path, out_db_path, memory_limit="2GB",
 
         log.info("  Writing sorted detection_counts (this may take a while)...")
         con.execute("PRAGMA enable_print_progress_bar;")
-        con.execute("""--sql
+        without = "ANTI JOIN dropped_counts USING (locality_id, filename)" if dropped else ""
+        con.execute(f"""--sql
         CREATE TABLE detection_counts AS
         SELECT r.day_of_year, h.hotspot_idx, t.species_idx,
-            r.* EXCLUDE (locality_id, day_of_year, common_name)
-        FROM staged_counts r
+            r.* EXCLUDE (locality_id, day_of_year, common_name, filename)
+        FROM (SELECT * FROM staged_counts {without}) r
         JOIN hotspots h USING (locality_id)
         JOIN taxa t USING (common_name)
         ORDER BY r.day_of_year, h.hotspot_idx, t.species_idx;
         """)
 
-        staged = count_rows(con, "staged_counts")
+        staged = count_rows(con, "staged_counts") - dropped
         written = count_rows(con, "detection_counts")
         if staged != written:
             raise RuntimeError(

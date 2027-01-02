@@ -2,8 +2,7 @@
 
 The pipeline's SQL is checked against a brute-force Python reference of the
 same rules: filters, group-checklist collapsing, vagrant removal, and the
-rolling 7-day window that wraps across the year boundary; and, for the region
-tables, eBird's 48 bar chart weeks over every complete checklist.
+rolling 7-day window that wraps across the year boundary.
 """
 
 import logging
@@ -492,20 +491,53 @@ def test_hotspot_name_flags():
     def flags(name):
         return con.execute(
             f"SELECT {fdp.name_matches_sql('x', fdp.RESTRICTED_ACCESS_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.PRIVATE_PATTERNS)}, "
             f"{fdp.name_matches_sql('x', fdp.STAKEOUT_PATTERNS)}, "
             f"{fdp.name_matches_sql('x', fdp.GENERAL_AREA_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
             [name]).fetchone()
 
-    assert flags("Smith Farm (restricted access)") == (True, False, False)
-    assert flags("Marsh--LIMITED ACCESS") == (True, False, False)
-    assert flags("Pond (private property, by permission only)") == (True, False, False)
-    assert flags("stakeout Snowy Owl, Burlington") == (False, True, False)
-    assert flags("Mount Mansfield--general area") == (False, False, True)
-    assert flags("Hinesburg (please use more specific hotspots)") == (False, False, True)
-    assert flags("General Stark Area Park") == (False, False, False)
-    assert flags("Public Access Point") == (False, False, False)
-    assert flags("Limited Brook Park") == (False, False, False)
-    assert flags(None) == (False, False, False)
+    restricted, private, stakeout, general = (
+        tuple(i == n for i in range(4)) for n in range(4))
+    both = (True, True, False, False)
+    neither = (False, False, False, False)
+    for name, expected in [
+        ("Smith Farm (restricted access)", restricted),
+        ("Marsh--LIMITED ACCESS", restricted),
+        ("Howden Farm (owner permission required)", restricted),
+        ("Sebago Beach Recreation Area (No Public Access)", restricted),
+        ("Oak Top (private)", private),
+        ("Gramercy Park (private park)", private),
+        ("EECO Farm [Private], East Hampton", private),
+        ("Lake Tibet (private property)", private),
+        ("Gravel pit, private land off Route 7", private),
+        ("New Berlin Wetland Trust - Private", private),
+        ("Pond (private property, by permission only)", both),
+        ("Migratory Haven (Private/Restricted Access)", both),
+        ("Earl Reservoir Park (Private: Residents Only)", both),
+        ("stakeout Snowy Owl, Burlington", stakeout),
+        ("Mount Mansfield--general area", general),
+        ("Hinesburg (please use more specific hotspots)", general),
+        ("Nauset Heights--general area (private)", (False, True, False, True)),
+        ("Little Private Beach, Marblehead", neither),
+        ("Luangwa Lodge and Private Reserve", neither),
+        ("Privateer Park (north lot)", neither),
+        ("General Stark Area Park", neither),
+        ("Public Access Point", neither),
+        ("Limited Brook Park", neither),
+        (None, neither),
+    ]:
+        assert flags(name) == expected, name
+
+
+def test_apply_hotspot_flags_adds_columns_to_an_existing_database():
+    con = duckdb.connect()
+    con.execute("CREATE TABLE hotspots AS SELECT * FROM (VALUES "
+                "('Oak Top (private)'), ('Bergen Swamp (restricted access)')) t(locality)")
+    fdp.apply_hotspot_flags(con)
+    fdp.apply_hotspot_flags(con)  # safe to rerun
+    assert con.execute("SELECT restricted_access, private, stakeout, general_area "
+                       "FROM hotspots ORDER BY locality").fetchall() == [
+        (True, False, False, False), (False, True, False, False)]
 
 
 @pytest.mark.parametrize("rule", ["keep", "discard"])
@@ -776,6 +808,35 @@ def test_failed_batch_is_tried_in_halves(pipeline_env, monkeypatch):
     assert _counts_in(paths) == _reference_counts([r for r in rows if r["COUNTRY CODE"] == "US"])
 
 
+def test_hotspot_in_two_regions_is_listed_once(pipeline_env):
+    """eBird gives a few locations two counties or countries, so two regions stage
+    them. The one with the most counts is kept."""
+    paths, world, rows = pipeline_env
+    stray = [dict(r) for r in rows if r["COUNTRY CODE"] == "US" and r["LOCALITY TYPE"] == "H"]
+    place = stray[0]["LOCALITY ID"]
+    canada = next(r for r in rows if r["COUNTRY CODE"] == "CA")
+    days = sorted({r["OBSERVATION DATE"][5:] for r in stray if r["LOCALITY ID"] == place})[:1]
+    extra = []
+    for year in (2023, 2024, 2025):  # three years, or the vagrant rule drops it
+        extra.append({**canada, "LOCALITY ID": place, "LOCALITY TYPE": "H",
+                      "OBSERVATION DATE": f"{year}-{days[0]}", "GROUP IDENTIFIER": "",
+                      "COMMON NAME": stray[0]["COMMON NAME"], "CATEGORY": "species",
+                      "OBSERVATION COUNT": "1", "ALL SPECIES REPORTED": "1", "EXOTIC CODE": "",
+                      "PROTOCOL NAME": "Traveling", "SAMPLING EVENT IDENTIFIER": f"S9{year}"})
+    _write_ebd(world, rows + extra)
+    _run(paths, world, 10_000_000)
+
+    con = duckdb.connect(str(paths["COMBINED_STAGING"]), read_only=True)
+    assert con.execute("SELECT COUNT(*) - COUNT(DISTINCT locality_id) FROM hotspots"
+                       ).fetchone() == (1,)
+    con.close()
+    assert _counts_in(paths) == _reference_counts(rows)
+    con = duckdb.connect(str(paths["COMBINED_NEW"]), read_only=True)
+    assert con.execute("SELECT country FROM hotspots WHERE locality_id = ?",
+                       [int(place[1:])]).fetchall() == [("United States",)]
+    con.close()
+
+
 def test_finalize_reads_counts_staged_in_the_database(pipeline_env):
     """A staging DB from before regions' counts went to files of their own."""
     paths, world, rows = pipeline_env
@@ -847,3 +908,43 @@ def test_rerun_after_clearing_staging_splits_again(tmp_path):
     assert second.returncode == 0, second.stderr
     assert "split again" in second.stderr
     assert (run / "combined_new.duckdb").exists()
+
+
+PATH_NAMES = ["DATA_DIR", "RAW_DIR", "SPLIT_DIR", "SPLIT_DONE_MARKER", "TEMP_DIR",
+              "COMBINED_STAGING", "COMBINED_NEW", "COMBINED_LIVE", "COMBINED_OLD", "FAILED_LOG",
+              "SUBNATIONAL1_CSV", "SYNTHETIC_DIR", "SYNTHETIC_DONE_MARKER", "PIPELINE_LOG"]
+
+
+def test_set_data_dir_moves_every_path(monkeypatch, tmp_path):
+    for name in PATH_NAMES:
+        monkeypatch.setattr(ep, name, getattr(ep, name))
+    ep.set_data_dir(tmp_path / "US-VT")
+    for name in PATH_NAMES:
+        if name != "SUBNATIONAL1_CSV":
+            assert str(getattr(ep, name)).startswith(str(tmp_path / "US-VT")), name
+    assert Path("data") / "subnational1.csv" == ep.SUBNATIONAL1_CSV  # kept: none in the run dir
+
+
+def test_missing_state_file_messages(monkeypatch, tmp_path, caplog):
+    for name in PATH_NAMES:
+        monkeypatch.setattr(ep, name, getattr(ep, name))
+    ep.set_data_dir(tmp_path / "US-VT")
+    ep.RAW_DIR.mkdir(parents=True)
+    link = ep.RAW_DIR / "ebd_relNov-2026.txt"
+    link.symlink_to(tmp_path / "no-such-dir" / "ebd_US-VT_relNov-2026.txt")
+    assert ep.find_world_file("relNov-2026") is None
+    assert ep.broken_links("relNov-2026") == {
+        link: str(tmp_path / "no-such-dir" / "ebd_US-VT_relNov-2026.txt")}
+    with caplog.at_level("ERROR"):
+        ep.log_download_instructions("relNov-2026", ep.RAW_DIR / "ebd_relNov-2026.tar")
+    assert "which doesn't exist" in caplog.text
+    assert "world tar" not in caplog.text  # a test run, not the world build
+
+
+def test_sampling_file_is_refused(tmp_path):
+    sampling = tmp_path / "ebd_US-VT_smp_relNov-2026_sampling.txt"
+    sampling.write_text("GLOBAL UNIQUE IDENTIFIER\tSAMPLING EVENT IDENTIFIER\tLOCALITY\n")
+    assert "sampling event file" in (ep.observation_file_problem(sampling) or "")
+    observations = tmp_path / "ebd_US-VT_smp_relNov-2026.txt"  # a download with sampling
+    observations.write_text("GLOBAL UNIQUE IDENTIFIER\tCOMMON NAME\tOBSERVATION COUNT\n")
+    assert ep.observation_file_problem(observations) is None

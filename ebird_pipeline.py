@@ -431,7 +431,7 @@ def build_synthetic_stage(config, geocode_url, memory_limit):
 
 def check_split_columns(con, regions):
     """Stop with instructions if a completed split predates a column the
-    pipeline needs (a split from before the region tables held hotspot rows
+    pipeline needs (a split from before synthetic hotspots held hotspot rows
     only, so it can't be patched up)."""
     if not regions:
         return
@@ -928,10 +928,10 @@ def main():
                              f"--swap-only (default: {DATA_DIR})")
     parser.add_argument("--hotspots-only", metavar="DB", nargs="?", const=str(COMBINED_NEW),
                         help="Only rerun the small stages in DB: hotspot flags (restricted "
-                             "access, stakeout, general area), counties for hotspots eBird "
-                             "left without one, and the regions tables with major regions "
-                             f"(default: {COMBINED_NEW}); stop the app first if DB is the "
-                             "one it serves")
+                             "access, private, stakeout, general area), counties for "
+                             "hotspots eBird left without one, and the regions tables "
+                             f"with major regions (default: {COMBINED_NEW}); stop the "
+                             "app first if DB is the one it serves")
     parser.add_argument("--finalize-only", "--sort-only", action="store_true",
                         help="Only rebuild combined_new.duckdb from the staging DB")
     parser.add_argument("--dry-run", action="store_true",
@@ -1023,12 +1023,14 @@ def main():
             regions_stage.build_regions(con, SUBNATIONAL1_CSV)
             flagged = con.execute(
                 "SELECT COUNT(*) FILTER (WHERE restricted_access), "
-                "COUNT(*) FILTER (WHERE stakeout), COUNT(*) FILTER (WHERE general_area) "
-                "FROM hotspots").fetchone() or (0, 0, 0)
+                "COUNT(*) FILTER (WHERE private), COUNT(*) FILTER (WHERE stakeout), "
+                "COUNT(*) FILTER (WHERE general_area) "
+                "FROM hotspots").fetchone() or (0, 0, 0, 0)
         finally:
             con.close()
         log.info(f"Hotspot flags updated in {args.hotspots_only}: {flagged[0]:,} restricted "
-                 f"access, {flagged[1]:,} stakeouts, {flagged[2]:,} general areas")
+                 f"access, {flagged[1]:,} private, {flagged[2]:,} stakeouts, "
+                 f"{flagged[3]:,} general areas")
         return
 
     if args.finalize_only:

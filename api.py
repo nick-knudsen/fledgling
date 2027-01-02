@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +39,16 @@ BASE_DIR = Path(__file__).resolve().parent
 # the same folder.
 DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
+# DuckDB would keep up to 80% of the machine's memory. Past this limit, the
+# biggest searches (a country or the world for a month) use temporary files
+# instead. Its default place for those is next to the database, which the
+# container mounts read-only.
+DB_CONFIG: dict[str, str | bool | int | float | list[str]] = {
+    "memory_limit": "600MB",
+    "temp_directory": str(Path(tempfile.gettempdir()) / "fledgling-duckdb"),
+}
+DB_TEMP_LIMIT = "10GB"
+
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
 with open(BASE_DIR / "pyproject.toml", "rb") as f:
@@ -61,7 +72,9 @@ def get_cursor() -> duckdb.DuckDBPyConnection:
     global _db
     with _db_lock:
         if _db is None:
-            _db = duckdb.connect(DB_PATH, read_only=True)
+            _db = duckdb.connect(DB_PATH, read_only=True, config=DB_CONFIG)
+            # DuckDB 1.4.5 ignores this one in config.
+            _db.execute(f"SET max_temp_directory_size = '{DB_TEMP_LIMIT}'")
         return _db.cursor()
 
 
@@ -102,23 +115,50 @@ class OptimizeRequest(BaseModel):
 
 EBIRD_TIMEOUT_SECONDS = 30
 
+# How far around a synthetic hotspot to look for recent sightings.
+NEARBY_KM = 1
+
 # The recent-species endpoint's eBird requests run in their own threads. In the
 # pool FastAPI runs the other endpoints in, a hanging eBird could use up every
 # thread and block searches too.
 _ebird_pool = ThreadPoolExecutor(max_workers=20, thread_name_prefix="ebird")
 
 
-def fetch_recent_species(locality_id: int) -> set[str] | None:
-    """Fetch species recently observed at a hotspot from the eBird API.
+def recent_species_url(locality_id: int) -> str | None:
+    """The eBird request for a hotspot's sightings in the last 30 days.
 
-    Returns a set of common names, or None if the lookup failed. Synthetic
-    hotspots (negative ids) aren't on eBird, so they always return None.
+    Synthetic hotspots (negative ids) aren't on eBird, so theirs asks for
+    everything reported within NEARBY_KM. None if one isn't in the database,
+    such as in a trip saved before the hotspots were rebuilt.
     """
-    if locality_id < 0:
-        return None
-    url = f"https://api.ebird.org/v2/data/obs/L{locality_id}/recent?back=30"
-    req = Request(url, headers={"X-eBirdApiToken": EBIRD_API_KEY})
+    if locality_id >= 0:
+        return f"https://api.ebird.org/v2/data/obs/L{locality_id}/recent?back=30"
+    con = get_cursor()
     try:
+        row = con.execute(
+            "SELECT latitude, longitude FROM hotspots WHERE locality_id = ?", [locality_id]
+        ).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return None
+    return (
+        "https://api.ebird.org/v2/data/obs/geo/recent"
+        f"?lat={row[0]}&lng={row[1]}&dist={NEARBY_KM}&back=30"
+    )
+
+
+def fetch_recent_species(locality_id: int) -> set[str] | None:
+    """Fetch species recently observed at a hotspot from the eBird API, or
+    near it if it's synthetic.
+
+    Returns a set of common names, or None if the lookup failed.
+    """
+    try:
+        url = recent_species_url(locality_id)
+        if url is None:
+            return None
+        req = Request(url, headers={"X-eBirdApiToken": EBIRD_API_KEY})
         with urlopen(req, timeout=EBIRD_TIMEOUT_SECONDS) as resp:
             data = json.loads(resp.read())
             return {obs["comName"] for obs in data}
@@ -155,7 +195,8 @@ class RecentSpecies(BaseModel):
 
 @app.get("/api/hotspots/{locality_id}/recent-species")
 async def get_recent_species(locality_id: int) -> RecentSpecies:
-    """Common names of the species reported at a hotspot in the last 30 days."""
+    """Common names of the species reported at a hotspot in the last 30 days,
+    or within NEARBY_KM of it if it's synthetic."""
     lookup = asyncio.get_running_loop().run_in_executor(
         _ebird_pool, fetch_recent_species, locality_id
     )

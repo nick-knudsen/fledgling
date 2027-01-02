@@ -111,7 +111,7 @@ function rows(id, items) {
 }
 rows("kinds", Object.keys(KINDS).map(k => [k, KINDS[k].label, all.filter(s => s.kind === k).length, icon(k)]));
 rows("extras", Object.entries(EXTRAS).map(([k, label]) => [k, label, null]));
-el("setting").textContent = `At least ${C.min_cluster_size} pins and ${C.min_observers} observers, pins joined within ${C.epsilon_km} km, 90% of them within ${C.max_radius_km} km of the centre. ` +
+el("setting").textContent = `At least ${C.min_cluster_size} pins and ${C.min_observers} observers, pins joined within ${C.cluster_selection_epsilon_km} km, 90% of them within ${C.max_radius_km} km of the centre. ` +
   (C.hotspot_km || C.hotspot_name_km ? `First, pins joined the nearest real hotspot within ${C.hotspot_km} km` + (C.hotspot_density_pins ? ", less where pins are dense" : "") +
     (C.hotspot_name_km ? `, or one within ${C.hotspot_name_km} km that shares a rare word with their name` : "") + ". " : "") +
   (C.cleanup_km ? `After clustering, pins closer to a real hotspot than to their cluster, or in no kept cluster, joined one within ${C.cleanup_km} km. ` : "") +

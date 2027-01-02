@@ -1,10 +1,10 @@
 """EDA of hotspot names, to find every way they say a hotspot has restricted
-access, is a general area that asks for a more specific hotspot, or is a
+access, is private, is a general area that asks for a more specific hotspot, or is a
 stakeout for one rare bird, in any language, before the name filters are
 settled.
 
 Run it on the world database (hotspots worldwide), or on one state's eBird
-Basic Dataset file or the observations.parquet the other EDA script makes:
+Basic Dataset file or a Parquet copy of one:
 
     uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb \\
         --out data/eda/hotspot-names
@@ -39,27 +39,35 @@ import frequency_data_pipeline as fdp  # noqa: E402
 # is a candidate for the reader to judge, not a flag.
 ACCESS_STEMS: tuple[str, ...] = (
     # English
-    "access", "restrict", "limited", "private", "permission", "permit", "closed",
+    "access", "restrict", "limited", "permission", "permit", "closed",
     "members", "residents", "authori", "no entry", "trespass", "gated",
     # Spanish, Portuguese, Italian, French, Catalan
     "acceso", "acesso", "accesso", "acces", "restring", "restrit", "ristrett",
-    "restreint", "limitad", "limitat", "privad", "privat", "prive", "permiso",
+    "restreint", "limitad", "limitat", "permiso",
     "permis", "permes", "autoriz", "autoris", "cerrad", "fechad", "chius", "ferme",
-    "prohib", "proib", "interdit", "vietat", "propiedad", "propriedade",
-    "propriet", "socios", "residentes", "solo con", "somente", "apenas com",
-    "sur rendez", "con cita", "agendad",
+    "prohib", "proib", "interdit", "vietat", "socios", "residentes", "solo con", "somente",
+    "apenas com", "sur rendez", "con cita", "agendad",
     # German, Dutch, Nordic
     "zugang", "zutritt", "eingeschrank", "beschrank", "genehmig", "verbot",
-    "betreten", "toegang", "beperkt", "verboden", "prive", "tilgang", "adgang",
-    "tilltrade", "atkomst", "privat",
+    "betreten", "toegang", "beperkt", "verboden", "tilgang", "adgang",
+    "tilltrade", "atkomst",
     # Central and Eastern Europe, Turkey
-    "dostep", "pristup", "prywat", "soukrom", "zakaz", "erisim", "ozel",
+    "dostep", "pristup", "zakaz", "erisim",
     # Cyrillic, Greek, Hebrew, Arabic
-    "доступ", "частн", "закрыт", "приват", "пропуск", "ιδιωτικ", "πρόσβαση",
-    "פרטי", "גישה", "خاص", "ممنوع",
+    "доступ", "закрыт", "пропуск", "πρόσβαση", "גישה", "ممنوع",
     # Chinese, Japanese, Korean, Thai
-    "私人", "私有", "私家", "禁止", "立入", "非公開", "許可", "限定", "出入",
-    "사유지", "출입", "통제", "ส่วนบุคคล", "ห้าม",
+    "禁止", "立入", "非公開", "許可", "限定", "出入",
+    "출입", "통제", "ห้าม",
+)
+PRIVATE_STEMS: tuple[str, ...] = (
+    # English, Spanish, Portuguese, Italian, French, Catalan, German, Dutch, Nordic
+    "private", "privad", "privat", "prive", "propiedad", "propriedade", "propriet",
+    # Central and Eastern Europe, Turkey
+    "prywat", "soukrom", "ozel",
+    # Cyrillic, Greek, Hebrew, Arabic
+    "частн", "приват", "ιδιωτικ", "פרטי", "خاص",
+    # Chinese, Japanese, Korean, Thai
+    "私人", "私有", "私家", "사유지", "ส่วนบุคคล",
 )
 GENERAL_AREA_STEMS: tuple[str, ...] = (
     # English
@@ -96,6 +104,7 @@ STAKEOUT_STEMS: tuple[str, ...] = (
 )
 CATEGORIES = {
     "restricted_access": (ACCESS_STEMS, fdp.RESTRICTED_ACCESS_PATTERNS),
+    "private": (PRIVATE_STEMS, fdp.PRIVATE_PATTERNS),
     "general_area": (GENERAL_AREA_STEMS, fdp.GENERAL_AREA_PATTERNS),
     "stakeout": (STAKEOUT_STEMS, fdp.STAKEOUT_PATTERNS),
 }
@@ -199,7 +208,7 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
     s = result["summary"].iloc[0]
     tags, phrases = result["tags"], result["phrases"]
     flagged = ", ".join(f"{int(s[name]):,} {name}" for name in CATEGORIES)
-    lines = [f"# Restricted-access, general-area and stakeout wording in hotspot names "
+    lines = [f"# Restricted-access, private, general-area and stakeout wording in hotspot names "
              f"({source.name})", "",
              f"{int(s['hotspots']):,} hotspots; the current filters flag {flagged}.", ""]
     for name in CATEGORIES:

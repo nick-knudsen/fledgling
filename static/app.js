@@ -2175,18 +2175,14 @@ function showRecentSightings(localityId) {
     const shown = resultsMode === "explore" ? lastResultsData?.hotspots : itinerary;
     const h = shown?.find(h => h.locality_id === localityId);
     if (!card || !h) return;
-    card.querySelector(".recent-note").textContent = recentNote(h);
     const tbody = card.querySelector("tbody");
     tbody.innerHTML = speciesRows(h, h.target_species.slice(0, tbody.rows.length));
 }
 
-function recentNote(h) {
-    if (h.target_species.length === 0) return "";
-    if (h.recently_birded === false) return "No eBird checklists here in the last 30 days.";
-    if (h.recently_birded !== null) return "";
-    return loadingRecent.has(h.locality_id)
-        ? "Loading recent sightings from eBird..."
-        : "Couldn't load recent sightings from eBird.";
+// Unofficial hotspots aren't on eBird, so theirs are all sightings nearby
+// (NEARBY_KM in api.py).
+function recentPlace(h) {
+    return h.synthetic ? "within 1 km" : "here";
 }
 
 // Whether a species was reported in the last 30 days. A cross would be
@@ -2194,14 +2190,14 @@ function recentNote(h) {
 // Trips saved before recently_birded existed don't have it.
 function recentIcon(h, sp) {
     const icon = (symbol, title, cls = "") => `<span class="recent-icon ${cls}" title="${title}">${symbol}</span>`;
-    if (sp.recently_observed) return icon("\u2705", "Reported here in the last 30 days");
-    if (h.recently_birded === false) return icon("&ndash;", "No eBird checklists here in the last 30 days", "recent-none");
+    if (sp.recently_observed) return icon("\u2705", `Reported ${recentPlace(h)} in the last 30 days`);
+    if (h.recently_birded === false) return icon("&ndash;", `No eBird checklists ${recentPlace(h)} in the last 30 days`, "recent-none");
     if (h.recently_birded === null) {
         return loadingRecent.has(h.locality_id)
             ? icon("...", "Loading recent sightings from eBird", "recent-none")
             : icon("\u2753", "Couldn't load recent sightings from eBird");
     }
-    return icon("\u274C", "Not reported here in the last 30 days");
+    return icon("\u274C", `Not reported ${recentPlace(h)} in the last 30 days`);
 }
 
 function speciesRows(h, species) {
@@ -2219,10 +2215,10 @@ function speciesRows(h, species) {
 
 function speciesTable(h) {
     const total = h.target_species.length;
+    const recentHeading = `Reported${h.synthetic ? " within 1&nbsp;km" : ""} in the last 30 days?`;
     return `
-        <div class="recent-note">${recentNote(h)}</div>
         <table>
-            <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
+            <thead><tr><th>Species</th><th>Detection Probability</th><th>${recentHeading}</th></tr></thead>
             <tbody>${speciesRows(h, h.target_species.slice(0, SPECIES_SHOWN))}</tbody>
         </table>
         ${total > SPECIES_SHOWN ? `<button type="button" class="list-more-btn see-all-btn">See all ${total}</button>` : ""}
@@ -2243,6 +2239,17 @@ function wireSeeAllButtons(container, hotspots) {
             if (!showingAll) card.scrollIntoView({ block: "start" });
         });
     });
+}
+
+// Synthetic hotspots have no page on eBird, and Google Maps wouldn't know their
+// names, so their map link drops a pin on the exact coordinates.
+function hotspotLinks(h) {
+    const link = (url, text) => `<a href="${url}" target="_blank" rel="noopener">${text}</a>`;
+    if (h.synthetic) {
+        return link(`https://www.google.com/maps/search/?api=1&amp;query=${h.latitude},${h.longitude}`, "View on Google Maps");
+    }
+    return link(`https://ebird.org/hotspot/L${h.locality_id}`, "View on eBird") + " &middot; "
+        + link(`https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z`, "View on Google Maps");
 }
 
 function renderExploreView() {
@@ -2287,7 +2294,7 @@ function renderExploreView() {
             <div class="hotspot-card" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
                     <span class="rank">${i + 1}</span>
-                    <span class="name">${h.locality}${h.synthetic ? '<span class="unofficial-tag" title="Not an eBird hotspot: a spot where several birders logged their own locations">Unofficial</span>' : ""}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
+                    <span class="name">${h.locality}${h.synthetic ? '<span class="unofficial-tag" title="Not an eBird hotspot: a spot created by clustering personal locations">Unofficial</span>' : ""}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.target_species.reduce((sum, sp) => sum + sp.probability, 0).toFixed(2)} ${noun}</span>
                         <span class="gain-marginal">+${marginalGain.toFixed(2)} marginal</span>
@@ -2300,8 +2307,7 @@ function renderExploreView() {
                     <div class="hotspot-meta">
                         ${h.county || regionName(h.state) || ""} &middot;
                         ${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)} &middot;
-                        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
-                        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a> &middot;
+                        ${hotspotLinks(h)} &middot;
                         <a href="#" class="exclude-btn" data-locality-id="${h.locality_id}">Exclude &amp; Recalculate</a>
                     </div>
                     ${speciesTable(h)}
@@ -2613,8 +2619,7 @@ function renderPlanView() {
                     <div class="hotspot-meta">
                         ${h.county || regionName(h.state) || ""} &middot;
                         ${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)} &middot;
-                        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
-                        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a>
+                        ${hotspotLinks(h)}
                     </div>
                     ${speciesTable(h)}
                 </div>

@@ -9,10 +9,10 @@ observation pass are cheap to rerun on their own.
 | 2. Synthetic hotspots | the split, personal locations only | `data/synthetic/` | delete `data/synthetic/` and the staging DB |
 | 3. Observations | each country (or state, or batch of counties) of the split | `data/combined_staging.duckdb`, counts in `data/combined_staging_counts/` | (the long pass) |
 | 4. Finalize | staging | `data/combined_new.duckdb` | `--finalize-only` |
-| 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | hotspot flags, inferred counties, `regions`, `major_regions`, `major_region_members`, major-region frequency rows | `--hotspots-only [DB]`, seconds |
+| 5. Small stages | the `hotspots` and region tables, `subnational1.csv`, `region_data/major_regions.csv` | hotspot flags, inferred counties, `regions`, `major_regions`, `major_region_members` | `--hotspots-only [DB]`, seconds |
 
-Stage 5 runs inside finalize too. It reads no observations, so new flag patterns, county fixes or
-major regions apply with `--hotspots-only` without touching observations. It writes to the database it's given, so run it
+Stage 5 runs inside finalize too. It reads no observations, so new flag patterns, county fixes or major regions
+apply with `--hotspots-only` without touching observations. It writes to the database it's given, so run it
 on `combined_new.duckdb` before the swap, or stop the app first if you point it at the live one.
 
 ## What the split keeps
@@ -48,7 +48,7 @@ Stationary, eBird Pelagic Protocol and Nocturnal Flight Call Count (`KEPT_PROTOC
 30). Completeness is filtered when the raw EBD is read, so the split holds complete lists only. The
 protocol is filtered where each region's observations are read and where personal locations are
 collected for synthetic hotspots, so an existing split stays usable. The rule applies to
-`detection_counts`, the region tables and clustering.
+`detection_counts` and clustering.
 
 ## Recent years
 
@@ -73,8 +73,7 @@ all years, so a species doesn't vanish from a recent window just for being rarer
 
 ## Exotic species
 
-`--exclude-exotic` drops observations with these eBird exotic codes everywhere (hotspot and
-region tables): X escapee, P provisional, N naturalized. The default drops `X` only: escapees go,
+`--exclude-exotic` drops observations with these eBird exotic codes: X escapee, P provisional, N naturalized. The default drops `X` only: escapees go,
 naturalized species like House Sparrow stay, and provisional ones stay unless you pass
 `--exclude-exotic X,P`. The code stays in the split, so the setting can change without a re-split.
 
@@ -101,17 +100,14 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   checklists (`--home-checklists`), over 90% of them one observer's, who was stationary for at
   least 80%. On Vermont a few such homes held nearly all the checklists of the hotspot next to
   them. Regular patches and walks have as few observers but are mostly travelling, so they stay.
-- Name: the typed name at least 3 observers (and 40% of the cluster's) agree on, after
-  normalizing ("Gore Road" = "Gore Rd."). Names that look like a home ("my yard", "Mom's house")
-  or a street address are never used. Otherwise `--geocode-url`, a Nominatim-compatible
+- Name: the typed name the most observers agree on, at least 3, after normalizing ("Gore Road" =
+  "Gore Rd."). House numbers, postcodes and eBird's region codes are dropped first, so "483 Gore
+  Rd, Highgate Center US-VT" counts as "Gore Rd, Highgate Center". Names that look like a home or
+  someone's land ("my yard", "Mom's house", "Miller Farm") are never used. The map script names
+  spots by the same rule. Otherwise `--geocode-url`, a Nominatim-compatible
   `/reverse` endpoint, gives "road or park, town"; without one the name is "Unnamed spot (lat,
   lon)". The public Nominatim server doesn't allow bulk jobs, so a world build needs a
   self-hosted server or a paid provider.
-- How many clusters each way: `clusters.parquet` keeps every cluster's best typed name
-  (`top_name`) and how many observers typed it (`top_name_observers`), even when it falls short.
-  The state EDA report and the test-run notebook count how many synthetic hotspots are named
-  from typed names and how many would need Nominatim, under the current rule and under looser
-  or stricter ones, with examples, without calling any geocoder.
 - Real hotspots first: before clustering, each personal location within `--hotspot-km` (1 km) of the
   nearest real hotspot in its county joins it, on its own, with no minimum of pins or observers.
   Only the rest are clustered.
@@ -132,8 +128,8 @@ Stage 2 (`synthetic_hotspots.py`) clusters personal-location checklists into syn
   clusters within 1 km of a real hotspot in their county.
 - A synthetic hotspot's `locality_id` is minus the smallest personal locality id in it: negative,
   never an eBird id, and mostly stable between builds. `hotspots.synthetic` is true for them, the
-  API returns `synthetic` per hotspot, the result cards tag them "Unofficial", and the recent
-  sightings lookup skips them (they aren't on eBird).
+  API returns `synthetic` per hotspot, the result cards tag them "Unofficial", and their recent
+  sightings are eBird's within 1 km, since they have no page there.
 
 Memory: `--memory` (2 GB) is meant to hold the whole stage, workers included, however many locations
 there are. Sightings are first cut down to one row per checklist, which DuckDB can spill to disk,
@@ -148,8 +144,7 @@ fewer `--workers` if the machine is tight.
 
 ## Regions and major regions
 
-`regions.py` builds `regions` (country, subnational1, subnational2, with name, parent, the first and
-last year of data, and where the row came from) from the regions in the eBird data plus eBird's
+`regions.py` builds `regions` (country, subnational1, subnational2, with name and parent) from the regions in the eBird data plus eBird's
 `subnational1.csv` (kept at `data/subnational1.csv`, next to the served database), so every
 country and state has a name even with no data. `/api/region-names` now reads it, falling back to
 the CSV for an older database.
@@ -202,38 +197,28 @@ public domain), and elsewhere they'd have to be matched by name.
 
 ## Hotspot flags
 
-`restricted_access`, `stakeout` and `general_area` are matched case-insensitively against hotspot
-names. Patterns are in `frequency_data_pipeline.py` (`RESTRICTED_ACCESS_PATTERNS`,
-`STAKEOUT_PATTERNS`, `GENERAL_AREA_PATTERNS`): things like "restricted access", "limited access",
-"private property", "by permission", "permit required", "closed to the public", "no trespassing";
-"stakeout" or "stake-out"; and "general area" or "please use more specific hotspots". The flags
-are data only: nothing filters on them yet (each is meant for an advanced setting).
+`restricted_access`, `private`, `stakeout` and `general_area` are matched case-insensitively against hotspot names. The
+patterns are in `frequency_data_pipeline.py`:
 
-The patterns are English for now. Names in other languages say the same things ("acceso
-restringido"), so before they're settled, run the name EDA on the world database:
+| flag | matches names with |
+|---|---|
+| `restricted_access` | "restricted access", "limited access", "by permission", "permit required", "closed to the public", "no trespassing", "residents only" |
+| `private` | "private" in a bracketed note, such as "(private)" or "(private park)"; "private property", "private land", "private road", "private residence" or "private access" anywhere; "- private" at the end |
+| `stakeout` | "stakeout" or "stake-out" |
+| `general_area` | "general area" or "please use more specific hotspots" |
+
+A name can have several: "(Private/Restricted Access)" is both private and restricted. "Private" as part of a name, such
+as "Little Private Beach", isn't flagged. The flags are data only: nothing filters on them yet.
+
+The patterns are English for now. Names in other languages say the same things ("acceso restringido"), so before they're
+settled, run the name EDA on the world database:
 
 ```bash
 uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out data/eda/hotspot-names
 ```
 
-It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases
-around access-like, general-area and stakeout words from lists in many languages and scripts, and
-what the current patterns already catch, for all three flags. It also takes an EBD file or the other EDA's observations.parquet.
-
-## EDA on a state file
-
-Before the world build, run `scripts/synthetic_hotspots_eda.py` on a state's EBD download (it
-reads `.txt` or `.txt.gz` and converts it to Parquet once):
-
-```bash
-uv run --group pipeline python scripts/synthetic_hotspots_eda.py \
-    data/raw/ebd_US-VT_relNov-2026.txt.gz --out data/eda/US-VT --check-name gore
-```
-
-Its `report.md` has the synthetic hotspot numbers (distance to the nearest hotspot,
-what each overlap rule would do, names, the most-birded clusters, and any `--check
-LAT,LON` or `--check-name` you ask for), every name each hotspot flag matches plus near misses to check, hotspots eBird left without a county, the rows each recent-years window has for that state, and the file's columns (to spot an
-access or locality-feature column in a new release). `clusters.geojson` puts the clusters on a map.
+It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases around words for each
+flag from lists in many languages and scripts, and what the current patterns already catch. It also takes an EBD file.
 
 ## Test runs on one state
 
@@ -252,7 +237,19 @@ Each country's split partition is deleted once it's processed, so a finished run
 empty. A rerun after clearing the staging database splits the observations file again, so keep it
 (or its link) in `raw/`.
 
-`subnational1.csv` still comes from `data/` when the run folder has none. The Marimo notebook
-`notebooks/pipeline_test_runs.py` (`uv run --group eda marimo edit notebooks/pipeline_test_runs.py`)
-reads every run under `data/test-runs/` (or the folder, of runs or of one run, given with `-- --root DIR`): timing and warnings from the log, table sizes, hotspot
-flags, synthetic hotspots, regions, window sizes and the EDA report. It writes `data/test-runs/summary.md` to share.
+`subnational1.csv` still comes from `data/` when the run folder has none.
+
+## The synthetic hotspot map
+
+`scripts/synthetic_hotspots_map.py` draws a state's synthetic hotspots: the ones kept, the ones dropped and why, and
+the pins behind each. It uses the pipeline's own functions and settings, and `--build` checks that a test run put
+every location in the same place:
+
+```bash
+uv run --group pipeline python scripts/synthetic_hotspots_map.py /path/to/ebd_US-VT_relNov-2026.txt \
+    --out data/eda/US-VT --build data/test-runs/US-VT/synthetic
+```
+
+Vermont with relNov-2026 gives 694 synthetic hotspots, 623 of them with a name. To see what another setting would
+do, leave out `--build` and pass any field of `SyntheticConfig`, such as `--set min_observers=15`. The map holds the
+coordinates of personal locations, so don't publish it.

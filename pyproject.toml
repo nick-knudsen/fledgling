@@ -1,6 +1,6 @@
 [project]
 name = "fledgling"
-version = "1.4.2"
+version = "1.5.0"
 description = "Hotspot search and trip planning for birders, backed by eBird data."
 authors = [
     { name = "Nick Knudsen", email = "nick.knudsen14@gmail.com" }
@@ -29,9 +29,6 @@ dev = [
     "pytest>=9.1.1",
     "ruff>=0.16.3",
 ]
-eda = [
-    "marimo>=0.10",
-]
 graph-build = [
     "osmium>=4.3,<5",
     "scipy>=1.18,<1.19",
@@ -56,10 +53,6 @@ select = [
     "SIM", # simplify
 ]
 
-[tool.ruff.lint.per-file-ignores]
-# A Marimo cell shows its last expression, which looks unused to bugbear.
-"notebooks/*" = ["B018"]
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # hotspot_optimizer.py etc. live at the repo root, not in an installed
@@ -77,5 +70,5 @@ check_untyped_defs = true
 # Third-party libs here don't ship types (or we haven't checked yet) — revisit
 # per-package as stubs become available instead of blanket-ignoring forever.
 [[tool.mypy.overrides]]
-module = ["duckdb.*", "scipy.*", "sklearn.*"]
+module = ["duckdb.*", "marimo.*", "scipy.*", "sklearn.*"]
 ignore_missing_imports = true
