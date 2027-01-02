@@ -221,7 +221,7 @@ it, `pelagic` goes by name only and a warning says so.
 
 The pelagic protocol finds few pelagic hotspots. In relFeb-2026, 375 of the 468 hotspots named pelagic (with 5 or more
 checklists) had it on under 10% of them, and some names ask people not to use it at hotspots. Hotspots with it on half or
-more of their checklists would add 14 to the 560 found by name.
+more of their checklists would add 14 to the 525 found by name.
 
 The patterns come from counting the wording in the world's hotspot names. To count it again after a new build:
 
