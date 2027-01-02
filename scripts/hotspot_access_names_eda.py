@@ -198,6 +198,14 @@ def analyse(path: Path, top: int = 300) -> dict[str, pd.DataFrame]:
             arg_min(locality, length(locality)) AS example
         FROM tags GROUP BY tag ORDER BY hotspots DESC LIMIT {top}""").fetchdf()
 
+    # The same by country, without the flagged ones: a note used in one country, in
+    # its language, is too rare to show up among the world's tags.
+    unflagged = con.execute(f"""
+        SELECT country, tag, count(*) AS hotspots, arg_min(locality, length(locality)) AS example
+        FROM tags WHERE NOT ({' OR '.join(CATEGORIES)}) GROUP BY country, tag HAVING count(*) > 1
+        QUALIFY row_number() OVER (PARTITION BY country ORDER BY count(*) DESC, tag) <= 45
+        ORDER BY country, hotspots DESC, tag""").fetchdf()
+
     # Phrases: pairs of neighbouring words with a stem in them, so "propiedad
     # privada" and "acceso restringido" are counted across every hotspot that
     # uses them, whatever else the name says.
@@ -230,7 +238,7 @@ def analyse(path: Path, top: int = 300) -> dict[str, pd.DataFrame]:
     by_country.columns = ["country", "hotspots", *CATEGORIES]
     con.close()
     return {"summary": summary, "tags": tags, "phrases": pd.concat(phrases, ignore_index=True),
-            "by_country": by_country}
+            "by_country": by_country, "unflagged": unflagged}
 
 
 def protocol_counts(sampling: Path, out: Path) -> Path:
@@ -442,11 +450,12 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
 
 
 def write_outputs(result: dict[str, pd.DataFrame], source: Path, out: Path) -> Path:
-    """Write report.md, tags.csv, phrases.csv and, if compared, pelagic.csv and
-    offshore.csv to `out`; return the report's path."""
+    """Write report.md, tags.csv, phrases.csv, unflagged_by_country.csv and, if
+    compared, pelagic.csv and offshore.csv to `out`; return the report's path."""
     out.mkdir(parents=True, exist_ok=True)
     result["tags"].to_csv(out / "tags.csv", index=False)
     result["phrases"].to_csv(out / "phrases.csv", index=False)
+    result["unflagged"].to_csv(out / "unflagged_by_country.csv", index=False)
     if "pelagic" in result:
         result["pelagic"].to_csv(out / "pelagic.csv", index=False)
     if "offshore" in result:

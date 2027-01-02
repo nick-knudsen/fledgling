@@ -227,20 +227,29 @@ EXOTIC_CODES = ("N", "P", "X")  # naturalized, provisional, escapee
 # name can match both. "Roadside access only" isn't here: anyone can bird those
 # from the road.
 RESTRICTED_ACCESS_PATTERNS = (
-    r"\b(restricted|limited|no public|controlled)[\s-]+access\b",
-    r"\baccess[\s-]+(restricted|limited|by permission|by appointment|only with)",
+    r"\b(restricted|limited|no public|controlled|ltd|authorized|sanctioned)[\s-]+"
+    r"((public|military)[\s-]+)?(access|entry)\b",
+    r"\baccess[\s-]+(restrict|limited|by permission|by appointment|only with)",
     r"[(\[]\s*restricted\s*[)\]]",
     r"\brestricted[\s-]+area\b",
-    r"\b(by|with)[\s-]+permission\b",
-    r"\bpermission[\s-]+(only|required|needed)\b",
-    r"\bpermit[\s-]+(only|required|needed)\b",
+    r"\bpermission\b",
+    r"\bby[\s-]+(permit|appointment)\b|\bpermit[\s-]+(only|required|needed|access)\b",
+    r"\b(registration|booking|reservations?)[\s-]+required\b|\brequires[\s-]+booking\b",
+    r"\bguided[\s-]+(tours?|hikes?|walks?)[\s-]+only\b",
+    r"\b(groups|members|guests|employees|staff)[\s-]+only\b",
+    r"[(\[]\s*((currently|temporarily|permanently)[\s-]+)?closed\s*[)\]]",
     r"\bclosed[\s-]+to[\s-]+(the[\s-]+)?public\b",
     r"\bno[\s-]+(public[\s-]+)?(access|entry|trespassing)\b",
     r"\bnot[\s-]+open[\s-]+to[\s-]+(the[\s-]+)?public\b",
     r"\bresidents[\s-]+only\b",
+    r"\bmilitary[\s-]+zone\b|\bfiring[\s-]+zone\b",
     # Spanish, Portuguese, Italian, French
-    r"\bacc?ess?o[\s-]+(restringid[oa]|restrit[oa]|condicionado|limitado|limitato)\b",
+    r"\bacc?ess?o[\s-]+(restrit[oa]|condicionado|controlado|limitado|limitato|ristretto|regolamentato)\b",
+    r"\bres(t)?ringid[oa]\b|\bautorizac(ao|ion)\b",
     r"\bacces[\s-]+(restreint|limite|interdit)\b",
+    # Polish, Hebrew ("firing zone", "closed"), Korean ("civilian entry control zone")
+    r"\bwstep[\s-]+ograniczony\b",
+    r"שטח אש|[(\[]סגור[)\]]|출입통제",
 )
 # Hotspot names that say the place is private: a note in brackets ("Oak Top
 # (private)", "Gramercy Park (private park)"), "private property" and the like
@@ -249,7 +258,8 @@ RESTRICTED_ACCESS_PATTERNS = (
 # and Private Reserve", "Reserva Privada Los Olingos"), so it doesn't count.
 PRIVATE_PATTERNS = (
     r"[(\[][^()\[\]]*\b(private|privad[oa]s?|privee?)\b[^()\[\]]*[)\]]",
-    r"\bprivate[\s-]+(property|land|road|residence|access)\b",
+    r"\bprivate[\s-]+(propert(y|ies)|lands?|road|residence|access|field|ranch(es)?|pond|wetlands?)\b",
+    r"\bpersonal[\s-]+residence\b",
     r"\b(propiedad|propriedade)[\s-]+privada\b",
     r"\bpropriete[\s-]+privee\b",
     r"\bacc?ess?o[\s-]+privado\b",
@@ -262,16 +272,24 @@ STAKEOUT_PATTERNS = (r"\bstake[\s-]?out\b",)
 # hotspots)".
 GENERAL_AREA_PATTERNS = (
     r"\bgeneral[\s-]+(area|location|vicinity)\b",
-    r"[(\[]\s*(general|gesamt)\s*[)\]]",
+    # A note or ending that is just "general", or starts with it
+    r"[(\[/]\s*general\s*[)\],;:-]|(--|\s[-–])\s*general\s*([^\sa-z]|$)|\bgeneral[\s-]+hotspot\b",
     r"\bmore[\s-]+(specific|precise)\b",
+    r"\b(use|using)[\s-]+(specific|precise)\b|\bunspecified[\s-]+location\b|\bwhole[\s-]+area\b",
     # Spanish, Portuguese, Italian, French, Polish. "Area general" needs something
     # other than a word after it, so "Area General Hospital" isn't one.
     r"\barea[\s-]+general\s*([^a-z\s]|$)",
-    r"\barea[\s-]+(geral|generale)\b",
-    r"\bsecteur[\s-]+general\b",
+    r"\barea[\s-]+(geral|generale|xeral)\b|\blocalidad[\s-]+general\b",
+    r"\b(secteur|domaine|zone)[\s-]+generale?\b",
     r"\bobszar[\s-]+ogolny\b",
-    r"\b(mais|mas|plus)[\s-]+(precis|especific|specifi)",
-    r"\b(localidades|hotspots|sitios)[\s-]+especific[oa]s\b",
+    r"\b(mais|mas|plus)[\s-]+(precis|especif|specifi)",
+    r"\b((sub)?localidades|hotspots?|sitios)[\s-]+especifi",
+    r"\blocali(dade|zacao)[\s-]+precisa\b",
+    # German, Turkish, Hebrew, Arabic, Chinese ("please record by section")
+    r"\bgesamt\b|\ballgemeinen?[\s-]+bereich\b",
+    r"\bgenel[\s-]+(alan|area)\b|\bgenel\s*$",
+    r"כללי|فضاء عام",
+    r"全區|分(段|點|区|區|不同地點)[記记][錄录]",
 )
 # Hotspots out at sea, birded from a boat: "Monterey Bay pelagic (MTY Co., 2+ mi
 # offshore)", "Westport pelagic--Offshore waters". "Offshore" counts only as a
@@ -286,7 +304,7 @@ PELAGIC_PATTERNS = (
     r"\boff[\s-]?shore[\s-]+(waters?|species|continental)\b",
     r"\b(nmi|nautical[\s-]+miles?)\b",
     r"\bseamounts?\b",
-    r"(^|[(\[]|[^t\s][\s-]+)at[\s-]+sea\s*([)\]]|$)",
+    r"(^|[(\[]|[^t\s][\s-]+)at[\s-]+sea\s*([)\]]|$)|[(\[]en mer[)\]]",
     r"\b(au[\s-]+large|ao[\s-]+largo|mar[\s-]+adentro)\b",
 )
 

@@ -778,6 +778,33 @@ def test_exclude_synthetic_changes_nothing_on_an_old_database(client):
     assert len(resp.json()) == 3
 
 
+def test_exclude_types_leaves_out_those_hotspots(client, sample_db_path):
+    _add_recent_windows_and_synthetic(sample_db_path)
+    con = duckdb.connect(sample_db_path)
+    con.execute("ALTER TABLE hotspots ADD COLUMN private BOOLEAN DEFAULT false")
+    con.execute("ALTER TABLE hotspots ADD COLUMN stakeout BOOLEAN")  # no value means no
+    con.execute("UPDATE hotspots SET private = (locality_id = 1), "
+                "stakeout = CASE WHEN locality_id = 2 THEN true END")
+    con.close()
+
+    def found(**params):
+        searched = {h["locality_id"] for h in _optimize(client, k=10, **params)["hotspots"]}
+        named = client.get("/api/search-hotspots", params={"q": "Hotspot", **params}).json()
+        assert {h["locality_id"] for h in named} == searched
+        return searched
+
+    assert found(exclude_types=["private"]) == {2, 3}
+    assert found(exclude_types=["private", "stakeout"]) == {3}
+    assert found(exclude_types=["private"], exclude_synthetic=True) == {2}
+    assert found(exclude_types=["pelagic"]) == {1, 2, 3}  # a type this database lacks
+
+
+def test_unknown_hotspot_type_is_rejected(client):
+    resp = client.post("/api/optimize", json={
+        "start_date": "2023-04-10", "end_date": "2023-04-10", "exclude_types": ["locality_id"]})
+    assert resp.status_code == 422
+
+
 def test_old_database_has_no_synthetic_hotspots_or_recent_years(client):
     assert all(not h["synthetic"] for h in _optimize(client, k=10)["hotspots"])
     resp = client.post("/api/optimize", json={

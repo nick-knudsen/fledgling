@@ -60,6 +60,7 @@ def entry(params=None, **changes):
 
 def test_search_is_logged_with_every_setting_but_the_life_list(client, folder, clock):
     settings = {**SEARCH, "k": 2, "offset": 1, "confidence": 75, "exclude_synthetic": True,
+                "exclude_types": ["stakeout"],
                 "state_counties": [{"state": "VT", "county": "County1"}],
                 "exclude_locality_ids": [987654], "include_recent": False}
     resp = client.post("/api/optimize", json={**settings, "life_list": ["Blue Jay"]})
@@ -133,6 +134,7 @@ def test_digest_has_a_row_per_search():
         entry(), entry({"offset": 10}),
         entry({"state_counties": None, "states": ["Maine", "Ohio", "Utah", "Iowa", "Texas"],
                "target_species": ["Blue Jay"], "confidence": 75, "recent_years": 5,
+               "exclude_types": ["private", "general_area"],
                "end_date": "2027-05-01"},
               hour="2027-01-02T00", seconds=4.25, results=0),
         entry(status=500, seconds=61.0, results=None, hour="2027-01-02T15"),
@@ -142,13 +144,14 @@ def test_digest_has_a_row_per_search():
         "1 found nothing, 1 failed, Load more pressed 1 time, typically 0.5 s",
         "",
         "9 AM | Addison, Vermont | Life list (400 species) | May 1 to May 7 | 10 | 0.5 s",
-        "12 AM | Maine, Ohio, Utah +2 more (75% confidence, last 5 years) | Blue Jay | May 1"
-        " | None | 4.2 s",
+        "12 AM | Maine, Ohio, Utah +2 more (75% confidence, last 5 years, no private/general area"
+        " hotspots) | Blue Jay | May 1 | None | 4.2 s",
         "3 PM | Addison, Vermont | Life list (400 species) | May 1 to May 7 | Error 500"
         " | 61.0 s",
     ]
     assert digest.html.count("<tr><td") == 3
-    assert "Maine, Ohio, Utah +2 more<small>75% confidence, last 5 years</small>" in digest.html
+    assert ("Maine, Ohio, Utah +2 more<small>75% confidence, last 5 years, "
+            "no private/general area hotspots</small>") in digest.html
 
 
 def test_digest_links_starting_points_to_a_map():

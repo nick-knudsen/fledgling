@@ -9,7 +9,16 @@ Entries from before 1.0.0 are grouped by date only.
 
 ## Unreleased
 
+### Added
+- Leave out types of hotspot in Advanced Settings: private, restricted access, stakeouts, general areas and pelagic, as
+  well as unofficial ones. Your browser remembers your choices.
+
+### Fixed
+- Changing an advanced setting after opening a shared link or a saved trip no longer saves that search's other settings
+  as your own.
+
 ### Internal
+- `exclude_types` on `/api/optimize` and `/api/search-hotspots` leaves out hotspots with those flags.
 - `hotspots.restricted_access`, `hotspots.private`, `hotspots.stakeout`, `hotspots.general_area` (catch-all hotspots
   that ask for a more specific one) and `hotspots.pelagic` (out at sea), matched from hotspot names.
   `pelagic` also covers hotspots whose coordinates are at sea (`coast_distance.py`, with the coastline in the `pipeline`

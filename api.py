@@ -28,8 +28,10 @@ import search_log
 from drive_time import DriveTimeGraph, HotspotAccess, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
+    HotspotType,
     RecentDataUnavailable,
     date_range_to_days_of_year,
+    hotspot_type_filter,
     load_probability_matrix,
     major_region_filter,
     major_regions,
@@ -128,6 +130,8 @@ class OptimizeRequest(BaseModel):
     recent_years: RecentYears | None = None
     # Leave out synthetic hotspots (clusters of personal locations).
     exclude_synthetic: bool = False
+    # Leave out other types of hotspot too, such as private ones.
+    exclude_types: list[HotspotType] = []
     # False skips the eBird lookups, which can be slow. Fetch each hotspot's
     # sightings from /api/hotspots/{locality_id}/recent-species instead.
     include_recent: bool = True
@@ -640,6 +644,7 @@ def run_optimization(req: OptimizeRequest):
             confidence=req.confidence,
             recent_years=req.recent_years,
             exclude_synthetic=req.exclude_synthetic,
+            exclude_types=req.exclude_types,
             major_region=major_region,
         )
     except HTTPException:
@@ -705,14 +710,15 @@ def search_hotspots(
     states: str | None = None,
     state_counties: str | None = None,
     exclude_synthetic: bool = False,
+    exclude_types: Annotated[list[HotspotType] | None, Query()] = None,
     major_region: str | None = None,
 ):
     """Search hotspots by name for autocomplete.
 
     Repeat countries to search several (some country names contain commas). It
     takes precedence over country. states is comma-separated. exclude_synthetic
-    leaves out synthetic hotspots, and major_region is used when no other region
-    is given, both as in /api/optimize.
+    and exclude_types (repeat it for several) leave out hotspots, and major_region
+    is used when no other region is given, all as in /api/optimize.
     """
     if len(q) < 2:
         return []
@@ -745,8 +751,7 @@ def search_hotspots(
 
     con = get_cursor()
     try:
-        if exclude_synthetic and "synthetic" in table_columns(con, "hotspots"):
-            geo_filter += " AND NOT COALESCE(synthetic, false)"
+        geo_filter += hotspot_type_filter(con, exclude_synthetic, exclude_types or [])
         if major_region and geo_filter.startswith("1=1"):
             region_filter, region_params = major_region_filter(
                 find_major_region(con, major_region)["members"], "hotspots")

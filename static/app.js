@@ -2491,7 +2491,9 @@ function getGeoFilterParams() {
 async function fetchHotspotSuggestions(query) {
     const params = getGeoFilterParams();
     params.set("q", query);
-    if (getDataSettings().exclude_synthetic) params.set("exclude_synthetic", "true");
+    const { exclude_synthetic, exclude_types = [] } = getDataSettings();
+    if (exclude_synthetic) params.set("exclude_synthetic", "true");
+    exclude_types.forEach(t => params.append("exclude_types", t));
     try {
         const resp = await fetch(`/api/search-hotspots?${params.toString()}`);
         const results = await resp.json();
@@ -2977,13 +2979,15 @@ document.getElementById("confidence-select").addEventListener("change", () => {
 });
 
 // The other advanced settings. Remembered per browser like confidence. Years of data and
-// the unofficial hotspots filter are part of the search, so trips and links
+// the hotspot types left out are part of the search, so trips and links
 // carry them; the number of results is only a display preference.
 const DEFAULT_RESULTS_COUNT = 10;
 const ADVANCED_STORAGE_KEY = "advanced-settings";
 const recentYearsSelect = document.getElementById("recent-years-select");
 const resultsCountSelect = document.getElementById("results-count-select");
 const excludeSyntheticCheckbox = document.getElementById("exclude-synthetic-checkbox");
+// The other types to leave out; each one's value is its name in the API
+const excludeTypeCheckboxes = [...document.querySelectorAll("#hotspot-types input[value]")];
 
 function getResultsCount() {
     return parseInt(resultsCountSelect.value) || DEFAULT_RESULTS_COUNT;
@@ -3000,20 +3004,24 @@ function getDataSettings() {
     const years = parseInt(recentYearsSelect.value);
     if (years) settings.recent_years = years;
     if (excludeSyntheticCheckbox.checked) settings.exclude_synthetic = true;
+    const types = excludeTypeCheckboxes.filter(c => c.checked).map(c => c.value);
+    if (types.length > 0) settings.exclude_types = types;
     return settings;
 }
 
-function setDataSettings({ recent_years, exclude_synthetic }) {
+function setDataSettings({ recent_years, exclude_synthetic, exclude_types }) {
     recentYearsSelect.value = String(recent_years ?? "");
     if (recentYearsSelect.selectedIndex < 0) recentYearsSelect.value = ""; // unknown value
     excludeSyntheticCheckbox.checked = exclude_synthetic === true;
+    for (const c of excludeTypeCheckboxes) c.checked = (exclude_types || []).includes(c.value);
     updateAdvancedBadge();
 }
 
 // Says how many settings are off their defaults, so a folded panel doesn't
 // hide why results changed
 function updateAdvancedBadge() {
-    const changed = Object.keys(getDataSettings()).length
+    const { exclude_types = [], ...others } = getDataSettings();
+    const changed = Object.keys(others).length + exclude_types.length
         + (getResultsCount() !== DEFAULT_RESULTS_COUNT ? 1 : 0)
         + (getConfidence() !== DEFAULT_CONFIDENCE ? 1 : 0);
     const badge = document.getElementById("advanced-settings-badge");
@@ -3021,17 +3029,35 @@ function updateAdvancedBadge() {
     badge.textContent = `${changed} changed`;
 }
 
+function getSavedSettings() {
+    return JSON.parse(localStorage.getItem(ADVANCED_STORAGE_KEY)) || {};
+}
+
 try {
-    const saved = JSON.parse(localStorage.getItem(ADVANCED_STORAGE_KEY)) || {};
+    const saved = getSavedSettings();
     setResultsCount(saved.results_count);
     setDataSettings(saved);
 } catch { /* storage unavailable: keep the defaults */ }
 updateAdvancedBadge();
-document.getElementById("advanced-settings").addEventListener("change", () => {
+// Saves only the setting that changed. The others may have come from a shared link
+// or a trip, and aren't the visitor's own.
+document.getElementById("advanced-settings").addEventListener("change", (e) => {
     updateAdvancedBadge();
     try {
-        localStorage.setItem(ADVANCED_STORAGE_KEY,
-            JSON.stringify({ ...getDataSettings(), results_count: getResultsCount() }));
+        const saved = getSavedSettings();
+        if (e.target === recentYearsSelect) {
+            saved.recent_years = getDataSettings().recent_years;
+        } else if (e.target === resultsCountSelect) {
+            saved.results_count = getResultsCount();
+        } else if (e.target === excludeSyntheticCheckbox) {
+            saved.exclude_synthetic = e.target.checked;
+        } else if (excludeTypeCheckboxes.includes(e.target)) {
+            const types = (saved.exclude_types || []).filter(t => t !== e.target.value);
+            saved.exclude_types = e.target.checked ? [...types, e.target.value] : types;
+        } else {
+            return; // confidence saves itself
+        }
+        localStorage.setItem(ADVANCED_STORAGE_KEY, JSON.stringify(saved));
     } catch { /* ignore */ }
 });
 
@@ -3913,6 +3939,7 @@ function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, lo
     params.set("confidence", body.confidence);
     if (body.recent_years) params.set("years", body.recent_years);
     if (body.exclude_synthetic) params.set("unofficial", "exclude");
+    for (const type of body.exclude_types || []) params.append("exclude", type);
     // URLSearchParams escapes characters a query string allows as they are
     return params.toString().replace(/%3A/gi, ":").replace(/%2C/gi, ",");
 }
@@ -4072,6 +4099,7 @@ function applyLinkParams(params) {
     setDataSettings({
         recent_years: params.get("years"),
         exclude_synthetic: params.get("unofficial") === "exclude",
+        exclude_types: params.getAll("exclude"),
     });
 
     updateOptimizeBtn();

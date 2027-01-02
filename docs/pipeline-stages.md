@@ -202,15 +202,15 @@ and accents, and `pelagic` uses coordinates too. The patterns are in `frequency_
 
 | flag | matches names with |
 |---|---|
-| `restricted_access` | "restricted access", "limited access", "(restricted)", "by permission", "permit required", "closed to the public", "no trespassing", "residents only", "acceso restringido", "acesso condicionado", "accès restreint" |
+| `restricted_access` | "restricted access", "limited access", "(restricted)", "by permission", "permit required", "closed to the public", "no trespassing", "members only", "by appointment", "registration required", "(closed)", "military zone", "acceso restringido", "acesso condicionado", "accès restreint", "wstęp ograniczony" |
 | `private` | "private", "privado" or "privé" in a bracketed note, such as "(private park)"; "private property", "private land", "private road", "private residence", "private access" or "propiedad privada" anywhere; "- private" at the end |
 | `stakeout` | "stakeout" or "stake-out" |
-| `general_area` | "general area", "general location", "(general)", "please use more specific hotspots", "área general", "área geral", "obszar ogólny", "localidade mais precisa" |
+| `general_area` | "general area", "general location", "(general)", "please use more specific hotspots", "área general", "área geral", "obszar ogólny", "localidade mais precisa", "genel alan", "全區" (whole area) |
 | `pelagic` | "pelagic" in many languages; "offshore" as a place ("Tarifa--Offshore", "offshore waters") or after a distance ("2+ mi offshore"); "nmi" or "nautical miles"; "seamount"; "(at sea)"; "au large", "ao largo", "mar adentro" |
 
 A name can have several: "(Private/Restricted Access)" is both private and restricted. "Private" as part of a name, such
-as "Little Private Beach" or "Pumba Private Game Reserve", isn't flagged, nor is "roadside access only". The flags are
-data only: nothing filters on them yet.
+as "Little Private Beach" or "Pumba Private Game Reserve", isn't flagged, nor is "roadside access only". Searches
+leave these out when asked to (`exclude_types` in `/api/optimize`, and the boxes in Advanced Settings).
 
 Hotspots at sea are `pelagic` too, such as "Veatch Canyon". `coast_distance.py` measures how far each hotspot is from
 land with GSHHG's full-resolution coastline, in about 10 seconds for the world. A hotspot counts from 3 km out if its
@@ -230,7 +230,8 @@ uv run python scripts/hotspot_access_names_eda.py data/combined.duckdb --out dat
 ```
 
 With `uv run --group pipeline`, it also compares finding pelagic hotspots by name and by distance from land. It lists every bracketed tag in hotspot names by how many hotspots and countries use it, phrases around words for each
-flag from lists in many languages and scripts, and what the current patterns already catch. It also takes an EBD file.
+flag from lists in many languages and scripts, and what the current patterns already catch. `unflagged_by_country.csv` has the
+tags each country uses more than once that no flag covers: read it after a new build to find wording used in one country. It also takes an EBD file.
 
 With `--sampling` and eBird's sampling event file, it also counts each hotspot's pelagic-protocol checklists and compares
 finding pelagic hotspots by name, by protocol, by either and by both, at several cuts, with the hotspots each one adds:

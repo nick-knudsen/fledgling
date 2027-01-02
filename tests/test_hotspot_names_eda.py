@@ -40,6 +40,7 @@ def _db(tmp_path: Path) -> Path:
 def test_finds_wording_in_other_languages(tmp_path):
     result = eda.analyse(_db(tmp_path))
     assert int(result["summary"].iloc[0]["hotspots"]) == len(NAMES)  # synthetic left out
+    assert result["unflagged"].empty  # needs a tag twice in a country
     tags = result["tags"].set_index("tag")
     assert tags.loc["acceso restringido", "looks_like"] == "restricted_access"
     assert tags.loc["acceso restringido", "pct_restricted_access"] == 100

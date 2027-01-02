@@ -225,6 +225,8 @@ def _changed_settings(e: dict[str, Any]) -> str:
         changed.append(f"last {years} years")
     if p["exclude_synthetic"]:
         changed.append("no unofficial hotspots")
+    if types := p.get("exclude_types"):
+        changed.append("no " + "/".join(t.replace("_", " ") for t in types) + " hotspots")
     if removed := p.get("exclude_locality_ids"):
         changed.append(f"{len(removed)} removed")
     return ", ".join(changed)

@@ -105,6 +105,7 @@ def _(eda, mo, result):
             mo.ui.table(result["pelagic"], page_size=25)])
     tabs["All tags"] = mo.ui.table(tags, page_size=25)
     tabs["By country"] = mo.ui.table(result["by_country"], page_size=25)
+    tabs["Unflagged tags by country"] = mo.ui.table(result["unflagged"], page_size=25)
     mo.ui.tabs(tabs)
     return
 

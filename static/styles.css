@@ -125,7 +125,7 @@ html[data-theme="dark"] .theme-switch-knob { left: 23px; }
     overflow-y: auto;
 }
 
-.form-group label {
+.form-group label, .hotspot-types legend {
     display: block; font-size: 0.8rem; font-weight: 600;
     text-transform: uppercase; letter-spacing: 0.05em;
     color: var(--text-muted); margin-bottom: 0.4rem;
@@ -312,6 +312,9 @@ html[data-theme="dark"] .form-hint.error { color: #ef5350; }
     display: flex; align-items: center; gap: 0.5rem; cursor: pointer;
     font-size: 0.9rem; color: var(--text);
 }
+.hotspot-types { border: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+.hotspot-types legend { padding: 0; margin-bottom: 0.5rem; }
+.type-hint { font-size: 0.85rem; color: var(--text-secondary); }
 .checkbox-row input { width: 16px; height: 16px; margin: 0; flex-shrink: 0; accent-color: var(--accent); }
 
 button.primary {
