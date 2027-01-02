@@ -212,8 +212,9 @@ A name can have several: "(Private/Restricted Access)" is both private and restr
 as "Little Private Beach" or "Pumba Private Game Reserve", isn't flagged, nor is "roadside access only". Pelagic hotspots
 named only for the place, such as "Veatch Canyon", are missed. The flags are data only: nothing filters on them yet.
 
-The pelagic protocol finds few of those. On relFeb-2026, 299 of the 361 hotspots named pelagic had it on under 10% of
-their checklists, and some names ask people not to use it at hotspots.
+The pelagic protocol finds few of those. In relFeb-2026, 375 of the 468 hotspots named pelagic (with 5 or more
+checklists) had it on under 10% of them, and some names ask people not to use it at hotspots. Hotspots with it on half or
+more of their checklists would add 14 to the 560 found by name.
 
 The patterns come from counting the wording in the world's hotspot names. To count it again after a new build:
 
