@@ -1,0 +1,230 @@
+{
+ "params": {
+  "date ranges": [
+   [
+    "2026-01-10",
+    "2026-01-16"
+   ],
+   [
+    "2026-05-15",
+    "2026-05-21"
+   ],
+   [
+    "2026-09-10",
+    "2026-09-16"
+   ],
+   [
+    "2026-01-01",
+    "2026-01-07"
+   ]
+  ],
+  "busiest week": [
+   "2026-01-01",
+   "2026-01-07"
+  ],
+  "hotspots": [
+   103,
+   201,
+   101
+  ],
+  "country": "United States",
+  "state": "Vermont",
+  "searches": [
+   "Hotsp"
+  ]
+ },
+ "12. Row counts": {
+  "tables": {
+   "detection_counts": 225,
+   "hotspots": 4,
+   "processed_regions": 2,
+   "taxa": 3
+  },
+  "hotspots per state": {
+   "Canada / Ontario": {
+    "real": 1,
+    "synthetic": 0
+   },
+   "United States / New Hampshire": {
+    "real": 1,
+    "synthetic": 0
+   },
+   "United States / Vermont": {
+    "real": 2,
+    "synthetic": 0
+   }
+  }
+ },
+ "13. Top hotspots": {
+  "Vermont": [
+   [
+    101,
+    "Hotspot 101",
+    57
+   ],
+   [
+    102,
+    "Hotspot 102",
+    53
+   ]
+  ],
+  "New Hampshire": [
+   [
+    103,
+    "Hotspot 103",
+    61
+   ]
+  ],
+  "Ontario": [
+   [
+    201,
+    "Hotspot 201",
+    59
+   ]
+  ]
+ },
+ "14. Hotspot details": {
+  "103 01-10 to 01-16": {
+   "locality": "Hotspot 103",
+   "top species": []
+  },
+  "103 05-15 to 05-21": {
+   "locality": "Hotspot 103",
+   "top species": []
+  },
+  "103 09-10 to 09-16": {
+   "locality": "Hotspot 103",
+   "top species": []
+  },
+  "103 01-01 to 01-07": {
+   "locality": "Hotspot 103",
+   "top species": [
+    [
+     "American Robin",
+     0.6232
+    ],
+    [
+     "Blue Jay",
+     0.3989
+    ],
+    [
+     "Cedar Waxwing",
+     0.3989
+    ]
+   ]
+  },
+  "201 01-10 to 01-16": {
+   "locality": "Hotspot 201",
+   "top species": []
+  },
+  "201 05-15 to 05-21": {
+   "locality": "Hotspot 201",
+   "top species": []
+  },
+  "201 09-10 to 09-16": {
+   "locality": "Hotspot 201",
+   "top species": []
+  },
+  "201 01-01 to 01-07": {
+   "locality": "Hotspot 201",
+   "top species": [
+    [
+     "Blue Jay",
+     0.5869
+    ],
+    [
+     "Cedar Waxwing",
+     0.5313
+    ],
+    [
+     "American Robin",
+     0.4178
+    ]
+   ]
+  },
+  "101 01-10 to 01-16": {
+   "locality": "Hotspot 101",
+   "top species": []
+  },
+  "101 05-15 to 05-21": {
+   "locality": "Hotspot 101",
+   "top species": []
+  },
+  "101 09-10 to 09-16": {
+   "locality": "Hotspot 101",
+   "top species": []
+  },
+  "101 01-01 to 01-07": {
+   "locality": "Hotspot 101",
+   "top species": [
+    [
+     "Cedar Waxwing",
+     0.5529
+    ],
+    [
+     "American Robin",
+     0.5064
+    ],
+    [
+     "Blue Jay",
+     0.3102
+    ]
+   ]
+  }
+ },
+ "15. Plan results": {
+  "request": "Vermont, 2026-01-01 to 2026-01-07, 5 hotspots",
+  "total expected": 2.16,
+  "hotspots": [
+   [
+    1,
+    102,
+    "Hotspot 102",
+    1.44
+   ],
+   [
+    2,
+    101,
+    "Hotspot 101",
+    0.72
+   ]
+  ],
+  "top species": [
+   [
+    "American Robin",
+    0.7706
+   ],
+   [
+    "Cedar Waxwing",
+    0.7299
+   ],
+   [
+    "Blue Jay",
+    0.6596
+   ]
+  ]
+ },
+ "16. Hotspot name search": {
+  "Hotsp": {
+   "matches": 4,
+   "first": [
+    [
+     101,
+     "Hotspot 101"
+    ],
+    [
+     102,
+     "Hotspot 102"
+    ],
+    [
+     103,
+     "Hotspot 103"
+    ],
+    [
+     201,
+     "Hotspot 201"
+    ]
+   ]
+  }
+ }
+}

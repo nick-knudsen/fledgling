@@ -53,6 +53,14 @@ Entries from before 1.0.0 are grouped by date only.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for a test run on one state's file, and
   `--hotspots-only` reruns only the counties and regions stages.
 
+### Internal
+- `db_regression.py`: database regression checks to run by hand on a built database. 11 invariants (unique
+  ids, no orphans, frequencies 0 to 1, consistent checklist counts, complete hotspots, taxonomy coverage, no empty
+  hotspots, and region and effort checks for builds that have those tables) pass, warn or fail. 5 known-answer
+  checks (row counts, top hotspots, hotspot details, a plan, name search) snapshot what the API returns, and
+  `compare` lists every answer that changed between two builds, each read by its own checkout's API. A test runs it
+  on the pipeline fixture against `tests/golden/pipeline_fixture.json`.
+
 ## 1.4.2 - 2026-12-30
 
 ### Added

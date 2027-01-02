@@ -160,6 +160,26 @@ uv run mypy .        # type check
 
 All three run in CI on every PR and are required to pass before merging to `main`.
 
+### Database regression checks
+
+`db_regression.py` checks a built database by hand, after a pipeline run or a schema or API change. It is not part
+of CI, apart from one test on the small fixture build.
+
+```bash
+# 11 invariants on one build: pass, warn or fail (exit code 1 on a failure)
+uv run python db_regression.py check data/combined_new.duckdb
+
+# Both builds' invariants, then every known answer that changed from base to new
+uv run python db_regression.py compare BASE.duckdb NEW.duckdb \
+    --base-repo ../listr-main --new-repo . --out data/regression
+```
+
+The known answers (row counts, top hotspots, hotspot details on fixed dates, a 5-hotspot plan and hotspot name
+search) go through the API. `--base-repo` and `--new-repo` name the checkout whose `api.py` reads each build, so a
+build is always read by code that matches its schema. The report is saved as `report.txt` beside the two
+snapshots. When a change is meant to move the fixture's answers, regenerate its golden file with
+`UPDATE_GOLDEN=1 uv run pytest tests/test_db_regression.py` and review the diff.
+
 ## Deployment
 
 Built and run via Docker:
