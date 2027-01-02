@@ -179,7 +179,7 @@ or life lists (only their length), and the time of a search is rounded to the ho
 deleted after 90 days. They're in the `search-log` Docker volume, one JSON-lines file per day; `search_log.py`
 has the details. Locally nothing is logged unless `SEARCH_LOG_DIR` is set.
 
-To get a digest of the previous day by email at 7 AM Eastern (it leaves out starting points):
+To get a digest of the previous day by email at 7 AM Eastern:
 
 1. Sign up at [resend.com](https://resend.com) (free) with the address the digest should go to.
    Without a verified domain, Resend only delivers to that address.

@@ -145,12 +145,12 @@ def test_digest_text():
     assert "Top chosen species:\n- Blue Jay (1)\n" in text
 
 
-def test_digest_leaves_out_starting_points():
-    driving = entry({"state_counties": None, "center_lat": 44.4759, "center_lon": -73.2121},
+def test_digest_shows_starting_points():
+    driving = entry({"state_counties": None, "center_lat": 44.5, "center_lon": -73.2},
                     area="60 min drive")
     _, text = search_log.build_digest(date(2027, 1, 2), [driving])
-    assert "60 min drive" in text
-    assert "44.4" not in text and "73.2" not in text
+    assert "Top starting points (rounded to about 10 km):\n- 44.5, -73.2 (1)\n" in text
+    assert "- 0.5 s, 60 min drive from 44.5, -73.2, life list, 2027-05-01" in text
 
 
 def test_digest_for_a_quiet_day():

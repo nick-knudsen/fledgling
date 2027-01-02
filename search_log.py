@@ -188,6 +188,12 @@ def _places(e: dict[str, Any]) -> list[str]:
     return [_clean(name) for name in names]
 
 
+def _start(e: dict[str, Any]) -> str | None:
+    """A driving search's starting point, which is already rounded in the log."""
+    p = e["params"]
+    return f"{p['center_lat']}, {p['center_lon']}" if "center_lat" in p else None
+
+
 def _clean(name: str) -> str:
     """Names come from the request, so keep a made-up one from filling the email."""
     return " ".join(name.split())[:60]
@@ -200,6 +206,8 @@ def _top(names: list[str], limit: int = 10) -> list[str]:
 def _one_line(e: dict[str, Any]) -> str:
     p, places = e["params"], _places(e)
     where = "; ".join(places[:3]) + (f" and {len(places) - 3} more" if len(places) > 3 else "")
+    if start := _start(e):
+        where = f"{e['area']} from {start}"
     return (f"{e['seconds']:.1f} s, {where or e['area']}, {e['looking_for']}, "
             f"{p['start_date']} to {p['end_date']}")
 
@@ -241,6 +249,8 @@ def build_digest(day: date, entries: list[dict[str, Any]]) -> tuple[str, str]:
         ]
         if places := _top([name for e in searches for name in _places(e)]):
             lines += ["", "Top places:", *places]
+        if starts := _top([start for e in searches if (start := _start(e))]):
+            lines += ["", "Top starting points (rounded to about 10 km):", *starts]
         if species := _top([_clean(name) for e in searches
                             for name in e["params"].get("target_species", [])]):
             lines += ["", "Top chosen species:", *species]
