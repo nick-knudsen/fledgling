@@ -174,8 +174,8 @@ docker compose up -d --build
 ### Search log and daily digest
 
 The server logs every search setting, including places and chosen species, along with the time
-taken and number of results. The starting point of a driving search is rounded to about 10 km. Searches along a route
-aren't logged. It doesn't log IP addresses
+taken and number of results. The starting point of a driving search and both ends of a
+route are rounded to about 10 km. It doesn't log IP addresses
 or life lists (only their length), and the time of a search is rounded to the hour. Entries are
 deleted after 90 days. They're in the `search-log` Docker volume, one JSON-lines file per day; `search_log.py`
 has the details. Locally nothing is logged unless `SEARCH_LOG_DIR` is set.

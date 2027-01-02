@@ -1,10 +1,11 @@
 """A small log of searches, and a daily email that sums it up.
 
 An entry holds every search setting, including places and chosen species, and
-how the search went. A driving search's starting point is rounded to about
-10 km, since it can be someone's home. The entry leaves out who ran it: no IP
-address, and no life list, only its length. Its time is only the hour, so it
-can't be matched to a line in the web server's log.
+how the search went. A driving search's starting point, and both ends of a
+route, are rounded to about 10 km, since they can be someone's home. The entry
+leaves out who ran it: no IP address, and no life list, only its length. Its
+time is only the hour, so it can't be matched to a line in the web server's
+log.
 
 Each day has its own file of JSON lines in SEARCH_LOG_DIR. Without that
 variable nothing is logged. The email also needs DIGEST_TO and RESEND_API_KEY.
@@ -188,8 +189,19 @@ def _start(e: dict[str, Any]) -> str | None:
     return f"{p['center_lat']}, {p['center_lon']}" if "center_lat" in p else None
 
 
+def _route(e: dict[str, Any]) -> tuple[str, str] | None:
+    """The ends of a search along a route, already rounded too."""
+    p = e["params"]
+    if "origin_lat" not in p:
+        return None
+    return (f"{p['origin_lat']}, {p['origin_lon']}",
+            f"{p['destination_lat']}, {p['destination_lon']}")
+
+
 def _where(e: dict[str, Any]) -> str:
     p = e["params"]
+    if ends := _route(e):
+        return f"Route from {ends[0]} to {ends[1]}, {e['area']}"
     if start := _start(e):
         return f"{e['area']} from {start}"
     if p.get("state_counties"):
@@ -250,7 +262,10 @@ def _text_row(e: dict[str, Any]) -> str:
 
 def _html_row(e: dict[str, Any]) -> str:
     where = escape(_where(e))
-    if start := _start(e):
+    if ends := _route(e):
+        origin, destination = (quote(end.replace(" ", "")) for end in ends)
+        where = f'<a href="https://www.google.com/maps/dir/{origin}/{destination}">{where}</a>'
+    elif start := _start(e):
         query = quote(start.replace(" ", ""))
         where = f'<a href="https://www.google.com/maps?q={query}">{where}</a>'
     if settings := _changed_settings(e):

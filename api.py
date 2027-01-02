@@ -851,8 +851,9 @@ class RouteMemory:
     """The last few routes' hotspots, so that leaving one out and planning
     again doesn't repeat the road search.
 
-    This holds where people are driving from and to, so it stays in this
-    process's memory: never on disk, in the database or in the logs. Each
+    This holds exactly where people are driving from and to, so it stays in
+    this process's memory: never on disk, in the database or in the logs (the
+    search log has the ends rounded). Each
     route is deleted ``seconds`` after its search, whether or not another
     request comes in. The oldest go sooner if there are more than
     ``max_hotspots`` in all (roughly 0.3 KB each).
@@ -996,6 +997,7 @@ def _route_stop_fields(s: RouteStop, info: DriveInfo) -> dict:
 
 
 @app.post("/api/route-plan")
+@search_log.logged("stops", lambda req: f"{req.extra_minutes} min extra")
 def run_route_plan(req: RoutePlanRequest):
     """Suggest birding stops, and how long to stay at each, for a drive.
 
@@ -1003,8 +1005,9 @@ def run_route_plan(req: RoutePlanRequest):
     parking and birding. To swap stops or change a stay, send the stops to
     keep as pinned_stops (with the stay, if the user set one) and the ones to
     drop as exclude_locality_ids; the rest of the plan is fitted around them.
-    Nothing is written to the server's disk. The route and the hotspots near it
-    stay in memory for five minutes, so that changing the plan is quick.
+    The exact route and the hotspots near it are only kept in memory, for five
+    minutes, so that changing the plan is quick. search_log records the search
+    with both ends rounded, and never the life list.
     """
     origin = (req.origin_lat, req.origin_lon)
     destination = (req.destination_lat, req.destination_lon)

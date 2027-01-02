@@ -44,6 +44,7 @@ Entries from before 1.0.0 are grouped by date only.
   targets per minute, detour included.
 - A route's nearby hotspots and their drive times stay in the server's memory for five minutes (never on disk or in the
   logs), so leaving a stop out and planning again skips the road search.
+- Route searches are in the search log and the daily digest, with both ends rounded to about 10 km.
 - Driving-time search can aim a search at a goal (`goal_dijkstra`), and `DriveTimeGraph.route_detours` uses it with
   the reversed graph to get every hotspot's drive from the origin and on to the destination. A stop reached only by
   passenger ferry counts as a round trip back to the car (both crossings and boarding waits).
