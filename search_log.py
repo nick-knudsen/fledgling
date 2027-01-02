@@ -209,11 +209,10 @@ def _looking_for(e: dict[str, Any]) -> str:
 
 
 def _trip_dates(e: dict[str, Any]) -> str:
+    """Without the year: the site sends the same one (2024) for every search."""
     start, end = (date.fromisoformat(e["params"][key]) for key in ("start_date", "end_date"))
     first, last = f"{start:%b} {start.day}", f"{end:%b} {end.day}"
-    if start.year != end.year:
-        return f"{first}, {start.year} to {last}, {end.year}"
-    return (first if start == end else f"{first} to {last}") + f", {start.year}"
+    return first if first == last else f"{first} to {last}"
 
 
 def _changed_settings(e: dict[str, Any]) -> str:

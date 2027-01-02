@@ -141,10 +141,10 @@ def test_digest_has_a_row_per_search():
     assert digest.text.splitlines() == [
         "1 found nothing, 1 failed, Load more pressed 1 time, typically 0.5 s",
         "",
-        "9 AM | Addison, Vermont | Life list (400 species) | May 1 to May 7, 2027 | 10 | 0.5 s",
-        "12 AM | Maine, Ohio, Utah +2 more (75% confidence, last 5 years) | Blue Jay | May 1, 2027"
+        "9 AM | Addison, Vermont | Life list (400 species) | May 1 to May 7 | 10 | 0.5 s",
+        "12 AM | Maine, Ohio, Utah +2 more (75% confidence, last 5 years) | Blue Jay | May 1"
         " | None | 4.2 s",
-        "3 PM | Addison, Vermont | Life list (400 species) | May 1 to May 7, 2027 | Error 500"
+        "3 PM | Addison, Vermont | Life list (400 species) | May 1 to May 7 | Error 500"
         " | 61.0 s",
     ]
     assert digest.html.count("<tr><td") == 3
