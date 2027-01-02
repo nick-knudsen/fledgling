@@ -197,8 +197,8 @@ public domain), and elsewhere they'd have to be matched by name.
 
 ## Hotspot flags
 
-`restricted_access`, `private`, `stakeout` and `general_area` are matched case-insensitively against hotspot names. The
-patterns are in `frequency_data_pipeline.py`:
+`restricted_access`, `private`, `stakeout`, `general_area` and `pelagic` are matched case-insensitively against hotspot
+names. The patterns are in `frequency_data_pipeline.py`:
 
 | flag | matches names with |
 |---|---|
@@ -206,9 +206,12 @@ patterns are in `frequency_data_pipeline.py`:
 | `private` | "private" in a bracketed note, such as "(private)" or "(private park)"; "private property", "private land", "private road", "private residence" or "private access" anywhere; "- private" at the end |
 | `stakeout` | "stakeout" or "stake-out" |
 | `general_area` | "general area" or "please use more specific hotspots" |
+| `pelagic` | "pelagic"; "offshore" as a place ("offshore waters") or after a distance ("2+ mi offshore"); "nmi" or "nautical miles"; "seamount"; "(at sea)" |
 
 A name can have several: "(Private/Restricted Access)" is both private and restricted. "Private" as part of a name, such
-as "Little Private Beach", isn't flagged. The flags are data only: nothing filters on them yet.
+as "Little Private Beach", isn't flagged. Neither are pelagic
+hotspots named only for the place, such as "Veatch Canyon": finding those takes the share of a hotspot's checklists that
+use the pelagic protocol, which the database doesn't keep, or its distance from the coast. The flags are data only: nothing filters on them yet.
 
 The patterns are English for now. Names in other languages say the same things ("acceso restringido"), so before they're
 settled, run the name EDA on the world database:

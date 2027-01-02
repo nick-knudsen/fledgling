@@ -18,6 +18,8 @@ NAMES = [
     ("Hinesburg (please use more specific hotspots)", "United States"),
     ("stakeout Snowy Owl, Burlington Waterfront", "United States"),
     ("Playa Larga (rareza: Flamenco Andino)", "Chile"),
+    ("Monterey Bay pelagic (MTY Co., 2+ mi offshore)", "United States"),
+    ("Golfo de Fonseca--Sector pelágico 3-10 km sureste de Amapala", "Honduras"),
     ("Lake Champlain (Vermont)", "United States"),
     ("Lake Placid (New York)", "United States"),
 ]
@@ -57,6 +59,10 @@ def test_finds_wording_in_other_languages(tmp_path):
     assert {"propiedad privada", "acesso restrito"} <= missed
     private = phrases[phrases["category"] == "private"]
     assert "propiedad privada" in set(private["phrase"])
+    assert int(result["summary"].iloc[0]["pelagic"]) == 1  # the English one
+    pelagic = phrases[phrases["category"] == "pelagic"].set_index("phrase")
+    assert pelagic.loc["bay pelagic", "pct_already_flagged"] == 100
+    assert pelagic.loc["sector pelagico", "pct_already_flagged"] == 0  # missed for now
 
 
 def test_writes_report_and_csvs(tmp_path):
@@ -66,4 +72,5 @@ def test_writes_report_and_csvs(tmp_path):
     assert "acceso restringido" in text and "area general" in text and "rareza" in text
     assert "## Bracketed tags that look like stakeout" in text
     assert "## Bracketed tags that look like private" in text
+    assert "## Bracketed tags that look like pelagic" in text
     assert (tmp_path / "out" / "phrases.csv").exists()

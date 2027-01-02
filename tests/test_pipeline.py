@@ -493,13 +493,14 @@ def test_hotspot_name_flags():
             f"SELECT {fdp.name_matches_sql('x', fdp.RESTRICTED_ACCESS_PATTERNS)}, "
             f"{fdp.name_matches_sql('x', fdp.PRIVATE_PATTERNS)}, "
             f"{fdp.name_matches_sql('x', fdp.STAKEOUT_PATTERNS)}, "
-            f"{fdp.name_matches_sql('x', fdp.GENERAL_AREA_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
+            f"{fdp.name_matches_sql('x', fdp.GENERAL_AREA_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.PELAGIC_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
             [name]).fetchone()
 
-    restricted, private, stakeout, general = (
-        tuple(i == n for i in range(4)) for n in range(4))
-    both = (True, True, False, False)
-    neither = (False, False, False, False)
+    restricted, private, stakeout, general, pelagic = (
+        tuple(i == n for i in range(5)) for n in range(5))
+    both = (True, True, False, False, False)
+    neither = (False,) * 5
     for name, expected in [
         ("Smith Farm (restricted access)", restricted),
         ("Marsh--LIMITED ACCESS", restricted),
@@ -517,7 +518,16 @@ def test_hotspot_name_flags():
         ("stakeout Snowy Owl, Burlington", stakeout),
         ("Mount Mansfield--general area", general),
         ("Hinesburg (please use more specific hotspots)", general),
-        ("Nauset Heights--general area (private)", (False, True, False, True)),
+        ("Nauset Heights--general area (private)", (False, True, False, True, False)),
+        ("Monterey Bay pelagic (MTY Co., 2+ mi offshore)", pelagic),
+        ("Westport pelagic--Offshore waters", pelagic),
+        ("Offshore--Eden", pelagic),
+        ("Ocean waters (3-10 nautical miles out)", pelagic),
+        ("Davidson Seamount", pelagic),
+        ("Atlantic Ocean (at sea)", pelagic),
+        ("Offshore Rocks Overlook", neither),
+        ("Lookout at Sea Ranch", neither),
+        ("Veatch Canyon", neither),  # at sea, but the name doesn't say so
         ("Little Private Beach, Marblehead", neither),
         ("Luangwa Lodge and Private Reserve", neither),
         ("Privateer Park (north lot)", neither),
@@ -535,9 +545,9 @@ def test_apply_hotspot_flags_adds_columns_to_an_existing_database():
                 "('Oak Top (private)'), ('Bergen Swamp (restricted access)')) t(locality)")
     fdp.apply_hotspot_flags(con)
     fdp.apply_hotspot_flags(con)  # safe to rerun
-    assert con.execute("SELECT restricted_access, private, stakeout, general_area "
+    assert con.execute("SELECT restricted_access, private, stakeout, general_area, pelagic "
                        "FROM hotspots ORDER BY locality").fetchall() == [
-        (True, False, False, False), (False, True, False, False)]
+        (True, False, False, False, False), (False, True, False, False, False)]
 
 
 @pytest.mark.parametrize("rule", ["keep", "discard"])

@@ -252,6 +252,18 @@ GENERAL_AREA_PATTERNS = (
     r"\bgeneral[\s-]+area\b",
     r"\buse[\s-]+(a[\s-]+)?more[\s-]+specific\b",
 )
+# Hotspots out at sea, birded from a boat: "Monterey Bay pelagic (MTY Co., 2+ mi
+# offshore)", "Westport pelagic--Offshore waters". "Offshore" counts only as a
+# place of its own or after a distance, since offshore islands and rocks are
+# land. Names that just give the place ("Veatch Canyon") are missed.
+PELAGIC_PATTERNS = (
+    r"\bpelagics?\b",
+    r"\b(mi|miles?|nmi|km)\.?[\s-]+off[\s-]?shore\b",
+    r"\boff[\s-]?shore([\s-]+waters?\b|\s*[)\],]|--|\s*$)",
+    r"\b(nmi|nautical[\s-]+miles?)\b",
+    r"\bseamounts?\b",
+    r"\bat[\s-]+sea\s*([)\]]|$)",
+)
 
 
 def name_matches_sql(column: str, patterns: tuple[str, ...]) -> str:
@@ -518,13 +530,14 @@ def build_region_names(con, observations: str = "SELECT * FROM observations") ->
 
 def apply_hotspot_flags(con) -> None:
     """(Re)compute the hotspots table's name-based flags: restricted_access,
-    private, stakeout and general_area. The hotspot stage of the pipeline: it
-    reads only the small hotspots table, so new patterns apply in seconds with
-    `ebird_pipeline.py --hotspots-only`, without reprocessing observations."""
+    private, stakeout, general_area and pelagic. The hotspot stage of the
+    pipeline: it reads only the small hotspots table, so new patterns apply in
+    seconds with `ebird_pipeline.py --hotspots-only`, without reprocessing
+    observations."""
     columns = {r[0] for r in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'hotspots'"
     ).fetchall()}
-    for column in ("restricted_access", "private", "stakeout", "general_area"):
+    for column in ("restricted_access", "private", "stakeout", "general_area", "pelagic"):
         if column not in columns:
             con.execute(f"ALTER TABLE hotspots ADD COLUMN {column} BOOLEAN")
     con.execute(f"""
@@ -532,7 +545,8 @@ def apply_hotspot_flags(con) -> None:
             restricted_access = {name_matches_sql("locality", RESTRICTED_ACCESS_PATTERNS)},
             private = {name_matches_sql("locality", PRIVATE_PATTERNS)},
             stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)},
-            general_area = {name_matches_sql("locality", GENERAL_AREA_PATTERNS)}
+            general_area = {name_matches_sql("locality", GENERAL_AREA_PATTERNS)},
+            pelagic = {name_matches_sql("locality", PELAGIC_PATTERNS)}
     """)
 
 

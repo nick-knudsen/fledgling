@@ -10,10 +10,11 @@ Entries from before 1.0.0 are grouped by date only.
 ## Unreleased
 
 ### Internal
-- `hotspots.restricted_access`, `hotspots.private`, `hotspots.stakeout` and `hotspots.general_area` (catch-all hotspots
-  that ask for a more specific one), matched from hotspot names. `--hotspots-only` adds or updates them in seconds.
+- `hotspots.restricted_access`, `hotspots.private`, `hotspots.stakeout`, `hotspots.general_area` (catch-all hotspots
+  that ask for a more specific one) and `hotspots.pelagic` (out at sea), matched from hotspot names. `--hotspots-only`
+  adds or updates them in seconds.
 - `notebooks/hotspot_names_eda.py`, a Marimo notebook, and `scripts/hotspot_access_names_eda.py` count how hotspot names
-  say restricted access, private, general area or stakeout, in any language, to settle those flags' patterns.
+  say restricted access, private, general area, stakeout or pelagic, in any language, to settle those flags' patterns.
 
 ## 1.5.0 - 2027-01-02
 

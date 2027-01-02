@@ -112,7 +112,7 @@ Serving schema (`combined.duckdb`):
 
 | table | contents |
 |---|---|
-| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic`, `restricted_access`, `private`, `stakeout`, `general_area` and `county_inferred` flags |
+| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic`, `restricted_access`, `private`, `stakeout`, `general_area`, `pelagic` and `county_inferred` flags |
 | `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
 | `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n, k_10y, n_10y, k_5y, n_5y)`, sorted by `(day_of_year, hotspot_idx)`; `k, n` cover all years, the others the latest 10 and 5 years (0 where that window has no detection) |
 | `species` | eBird taxonomy from the API (species picker, codes) |

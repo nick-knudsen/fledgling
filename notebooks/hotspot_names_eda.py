@@ -1,4 +1,5 @@
-"""Marimo notebook: restricted-access, private, general-area and stakeout wording in hotspot names.
+"""Marimo notebook: restricted-access, private, general-area, stakeout and pelagic
+wording in hotspot names.
 
 Run it on your own computer, from the repository root:
 
@@ -33,12 +34,12 @@ def _():
 @app.cell
 def _(mo):
     mo.md("""
-    # Hotspot names: restricted access, private, general areas and stakeouts, in every language
+    # Hotspot names: access, private, general areas, stakeouts and pelagics
 
     Bracketed tags are counted whatever language they're in, so access,
-    general-area and stakeout notes show up near the top of the tag list even
+    general-area, stakeout and pelagic notes show up near the top of the tag list even
     where the word lists miss them. Phrases are pairs of neighbouring words
-    that hold an access-like, general-area or stakeout word from the lists.
+    that hold an access-like, general-area, stakeout or pelagic word from the lists.
     The `pct_` columns say how much of each the pipeline's current patterns
     already catch.
 
