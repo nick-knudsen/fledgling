@@ -53,6 +53,9 @@ Entries from before 1.0.0 are grouped by date only.
 - `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for a test run on one state's file, and
   `--hotspots-only` reruns only the counties and regions stages.
 
+### Internal
+- `run.sh` reads the eBird API key from `secrets.toml` when `EBIRD_API_KEY` isn't set, so recent sightings load locally.
+
 ## 1.4.2 - 2026-12-30
 
 ### Added
