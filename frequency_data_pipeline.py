@@ -218,12 +218,18 @@ ALL_YEARS = 0
 
 EXOTIC_CODES = ("N", "P", "X")  # naturalized, provisional, escapee
 
-# Hotspot names that say access is restricted ("Smith Farm (restricted
-# access)"), matched case-insensitively. Flagged, not dropped. Names that say
-# "private" are PRIVATE_PATTERNS' job; a name can match both.
+# Words in hotspot names, compared with accents stripped and ignoring case, from
+# a count of the wording in 353,000 names (scripts/hotspot_access_names_eda.py).
+#
+# Names that say access is restricted ("Smith Farm (restricted access)").
+# Flagged, not dropped. Names that say "private" are PRIVATE_PATTERNS' job; a
+# name can match both. "Roadside access only" isn't here: anyone can bird those
+# from the road.
 RESTRICTED_ACCESS_PATTERNS = (
     r"\b(restricted|limited|no public|controlled)[\s-]+access\b",
     r"\baccess[\s-]+(restricted|limited|by permission|by appointment|only with)",
+    r"[(\[]\s*restricted\s*[)\]]",
+    r"\brestricted[\s-]+area\b",
     r"\b(by|with)[\s-]+permission\b",
     r"\bpermission[\s-]+(only|required|needed)\b",
     r"\bpermit[\s-]+(only|required|needed)\b",
@@ -231,45 +237,63 @@ RESTRICTED_ACCESS_PATTERNS = (
     r"\bno[\s-]+(public[\s-]+)?(access|entry|trespassing)\b",
     r"\bnot[\s-]+open[\s-]+to[\s-]+(the[\s-]+)?public\b",
     r"\bresidents[\s-]+only\b",
+    # Spanish, Portuguese, Italian, French
+    r"\bacc?ess?o[\s-]+(restringid[oa]|restrit[oa]|condicionado|limitado|limitato)\b",
+    r"\bacces[\s-]+(restreint|limite|interdit)\b",
 )
 # Hotspot names that say the place is private: a note in brackets ("Oak Top
 # (private)", "Gramercy Park (private park)"), "private property" and the like
 # anywhere, or "private" at the end after a dash, comma or colon. "Private"
 # elsewhere is usually part of the name ("Little Private Beach", "Luangwa Lodge
-# and Private Reserve"), so it doesn't count.
+# and Private Reserve", "Reserva Privada Los Olingos"), so it doesn't count.
 PRIVATE_PATTERNS = (
-    r"[(\[][^()\[\]]*\bprivate\b[^()\[\]]*[)\]]",
+    r"[(\[][^()\[\]]*\b(private|privad[oa]s?|privee?)\b[^()\[\]]*[)\]]",
     r"\bprivate[\s-]+(property|land|road|residence|access)\b",
+    r"\b(propiedad|propriedade)[\s-]+privada\b",
+    r"\bpropriete[\s-]+privee\b",
+    r"\bacc?ess?o[\s-]+privado\b",
     r"[-,:]\s*private\s*$",
 )
 # eBird's stakeout hotspots, made for one rare bird: "stakeout Snowy Owl, ...".
 STAKEOUT_PATTERNS = (r"\bstake[\s-]?out\b",)
 # eBird's catch-all hotspots for a whole park or town, which ask birders to use
 # a more specific one: "Mount Mansfield--general area (please use more specific
-# hotspots)". English only until the name EDA (scripts/hotspot_access_names_eda.py)
-# shows what other languages say.
+# hotspots)".
 GENERAL_AREA_PATTERNS = (
-    r"\bgeneral[\s-]+area\b",
-    r"\buse[\s-]+(a[\s-]+)?more[\s-]+specific\b",
+    r"\bgeneral[\s-]+(area|location|vicinity)\b",
+    r"[(\[]\s*(general|gesamt)\s*[)\]]",
+    r"\bmore[\s-]+(specific|precise)\b",
+    # Spanish, Portuguese, Italian, French, Polish. "Area general" needs something
+    # other than a word after it, so "Area General Hospital" isn't one.
+    r"\barea[\s-]+general\s*([^a-z\s]|$)",
+    r"\barea[\s-]+(geral|generale)\b",
+    r"\bsecteur[\s-]+general\b",
+    r"\bobszar[\s-]+ogolny\b",
+    r"\b(mais|mas|plus)[\s-]+(precis|especific|specifi)",
+    r"\b(localidades|hotspots|sitios)[\s-]+especific[oa]s\b",
 )
 # Hotspots out at sea, birded from a boat: "Monterey Bay pelagic (MTY Co., 2+ mi
 # offshore)", "Westport pelagic--Offshore waters". "Offshore" counts only as a
-# place of its own or after a distance, since offshore islands and rocks are
-# land. Names that just give the place ("Veatch Canyon") are missed.
+# place of its own or after a distance, since offshore rocks are land and "beach
+# and offshore" is birded from shore. "Pelagi" alone would match the Isole
+# Pelagie. Names that just give the place ("Veatch Canyon") are missed.
 PELAGIC_PATTERNS = (
-    r"\bpelagics?\b",
+    r"\bpela[gj]i(c|k|que|sch|sk)",
     r"\b(mi|miles?|nmi|km)\.?[\s-]+off[\s-]?shore\b",
-    r"\boff[\s-]?shore([\s-]+waters?\b|\s*[)\],]|--|\s*$)",
+    r"(^|--|[(\[,])\s*off[\s-]?shore\s*($|--|[)\],])",
+    r"\boff[\s-]?shore[\s-]+(waters?|species|continental)\b",
     r"\b(nmi|nautical[\s-]+miles?)\b",
     r"\bseamounts?\b",
-    r"\bat[\s-]+sea\s*([)\]]|$)",
+    r"(^|[(\[]|[^t\s][\s-]+)at[\s-]+sea\s*([)\]]|$)",
+    r"\b(au[\s-]+large|ao[\s-]+largo|mar[\s-]+adentro)\b",
 )
 
 
 def name_matches_sql(column: str, patterns: tuple[str, ...]) -> str:
-    """SQL that is true when `column` matches any of the regex patterns."""
+    """SQL that is true when `column`, without accents, matches any of the regex
+    patterns, in any case."""
     joined = "|".join(f"({p})" for p in patterns).replace("'", "''")
-    return f"COALESCE(REGEXP_MATCHES({column}, '{joined}', 'i'), false)"
+    return f"COALESCE(REGEXP_MATCHES(strip_accents({column}), '{joined}', 'i'), false)"
 
 
 # Checklist protocols kept (Nick, Dec 30): the standard Traveling and
