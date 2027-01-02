@@ -29,7 +29,7 @@ let itineraryDirty = false; // unsaved itinerary edits, which leaving the page w
 let mockResultsActive = false; // the tour is showing its sample results
 
 // A shared link carries its search in the query string (see "Shareable links")
-const LINK_KEYS = ["species", "targets", "country", "state", "county", "lat", "lon", "start", "end"];
+const LINK_KEYS = ["species", "targets", "region", "country", "state", "county", "lat", "lon", "start", "end"];
 const linkParams = new URLSearchParams(window.location.search);
 const openedFromLink = LINK_KEYS.some(key => linkParams.has(key));
 
@@ -392,6 +392,7 @@ function restoreRegionArea(body) {
     const countries = body.countries || (body.country ? [body.country] : Object.keys(searchAreas).filter(c =>
         countyPairs.some(({ state, county }) => searchAreas[c][state]?.includes(county))));
     selectedCountries = new Set(countries);
+    selectedMajorRegion = body.major_region || null;
     selectedStates = new Set(body.states || countyPairs.map(p => p.state));
     selectedCounties = new Set(countyPairs.map(p => `${p.state}|${p.county}`));
     // Until the region lists load, the selections are enough to search with.
@@ -608,14 +609,21 @@ let activeLocationIndex = -1;
 
 let searchAreas = {}; // country -> { state -> [counties] }
 let areaRegionIndex = null;
+let majorRegions = []; // {code, name, members}, where members are country and state codes
+let selectedMajorRegion = null; // a code; never set together with countries
 let selectedCountries = new Set();
 let selectedStates = new Set();
 let selectedCounties = new Set();
 
-const searchAreasReady = fetch("/api/search-areas")
-    .then(r => r.json())
-    .then(data => {
+// Without them (an older database, a failed request) the other regions still work
+const majorRegionsReady = fetch("/api/major-regions")
+    .then(r => r.ok ? r.json() : [])
+    .catch(() => []);
+
+const searchAreasReady = Promise.all([fetch("/api/search-areas").then(r => r.json()), majorRegionsReady])
+    .then(([data, major]) => {
         searchAreas = data;
+        majorRegions = major;
         areaRegionIndex = buildRegionIndex(data, regionNames);
         populateMultiSelect("country", Object.keys(data).sort(), selectedCountries, onCountryChange);
         refreshStateDropdown();
@@ -625,6 +633,9 @@ const searchAreasReady = fetch("/api/search-areas")
     });
 
 function onCountryChange() {
+    selectedMajorRegion = null;
+    document.querySelectorAll("#country-dropdown .major-region-item").forEach(el => el.classList.remove("selected"));
+    updateMultiSelectDisplay("country", selectedCountries, "World (all countries)");
     selectedStates.clear();
     selectedCounties.clear();
     refreshStateDropdown();
@@ -768,7 +779,8 @@ function populateMultiSelect(id, items, selectedSet, onChange) {
     });
 
     const allItem = document.createElement("div");
-    allItem.className = "multi-select-item" + (selectedSet.size === 0 ? " selected" : "");
+    const majorSelected = id === "country" && selectedMajorRegion;
+    allItem.className = "multi-select-item" + (selectedSet.size === 0 && !majorSelected ? " selected" : "");
     allItem.innerHTML = `<span>${defaultText}</span><span class="check">✓</span>`;
     allItem.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -781,6 +793,23 @@ function populateMultiSelect(id, items, selectedSet, onChange) {
         onChange();
     });
     dropdown.appendChild(allItem);
+
+    if (id === "country" && majorRegions.length > 0) {
+        addMultiSelectHeading(dropdown, "Major regions");
+        for (const r of majorRegions) {
+            const item = document.createElement("div");
+            item.className = "multi-select-item major-region-item" + (r.code === selectedMajorRegion ? " selected" : "");
+            item.innerHTML = `<span>${r.name}</span><span class="check">✓</span>`;
+            item.addEventListener("click", (e) => {
+                e.stopPropagation();
+                selectAreaRegion({ level: "major", code: r.code });
+                dropdown.scrollTop = 0;
+                dropdown.classList.remove("open");
+            });
+            dropdown.appendChild(item);
+        }
+        addMultiSelectHeading(dropdown, "Countries");
+    }
 
     items.forEach(val => {
         const item = document.createElement("div");
@@ -815,9 +844,18 @@ function populateMultiSelect(id, items, selectedSet, onChange) {
     });
 }
 
+function addMultiSelectHeading(dropdown, text) {
+    const heading = document.createElement("div");
+    heading.className = "multi-select-heading";
+    heading.textContent = text;
+    dropdown.appendChild(heading);
+}
+
 function updateMultiSelectDisplay(id, selectedSet, defaultText) {
     const display = document.getElementById(`${id}-display`);
-    if (selectedSet.size === 0) {
+    if (id === "country" && selectedMajorRegion) {
+        display.textContent = majorRegions.find(r => r.code === selectedMajorRegion)?.name || selectedMajorRegion;
+    } else if (selectedSet.size === 0) {
         display.textContent = defaultText;
     } else if (id === "county") {
         display.textContent = Array.from(selectedSet).map(v => v.split("|")[1]).join(", ");
@@ -864,8 +902,12 @@ let scopeRegionSearchTimeout = null;
 let activeAreaRegionIndex = -1;
 let activeScopeRegionIndex = -1;
 
+function majorRegionIndex(regions) {
+    return regions.map(r => ({ level: "major", code: r.code, name: r.name }));
+}
+
 function buildRegionIndex(areas, names) {
-    const index = [];
+    const index = majorRegionIndex(majorRegions);
     for (const [countryCode, states] of Object.entries(areas)) {
         const countryName = names[countryCode] || countryCode;
         index.push({ level: "country", code: countryCode, name: countryName });
@@ -890,7 +932,7 @@ function buildScopeRegionIndex() {
         if (obs.state) states.add(obs.state);
         if (obs.county && obs.state) countySet.add(`${obs.state}|${obs.county}`);
     }
-    const index = [];
+    const index = majorRegionIndex(observedMajorRegions());
     for (const code of countries) {
         index.push({ level: "country", code, name: regionNames[code] || code });
     }
@@ -923,7 +965,7 @@ function searchRegions(query, index) {
     }
     results.sort((a, b) => {
         if (a.score !== b.score) return a.score - b.score;
-        const lo = { country: 0, state: 1, county: 2 };
+        const lo = { major: 0, country: 1, state: 2, county: 3 };
         if (lo[a.level] !== lo[b.level]) return lo[a.level] - lo[b.level];
         return regionCollator.compare(a.name, b.name)
             || regionCollator.compare(regionSearchContext(a), regionSearchContext(b));
@@ -946,7 +988,7 @@ function renderRegionDropdown(dropdown, results, onSelect) {
         const item = document.createElement("div");
         item.className = "region-search-item";
         const ctx = regionSearchContext(r);
-        const levelLabel = r.level.charAt(0).toUpperCase() + r.level.slice(1);
+        const levelLabel = r.level === "major" ? "Major region" : r.level.charAt(0).toUpperCase() + r.level.slice(1);
         item.innerHTML = `<span>${r.name}${ctx ? `<span class="region-context">${ctx}</span>` : ""}</span><span class="region-level">${levelLabel}</span>`;
         item.addEventListener("mousedown", (e) => { e.preventDefault(); onSelect(r); });
         items.appendChild(item);
@@ -1018,6 +1060,7 @@ function selectAreaRegion(region) {
     selectedCountries.clear();
     selectedStates.clear();
     selectedCounties.clear();
+    selectedMajorRegion = region.level === "major" ? region.code : null;
     if (region.level === "country") {
         selectedCountries.add(region.code);
     } else if (region.level === "state") {
@@ -1074,7 +1117,7 @@ function selectScopeRegion(region) {
     stateSel.value = "";
     countySel.value = "";
 
-    if (region.level === "country") {
+    if (region.level === "country" || region.level === "major") {
         populateScopeDropdowns();
         countrySel.value = region.code;
     } else if (region.level === "state") {
@@ -1400,6 +1443,16 @@ function regionName(code) {
     return regionNames[code] || code;
 }
 
+function inMajorRegion(region, countryCode, state) {
+    return region.members.includes(countryCode) || region.members.includes(state);
+}
+
+// The major regions the uploaded list has sightings in
+function observedMajorRegions() {
+    const states = new Set(allObservations.map(o => o.state).filter(Boolean));
+    return majorRegions.filter(r => [...states].some(s => inMajorRegion(r, s.split("-")[0], s)));
+}
+
 function populateScopeDropdowns() {
     const country = document.getElementById("scope-country").value;
     const state = document.getElementById("scope-state").value;
@@ -1411,13 +1464,21 @@ function populateScopeDropdowns() {
         if (obs.countryCode) countries.add(obs.countryCode);
     }
     countrySel.innerHTML = '<option value="">World (all countries)</option>';
-    for (const code of [...countries].sort((a, b) => regionName(a).localeCompare(regionName(b)))) {
-        const opt = document.createElement("option");
-        opt.value = code;
-        opt.textContent = regionName(code);
-        countrySel.appendChild(opt);
-    }
-    countrySel.value = countries.has(country) ? country : "";
+    const majorCodes = observedMajorRegions().map(r => r.code);
+    const addOptions = (codes, label) => {
+        const group = document.createElement("optgroup");
+        group.label = label;
+        for (const code of codes) {
+            const opt = document.createElement("option");
+            opt.value = code;
+            opt.textContent = regionName(code);
+            group.appendChild(opt);
+        }
+        if (codes.length > 0) countrySel.appendChild(group);
+    };
+    addOptions(majorCodes, "Major regions");
+    addOptions([...countries].sort((a, b) => regionName(a).localeCompare(regionName(b))), "Countries");
+    countrySel.value = countries.has(country) || majorCodes.includes(country) ? country : "";
     countrySel.disabled = false;
 
     // States: filtered by country, hidden until a country is selected
@@ -1517,7 +1578,9 @@ function updateLifeList() {
     const county = document.getElementById("scope-county").value;
 
     let filtered = allObservations;
-    if (country) filtered = filtered.filter(o => o.countryCode === country);
+    const major = majorRegions.find(r => r.code === country);
+    if (major) filtered = filtered.filter(o => inMajorRegion(major, o.countryCode, o.state));
+    else if (country) filtered = filtered.filter(o => o.countryCode === country);
     if (state) filtered = filtered.filter(o => o.state === state);
     if (county) filtered = filtered.filter(o => o.county === county);
 
@@ -1657,6 +1720,8 @@ async function runOptimization(k = getResultsCount()) {
             body.countries = countries; // some countries share state names
         } else if (countries.length > 0) {
             body.countries = countries;
+        } else if (selectedMajorRegion) {
+            body.major_region = selectedMajorRegion;
         }
     }
 
@@ -2416,6 +2481,8 @@ function getGeoFilterParams() {
             countries.forEach(c => params.append("countries", c)); // some countries share state names
         } else if (countries.length > 0) {
             countries.forEach(c => params.append("countries", c));
+        } else if (selectedMajorRegion) {
+            params.set("major_region", selectedMajorRegion);
         }
     }
     return params;
@@ -3834,6 +3901,7 @@ function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, lo
         params.set("minutes", body.max_driving_minutes);
         if (locationName) params.set("from", locationName);
     } else {
+        if (body.major_region) params.set("region", body.major_region);
         for (const country of body.countries || []) params.append("country", country);
         for (const state of body.states || []) params.append("state", state);
         for (const { state, county } of body.state_counties || []) {
@@ -3943,6 +4011,9 @@ function linkRegionBody(params) {
         // States alone: select the countries they're in (some share names)
         body.countries = Object.keys(searchAreas).filter(c => states.some(st => searchAreas[c][st]));
     }
+    if (Object.keys(body).length === 0 && majorRegions.some(r => r.code === params.get("region"))) {
+        body.major_region = params.get("region");
+    }
     return body;
 }
 
@@ -3987,6 +4058,7 @@ function applyLinkParams(params) {
         if (stateCounties.length > 0) body.state_counties = stateCounties;
         else if (params.has("state")) body.states = params.getAll("state");
         if (stateCounties.length === 0 && params.has("country")) body.countries = params.getAll("country");
+        if (Object.keys(body).length === 0) body.major_region = params.get("region");
         restoreRegionArea(body);
     }
 

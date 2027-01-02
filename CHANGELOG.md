@@ -7,6 +7,15 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Added
+- Search a whole major region: a continent, the Lower 48, or an ABA or AOU listing area. List Scope can be one too.
+
+### Internal
+- New `/api/major-regions` lists the major regions and their members. `/api/optimize` and `/api/search-hotspots` take
+  an optional `major_region` code.
+
 ## 1.5.0 - 2027-01-02
 
 ### Added

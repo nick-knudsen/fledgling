@@ -211,6 +211,10 @@ html[data-theme="dark"] .theme-switch-knob { left: 23px; }
     padding: 0.4rem 0.75rem; cursor: pointer; border-radius: 6px; font-size: 0.9rem;
     display: flex; align-items: center; justify-content: space-between;
 }
+.multi-select-heading {
+    padding: 0.5rem 0.75rem 0.2rem; font-size: 0.75rem; font-weight: 600;
+    color: var(--text-muted);
+}
 .multi-select-item:hover { background: var(--hover); }
 .multi-select-item .check {
     color: var(--accent); font-size: 0.9rem; visibility: hidden;
