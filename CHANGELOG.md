@@ -28,14 +28,13 @@ Entries from before 1.0.0 are grouped by date only.
 - On phones, a link that runs a search opens with the search panel folded away, instead of filling it in and then
   folding it while the search runs.
 - The sidebar no longer shows the green coordinates under a chosen starting point or destination.
-- Hotspot cards no longer show a line about recent eBird sightings (none in the last 30 days, still loading, or
-  couldn't load). The "Observed in Last 30 Days?" column already shows it.
 
 ### Internal
 - Added `POST /api/route-plan` for birding along a route: an origin, a destination and a total extra time in, one
   suggested set of stops out (in driving order, each with its stay, the time it takes from the budget and the
   expected targets lost without it), plus alternatives to swap in. `pinned_stops` (with an optional stay) and
-  `exclude_locality_ids` refit the rest of the plan. `ferry_on_route` flags a ferry on the direct drive or any stop.
+  `exclude_locality_ids` refit the rest of the plan. `recent_years` and `exclude_synthetic` work as in
+  `/api/optimize`. `ferry_on_route` flags a ferry on the direct drive or any stop.
 - `route_planner` prices each stop by its insertion cost against the plan, with drive times between hotspots within
   12 km (`DriveBetweenHotspots`, searched on demand), adds a 5-minute stop overhead, and hands out stay time in
   10-minute chunks, with detection odds growing with time (a hotspot's probability counts as an hour's birding).
@@ -49,9 +48,46 @@ Entries from before 1.0.0 are grouped by date only.
   cross-country search no longer covers every road on the way. `scripts/prepare_shortcuts.py` adds them to an existing
   graph, and graph builds run it at the end. Without them, searches work as before, only slower.
 - Searches over many hotspots and dates load their detection chances in parts, so a cross-country route and a month of
-  dates no longer takes over 2 GB of memory. The database keeps at most 600 MB.
+  dates no longer takes over 2 GB of memory.
 - Graph builds now write `rev_edge_ferry.npy` (ferry flags for the reversed graph), so the way back from a stop
   reports its ferries. Older graphs still load and report none on the way back until rebuilt.
+
+## 1.5.0 - 2027-01-02
+
+### Added
+- Search results can include unofficial spots: places with many clustered personal locations. They're tagged "Unofficial".
+- Advanced Settings in the search panel: use only the last 5 or 10 years of data, choose how many hotspots a search
+  shows, and leave out unofficial hotspots.
+
+### Changed
+- The Confidence setting is now in Advanced Settings.
+
+### Internal
+- `/api/optimize` and `/api/hotspot-details` take an optional `recent_years` (5 or 10), and return 422 for it on a
+  database built before this. `/api/optimize` and `/api/search-hotspots` take an optional `exclude_synthetic`.
+  Hotspots have a `synthetic` field.
+- `/api/hotspots/{locality_id}/recent-species` and `include_recent` answer for synthetic hotspots with eBird's
+  sightings within `NEARBY_KM` (1) of their coordinates.
+- `/api/region-names` reads the new `regions` table, and includes major regions.
+- A new pipeline stage clusters personal locations (HDBSCAN, per county) into synthetic hotspots, after giving the ones
+  near a real hotspot to it. `hotspots.synthetic` marks them. `docs/pipeline-stages.md` has the rules and how to
+  reproduce the map of them. Needs the new `pipeline` dependency group (scikit-learn, isal).
+- `detection_counts` also holds the latest 10 and 5 years, as `k_10y, n_10y, k_5y, n_5y` beside `k, n`.
+- The app's database connection uses at most 600 MB of memory, then temporary files, instead of 80% of the machine's.
+- New `regions`, `major_regions` and `major_region_members` tables. Major regions, such as Lower 48 and ABA Area, are
+  defined in `region_data/major_regions.csv`.
+- Hotspots eBird leaves without a county get the county of their nearest hotspots (`county_inferred`).
+- Escapees (eBird exotic code X) are dropped by default; `--exclude-exotic` changes which codes are.
+- The world split keeps personal locations, the exotic code and the protocol, so an existing split must be redone.
+  Resuming from an old one stops with instructions.
+- The world build reads the observations file inside the downloaded tar instead of extracting it, which nearly halves
+  the disk space needed, and unpacks it with isal (`world_reader.py`). The tar is no longer deleted automatically.
+- The pipeline is faster and uses less memory: rolling counts run in compiled code (`rolling_counts.py`), large
+  countries are split by state and large regions processed in batches of counties, small regions run side by side
+  (`--parallel-regions`), and each region's counts are staged in a Parquet file of their own.
+- The taxonomy step stores the species table in one statement (13 s to 0.3 s).
+- `ebird_pipeline.py --data-dir DIR` runs the pipeline in its own folder, for a test run on one state's file, and
+  `--hotspots-only` reruns only the counties and regions stages.
 
 ## 1.4.2 - 2026-12-30
 

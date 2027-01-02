@@ -57,7 +57,12 @@ uv run python ebird_pipeline.py --release relOct-2026   # full world build -> da
 uv run python ebird_pipeline.py --swap-only             # combined_new -> combined (keeps combined_old)
 uv run python frequency_data_pipeline.py <ebd_region.txt> [out.duckdb]  # small DB from one region
 uv run python fetch_taxonomy.py [db_path]               # (re)fetch the species taxonomy table
+uv run python ebird_pipeline.py --hotspots-only [db]    # redo counties and regions only (seconds)
 ```
+
+The world build needs the `pipeline` dependency group (scikit-learn, for synthetic hotspots):
+`uv sync --group pipeline`. Its stages, flags and the synthetic hotspot map are described in
+[`docs/pipeline-stages.md`](docs/pipeline-stages.md).
 
 Download the world tar yourself before the world build. Log into eBird in a browser, start
 the world EBD download, copy its link from the browser's downloads list, cancel it, then:
@@ -70,23 +75,23 @@ If that saves an HTML login page instead of the tar, add `--header='Cookie: ...'
 `Cookie` header your browser sends to `download.ebird.org`. That header is your logged-in
 session: don't share it.
 
-The world build extracts the tar (then deletes it), splits the observations by country into
-pre-filtered Parquet (reading the `.gz` directly), processes each region into
+The world build reads the observations straight from the tar, without extracting it, and splits
+them by country into pre-filtered Parquet, then processes each region into
 `data/combined_staging.duckdb`, then writes the serving database and fetches the current
 taxonomy into it. Every stage resumes: re-run the same command after a failure.
 `ebird_pipeline.py --help` lists the other flags.
 
 #### Rebuilding on the VPS
 
-The VPS root disk is too small for a world build. At its peak (during extraction, while the
-tar and the extracted `.txt.gz` both exist) the build needs about 2× the tar size, so attach
-a volume of roughly 2.2× the tar plus 50 GB. Run the pipeline from a separate worktree so
+The VPS root disk is too small for a world build. Attach a volume of roughly 1.2× the tar plus
+50 GB. (Without the `pipeline` dependency group the tar is extracted first, which needs about
+2.2× the tar plus 50 GB, and takes longer.) Run the pipeline from a separate worktree so
 CD's `git pull` in `/opt/fledgling` isn't affected, with its `data/` on the volume:
 
 ```bash
 git -C /opt/fledgling worktree add /opt/fledgling-pipeline origin/<branch>
 mkdir -p /mnt/ebd/data && ln -s /mnt/ebd/data /opt/fledgling-pipeline/data
-cd /opt/fledgling-pipeline && uv sync
+cd /opt/fledgling-pipeline && uv sync --group pipeline
 set -a; . /opt/fledgling/.env; set +a        # EBIRD_API_KEY for the taxonomy fetch
 wget -c -O data/raw/ebd_relOct-2026.tar '<copied link>'
 uv run python ebird_pipeline.py --release relOct-2026   # inside tmux; takes hours
@@ -107,11 +112,13 @@ Serving schema (`combined.duckdb`):
 
 | table | contents |
 |---|---|
-| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order |
+| `hotspots` | one row per hotspot; `hotspot_idx` is a surrogate key assigned in geographic order; `synthetic` and `county_inferred` flags |
 | `taxa` | `species_idx` ↔ `common_name` for every observed taxon |
-| `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n)`, sorted by `(day_of_year, hotspot_idx)` |
+| `detection_counts` | `(day_of_year, hotspot_idx, species_idx, k, n, k_10y, n_10y, k_5y, n_5y)`, sorted by `(day_of_year, hotspot_idx)`; `k, n` cover all years, the others the latest 10 and 5 years (0 where that window has no detection) |
 | `species` | eBird taxonomy from the API (species picker, codes) |
 | `dataset_info` | build metadata such as the EBD `release`, shown in the data citation |
+| `regions` | every country, state (`subnational1`) and county (`subnational2`) with its name and parent, from the eBird data and `subnational1.csv` |
+| `major_regions`, `major_region_members` | regions above countries (Lower 48, ABA Area, ABA Continental, AOU Area, the continents, Eurasia, Middle East, Western Palearctic) and the countries or states in each, from `region_data/major_regions.csv` |
 
 ### Drive-time graph (driving-time filtering)
 

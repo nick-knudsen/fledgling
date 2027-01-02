@@ -359,6 +359,7 @@ function applySidebarFromTrip(trip) {
 
     // Confidence (trips saved before this setting existed used 90%)
     setConfidence(body.confidence || DEFAULT_CONFIDENCE);
+    setDataSettings(body);
 
     // File status hint for uploaded life list
     if (trip.searchParams.lifelistSource === "upload" && trip.lifeList?.length > 0) {
@@ -1688,7 +1689,6 @@ function parseCSVLine(line) {
 // Run optimization
 let lastRequestBody = null;
 let excludedLocalityIds = [];
-const RESULTS_PER_LOAD = 10;
 let newlyLoadedIds = new Set(); // hotspots added by the latest "load more"
 
 document.getElementById("optimize-btn").addEventListener("click", async () => {
@@ -1696,7 +1696,7 @@ document.getElementById("optimize-btn").addEventListener("click", async () => {
     await runOptimization();
 });
 
-async function runOptimization(k = RESULTS_PER_LOAD) {
+async function runOptimization(k = getResultsCount()) {
     if (searchMode === "driving" && drivingKind === "route") {
         routeExcluded = [];
         return runRoutePlan();
@@ -1719,6 +1719,7 @@ async function runOptimization(k = RESULTS_PER_LOAD) {
         end_date: getDateValue("end"),
         k,
         confidence: getConfidence(),
+        ...getDataSettings(),
         include_recent: false,
     };
     // A trip's life list is fixed, but its scope isn't restored to the sidebar
@@ -1831,13 +1832,14 @@ async function loadMoreResults() {
 
     const results = lastResultsData;
     const offset = nextResultsOffset(results);
+    const k = getResultsCount();
     let more;
     try {
         // Repeat the original search, not whatever the sidebar says now
         const resp = await fetch("/api/optimize", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...lastRequestBody, k: RESULTS_PER_LOAD, offset, include_recent: false }),
+            body: JSON.stringify({ ...lastRequestBody, k, offset, include_recent: false }),
         });
         if (!resp.ok) throw new Error(`Server error (${resp.status})`);
         more = await resp.json();
@@ -1855,7 +1857,7 @@ async function loadMoreResults() {
     newlyLoadedIds = new Set(added.map(h => h.locality_id));
     startRecentSightings(added);
     results.hotspots.push(...added);
-    results.next_offset = offset + RESULTS_PER_LOAD;
+    results.next_offset = offset + k;
     results.has_more = more.has_more;
     results.total_expected_lifers = more.total_expected_lifers;
     results.species_combined_probs = more.species_combined_probs;
@@ -1897,6 +1899,7 @@ async function runRoutePlan() {
         extra_minutes: parseInt(document.getElementById("route-extra-minutes").value),
         exclude_locality_ids: routeExcluded,
         confidence: getConfidence(),
+        ...getDataSettings(),
         include_recent: false,
     };
     if (targetMode === "search") {
@@ -1984,12 +1987,6 @@ function routeStopMeta(h) {
     return `<span class="drive-info">${parts.join(" · ")}</span>`;
 }
 
-function hotspotLinks(h) {
-    return `${h.county || regionName(h.state) || ""} &middot;
-        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
-        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a>`;
-}
-
 function renderRouteView() {
     const data = lastResultsData;
     const route = data.route;
@@ -2020,7 +2017,7 @@ function renderRouteView() {
             <div class="hotspot-card ${isStop ? "route-stop" : "route-alt"}" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
                     <span class="rank">${i + 1}</span>
-                    <span class="name">${h.locality}${routeStopMeta(h)}</span>
+                    <span class="name">${h.locality}${unofficialTag(h)}${routeStopMeta(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.added_expected.toFixed(2)} ${noun}</span>
                         ${isStop || h.fits ? "" : `<span class="gain-note">More than the time left</span>`}
@@ -2030,7 +2027,7 @@ function renderRouteView() {
                     </button>
                 </div>
                 <div class="hotspot-body">
-                    <div class="hotspot-meta">${hotspotLinks(h)} &middot;
+                    <div class="hotspot-meta">${h.county || regionName(h.state) || ""} &middot; ${hotspotLinks(h)} &middot;
                         <a href="#" class="exclude-btn" data-locality-id="${h.locality_id}">Exclude &amp; Recalculate</a></div>
                     <div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>
                     ${speciesTable(h)}
@@ -2563,19 +2560,25 @@ function showRecentSightings(localityId) {
     tbody.innerHTML = speciesRows(h, h.target_species.slice(0, tbody.rows.length));
 }
 
+// Unofficial hotspots aren't on eBird, so theirs are all sightings nearby
+// (NEARBY_KM in api.py).
+function recentPlace(h) {
+    return h.synthetic ? "within 1 km" : "here";
+}
+
 // Whether a species was reported in the last 30 days. A cross would be
 // misleading when nobody has birded the hotspot, or when eBird hasn't answered.
 // Trips saved before recently_birded existed don't have it.
 function recentIcon(h, sp) {
     const icon = (symbol, title, cls = "") => `<span class="recent-icon ${cls}" title="${title}">${symbol}</span>`;
-    if (sp.recently_observed) return icon("\u2705", "Reported here in the last 30 days");
-    if (h.recently_birded === false) return icon("&ndash;", "No eBird checklists here in the last 30 days", "recent-none");
+    if (sp.recently_observed) return icon("\u2705", `Reported ${recentPlace(h)} in the last 30 days`);
+    if (h.recently_birded === false) return icon("&ndash;", `No eBird checklists ${recentPlace(h)} in the last 30 days`, "recent-none");
     if (h.recently_birded === null) {
         return loadingRecent.has(h.locality_id)
             ? icon("...", "Loading recent sightings from eBird", "recent-none")
             : icon("\u2753", "Couldn't load recent sightings from eBird");
     }
-    return icon("\u274C", "Not reported here in the last 30 days");
+    return icon("\u274C", `Not reported ${recentPlace(h)} in the last 30 days`);
 }
 
 function speciesRows(h, species) {
@@ -2593,9 +2596,10 @@ function speciesRows(h, species) {
 
 function speciesTable(h) {
     const total = h.target_species.length;
+    const recentHeading = `Reported${h.synthetic ? " within 1&nbsp;km" : ""} in the last 30 days?`;
     return `
         <table>
-            <thead><tr><th>Species</th><th>Detection Probability</th><th>Observed in Last 30 Days?</th></tr></thead>
+            <thead><tr><th>Species</th><th>Detection Probability</th><th>${recentHeading}</th></tr></thead>
             <tbody>${speciesRows(h, h.target_species.slice(0, SPECIES_SHOWN))}</tbody>
         </table>
         ${total > SPECIES_SHOWN ? `<button type="button" class="list-more-btn see-all-btn">See all ${total}</button>` : ""}
@@ -2616,6 +2620,21 @@ function wireSeeAllButtons(container, hotspots) {
             if (!showingAll) card.scrollIntoView({ block: "start" });
         });
     });
+}
+
+function unofficialTag(h) {
+    return h.synthetic ? '<span class="unofficial-tag" title="Not an eBird hotspot: a spot created by clustering personal locations">Unofficial</span>' : "";
+}
+
+// Synthetic hotspots have no page on eBird, and Google Maps wouldn't know their
+// names, so their map link drops a pin on the exact coordinates.
+function hotspotLinks(h) {
+    const link = (url, text) => `<a href="${url}" target="_blank" rel="noopener">${text}</a>`;
+    if (h.synthetic) {
+        return link(`https://www.google.com/maps/search/?api=1&amp;query=${h.latitude},${h.longitude}`, "View on Google Maps");
+    }
+    return link(`https://ebird.org/hotspot/L${h.locality_id}`, "View on eBird") + " &middot; "
+        + link(`https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z`, "View on Google Maps");
 }
 
 function renderExploreView() {
@@ -2661,7 +2680,7 @@ function renderExploreView() {
             <div class="hotspot-card" data-locality-id="${h.locality_id}">
                 <div class="hotspot-header">
                     <span class="rank">${i + 1}</span>
-                    <span class="name">${h.locality}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
+                    <span class="name">${h.locality}${unofficialTag(h)}${newlyLoadedIds.has(h.locality_id) ? '<span class="new-tag">New</span>' : ""}${driveSummary(h)}</span>
                     <span class="gain-group">
                         <span class="gain">+${h.target_species.reduce((sum, sp) => sum + sp.probability, 0).toFixed(2)} ${noun}</span>
                         <span class="gain-marginal">+${marginalGain.toFixed(2)} marginal</span>
@@ -2674,8 +2693,7 @@ function renderExploreView() {
                     <div class="hotspot-meta">
                         ${h.county || regionName(h.state) || ""} &middot;
                         ${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)} &middot;
-                        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
-                        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a> &middot;
+                        ${hotspotLinks(h)} &middot;
                         <a href="#" class="exclude-btn" data-locality-id="${h.locality_id}">Exclude &amp; Recalculate</a>
                     </div>
                     ${speciesTable(h)}
@@ -2759,7 +2777,7 @@ function renderExploreView() {
             const localityId = parseInt(btn.dataset.localityId);
             excludedLocalityIds.push(localityId);
             // Bring back as many results as were loaded
-            runOptimization(Math.max(RESULTS_PER_LOAD, nextResultsOffset(data)));
+            runOptimization(Math.max(getResultsCount(), nextResultsOffset(data)));
         });
     });
 
@@ -2792,6 +2810,7 @@ function getGeoFilterParams() {
 async function fetchHotspotSuggestions(query) {
     const params = getGeoFilterParams();
     params.set("q", query);
+    if (getDataSettings().exclude_synthetic) params.set("exclude_synthetic", "true");
     try {
         const resp = await fetch(`/api/search-hotspots?${params.toString()}`);
         const results = await resp.json();
@@ -2845,6 +2864,8 @@ async function selectHotspotFromSearch(summary) {
         confidence: getConfidence(),
         include_recent: false,
     };
+    const recentYears = getDataSettings().recent_years;
+    if (recentYears) body.recent_years = recentYears;
 
     if (targetMode === "search" && selectedSpeciesList.length > 0) {
         body.target_species = selectedSpeciesList.map(sp => sp.comName);
@@ -2984,8 +3005,7 @@ function renderPlanView() {
                     <div class="hotspot-meta">
                         ${h.county || regionName(h.state) || ""} &middot;
                         ${h.latitude.toFixed(4)}, ${h.longitude.toFixed(4)} &middot;
-                        <a href="https://ebird.org/hotspot/L${h.locality_id}" target="_blank" rel="noopener">View on eBird</a> &middot;
-                        <a href="https://www.google.com/maps/search/${encodeURIComponent(h.locality)}/@${h.latitude},${h.longitude},15z" target="_blank" rel="noopener">View on Google Maps</a>
+                        ${hotspotLinks(h)}
                     </div>
                     ${h.stay_minutes ? `<div class="route-stay">Recommended birding time: ${h.stay_minutes} min</div>` : ""}
                     ${speciesTable(h)}
@@ -3275,6 +3295,65 @@ try {
 } catch { /* storage unavailable: keep the default */ }
 document.getElementById("confidence-select").addEventListener("change", () => {
     try { localStorage.setItem(CONFIDENCE_STORAGE_KEY, String(getConfidence())); } catch { /* ignore */ }
+});
+
+// The other advanced settings. Remembered per browser like confidence. Years of data and
+// the unofficial hotspots filter are part of the search, so trips and links
+// carry them; the number of results is only a display preference.
+const DEFAULT_RESULTS_COUNT = 10;
+const ADVANCED_STORAGE_KEY = "advanced-settings";
+const recentYearsSelect = document.getElementById("recent-years-select");
+const resultsCountSelect = document.getElementById("results-count-select");
+const excludeSyntheticCheckbox = document.getElementById("exclude-synthetic-checkbox");
+
+function getResultsCount() {
+    return parseInt(resultsCountSelect.value) || DEFAULT_RESULTS_COUNT;
+}
+
+function setResultsCount(value) {
+    resultsCountSelect.value = String(value ?? DEFAULT_RESULTS_COUNT);
+    if (!resultsCountSelect.value) resultsCountSelect.value = String(DEFAULT_RESULTS_COUNT); // unknown value
+}
+
+// The search request's fields, leaving out any at its default
+function getDataSettings() {
+    const settings = {};
+    const years = parseInt(recentYearsSelect.value);
+    if (years) settings.recent_years = years;
+    if (excludeSyntheticCheckbox.checked) settings.exclude_synthetic = true;
+    return settings;
+}
+
+function setDataSettings({ recent_years, exclude_synthetic }) {
+    recentYearsSelect.value = String(recent_years ?? "");
+    if (recentYearsSelect.selectedIndex < 0) recentYearsSelect.value = ""; // unknown value
+    excludeSyntheticCheckbox.checked = exclude_synthetic === true;
+    updateAdvancedBadge();
+}
+
+// Says how many settings are off their defaults, so a folded panel doesn't
+// hide why results changed
+function updateAdvancedBadge() {
+    const changed = Object.keys(getDataSettings()).length
+        + (getResultsCount() !== DEFAULT_RESULTS_COUNT ? 1 : 0)
+        + (getConfidence() !== DEFAULT_CONFIDENCE ? 1 : 0);
+    const badge = document.getElementById("advanced-settings-badge");
+    badge.hidden = changed === 0;
+    badge.textContent = `${changed} changed`;
+}
+
+try {
+    const saved = JSON.parse(localStorage.getItem(ADVANCED_STORAGE_KEY)) || {};
+    setResultsCount(saved.results_count);
+    setDataSettings(saved);
+} catch { /* storage unavailable: keep the defaults */ }
+updateAdvancedBadge();
+document.getElementById("advanced-settings").addEventListener("change", () => {
+    updateAdvancedBadge();
+    try {
+        localStorage.setItem(ADVANCED_STORAGE_KEY,
+            JSON.stringify({ ...getDataSettings(), results_count: getResultsCount() }));
+    } catch { /* ignore */ }
 });
 
 // Data citation: the EBD release comes from the database the server is using,
@@ -3575,13 +3654,13 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: ".date-row",
             title: "Pick a Date Range",
-            desc: "Choose when you're going. Probabilities come from checklists around these dates in all past years.",
+            desc: "Choose when you're going. Probabilities come from checklists around these dates in past years.",
             prefer: "right"
         },
         {
-            selector: ".form-group:has(#confidence-select)",
-            title: "Set Your Confidence",
-            desc: "Conservative favors hotspots with lots of checklists. Optimistic gives lightly birded spots more of a chance, with less certain numbers.",
+            selector: "#advanced-settings",
+            title: "Advanced Settings",
+            desc: "Adjust the confidence level, use only recent years, change how many hotspots you see, or leave out unofficial ones.",
             prefer: "right"
         },
         {
@@ -4122,6 +4201,8 @@ let unfoldSidebar = () => {};
 //              is the minutes to spend on stops
 //   start, end   MM-DD
 //   confidence   detection confidence level
+//   years     5 or 10 for only the last that many years. Absent: all years.
+//   unofficial   "exclude" to leave out unofficial (synthetic) hotspots
 //
 // Hotspots removed from results, species marked as seen and "load more" stay
 // out of the link: they're one person's edits, not the search.
@@ -4160,6 +4241,8 @@ function buildSearchQuery({ targetMode, lifelistSource, listType, searchMode, lo
     params.set("start", body.start_date.slice(5));
     params.set("end", body.end_date.slice(5));
     params.set("confidence", body.confidence);
+    if (body.recent_years) params.set("years", body.recent_years);
+    if (body.exclude_synthetic) params.set("unofficial", "exclude");
     // URLSearchParams escapes characters a query string allows as they are
     return params.toString().replace(/%3A/gi, ":").replace(/%2C/gi, ",");
 }
@@ -4321,6 +4404,11 @@ function applyLinkParams(params) {
     if (end) setDateSelects("end", end);
     // Applies to this search only; the visitor's saved setting stays as it was
     if (params.has("confidence")) setConfidence(params.get("confidence"));
+    // Absent means the default, not the visitor's own setting
+    setDataSettings({
+        recent_years: params.get("years"),
+        exclude_synthetic: params.get("unofficial") === "exclude",
+    });
 
     updateOptimizeBtn();
     if (targetMode === "lifelist" && lifelistSource === "upload") {

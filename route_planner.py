@@ -130,6 +130,7 @@ class RouteStop:
     pinned: bool = False
     stay_fixed: bool = False  # the user set the stay
     fits: bool = True  # alternative: fits in the time left over
+    synthetic: bool = False  # built from personal locations, not an eBird hotspot
 
 
 @dataclass
@@ -402,6 +403,8 @@ def plan_route(
     target_species: list[str] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
     direct_by_ferry: bool = False,
+    recent_years: int | None = None,
+    exclude_synthetic: bool = False,
 ) -> RoutePlan:
     """Plan stops for a drive.
 
@@ -409,7 +412,8 @@ def plan_route(
     out hotspots the user removed). ``pinned`` maps stops to keep to the stay
     the user set, or None to let the optimizer pick it. ``drive_between``
     gives drive times between nearby hotspots; without it, stops are priced
-    as separate trips off the route. Pinned hotspots that aren't candidates,
+    as separate trips off the route. ``recent_years`` and
+    ``exclude_synthetic`` are as in ``load_candidates``. Pinned hotspots that aren't candidates,
     or have no expected targets, are left out.
     """
     pinned = pinned or {}
@@ -418,6 +422,7 @@ def plan_route(
     hotspot_info, prob_matrix, species_list = load_probability_matrix(
         db, days_of_year, life_list_names, locality_ids=candidate_ids,
         target_species=target_species, confidence=confidence,
+        recent_years=recent_years, exclude_synthetic=exclude_synthetic,
     )
     if prob_matrix.size == 0:
         return RoutePlan([], 0.0, 0.0, 0.0, budget_seconds, 0, 0, [], [],
@@ -485,6 +490,7 @@ def plan_route(
             added_expected=added, target_species=_species(probs, species_list),
             by_ferry=crosses_ferry(r, stops_with), pinned=lid in pinned,
             stay_fixed=r in plan.fixed, fits=fits,
+            synthetic=bool(row["synthetic"]),
         )
 
     # Each stop's worth is what dropping it would lose, and its time what

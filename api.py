@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import tomllib
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
@@ -28,9 +29,11 @@ import route_planner
 from drive_time import DriveTimeGraph, HotspotAccess, Reach, RouteReach, get_graph
 from hotspot_optimizer import (
     DEFAULT_CONFIDENCE,
+    RecentDataUnavailable,
     date_range_to_days_of_year,
     load_probability_matrix,
     optimize_hotspots,
+    table_columns,
 )
 from route_planner import RouteCandidate, RouteStop, plan_route
 
@@ -42,8 +45,14 @@ BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = os.environ.get("FLEDGLING_DB") or str(BASE_DIR / "data" / "combined.duckdb")
 
 # DuckDB would keep up to 80% of the machine's memory, much of it pages it can
-# read again. The biggest searches need under 300 MB; this leaves room for two.
-DB_MEMORY_LIMIT = "600MB"
+# read again. The biggest searches need under 300 MB, so this leaves room for
+# two. Past this limit it uses temporary files instead. Its default place for
+# those is next to the database, which the container mounts read-only.
+DB_CONFIG: dict[str, str | bool | int | float | list[str]] = {
+    "memory_limit": "600MB",
+    "temp_directory": str(Path(tempfile.gettempdir()) / "fledgling-duckdb"),
+}
+DB_TEMP_LIMIT = "10GB"
 
 EBIRD_API_KEY = os.environ["EBIRD_API_KEY"]
 
@@ -75,9 +84,13 @@ def get_cursor() -> duckdb.DuckDBPyConnection:
     global _db
     with _db_lock:
         if _db is None:
-            _db = duckdb.connect(DB_PATH, read_only=True,
-                                 config={"memory_limit": DB_MEMORY_LIMIT})
+            _db = duckdb.connect(DB_PATH, read_only=True, config=DB_CONFIG)
+            # DuckDB 1.4.5 ignores this one in config.
+            _db.execute(f"SET max_temp_directory_size = '{DB_TEMP_LIMIT}'")
         return _db.cursor()
+
+
+RecentYears = Literal[5, 10]
 
 
 class StateCounty(BaseModel):
@@ -103,6 +116,10 @@ class OptimizeRequest(BaseModel):
     target_species: list[str] | None = None
     exclude_locality_ids: list[int] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
+    # Only the last 5 or 10 years of data; None uses all years.
+    recent_years: RecentYears | None = None
+    # Leave out synthetic hotspots (clusters of personal locations).
+    exclude_synthetic: bool = False
     # False skips the eBird lookups, which can be slow. Fetch each hotspot's
     # sightings from /api/hotspots/{locality_id}/recent-species instead.
     include_recent: bool = True
@@ -110,20 +127,50 @@ class OptimizeRequest(BaseModel):
 
 EBIRD_TIMEOUT_SECONDS = 30
 
+# How far around a synthetic hotspot to look for recent sightings.
+NEARBY_KM = 1
+
 # The recent-species endpoint's eBird requests run in their own threads. In the
 # pool FastAPI runs the other endpoints in, a hanging eBird could use up every
 # thread and block searches too.
 _ebird_pool = ThreadPoolExecutor(max_workers=20, thread_name_prefix="ebird")
 
 
+def recent_species_url(locality_id: int) -> str | None:
+    """The eBird request for a hotspot's sightings in the last 30 days.
+
+    Synthetic hotspots (negative ids) aren't on eBird, so theirs asks for
+    everything reported within NEARBY_KM. None if one isn't in the database,
+    such as in a trip saved before the hotspots were rebuilt.
+    """
+    if locality_id >= 0:
+        return f"https://api.ebird.org/v2/data/obs/L{locality_id}/recent?back=30"
+    con = get_cursor()
+    try:
+        row = con.execute(
+            "SELECT latitude, longitude FROM hotspots WHERE locality_id = ?", [locality_id]
+        ).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        return None
+    return (
+        "https://api.ebird.org/v2/data/obs/geo/recent"
+        f"?lat={row[0]}&lng={row[1]}&dist={NEARBY_KM}&back=30"
+    )
+
+
 def fetch_recent_species(locality_id: int) -> set[str] | None:
-    """Fetch species recently observed at a hotspot from the eBird API.
+    """Fetch species recently observed at a hotspot from the eBird API, or
+    near it if it's synthetic.
 
     Returns a set of common names, or None if the lookup failed.
     """
-    url = f"https://api.ebird.org/v2/data/obs/L{locality_id}/recent?back=30"
-    req = Request(url, headers={"X-eBirdApiToken": EBIRD_API_KEY})
     try:
+        url = recent_species_url(locality_id)
+        if url is None:
+            return None
+        req = Request(url, headers={"X-eBirdApiToken": EBIRD_API_KEY})
         with urlopen(req, timeout=EBIRD_TIMEOUT_SECONDS) as resp:
             data = json.loads(resp.read())
             return {obs["comName"] for obs in data}
@@ -160,7 +207,8 @@ class RecentSpecies(BaseModel):
 
 @app.get("/api/hotspots/{locality_id}/recent-species")
 async def get_recent_species(locality_id: int) -> RecentSpecies:
-    """Common names of the species reported at a hotspot in the last 30 days."""
+    """Common names of the species reported at a hotspot in the last 30 days,
+    or within NEARBY_KM of it if it's synthetic."""
     lookup = asyncio.get_running_loop().run_in_executor(
         _ebird_pool, fetch_recent_species, locality_id
     )
@@ -175,9 +223,22 @@ async def get_recent_species(locality_id: int) -> RecentSpecies:
 
 @app.get("/api/region-names")
 def get_region_names():
-    """Return a mapping of eBird region codes to display names."""
+    """Return a mapping of region codes to display names: eBird's countries
+    and states, and our own major regions (Lower 48, ABA Area)."""
+    con = get_cursor()
+    try:
+        if "name" in table_columns(con, "regions"):
+            rows = con.execute(
+                "SELECT region_code, name FROM regions "
+                "WHERE level IN ('country', 'subnational1')").fetchall()
+            if "name" in table_columns(con, "major_regions"):
+                rows += con.execute("SELECT major_code, name FROM major_regions").fetchall()
+            if rows:
+                return dict(rows)
+    finally:
+        con.close()
+    # Databases built before the regions table: the CSV kept in the database's folder.
     lookup = {}
-    # Kept in the same folder as the database
     with open(Path(DB_PATH).parent / "subnational1.csv", newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             code = row["country_code"]
@@ -572,7 +633,11 @@ def run_optimization(req: OptimizeRequest):
             target_species=req.target_species,
             exclude_locality_ids=req.exclude_locality_ids,
             confidence=req.confidence,
+            recent_years=req.recent_years,
+            exclude_synthetic=req.exclude_synthetic,
         )
+    except RecentDataUnavailable as e:
+        raise HTTPException(status_code=422, detail="Recent-years data isn't available yet.") from e
     except Exception as e:
         logger.exception("Optimization failed")
         raise HTTPException(
@@ -590,6 +655,7 @@ def run_optimization(req: OptimizeRequest):
             "longitude": h.longitude,
             "county": h.county,
             "state": h.state,
+            "synthetic": h.synthetic,
             "marginal_gain": round(h.marginal_gain, 2),
             "cumulative_expected": round(h.cumulative_expected, 2),
             "target_species": [
@@ -647,6 +713,8 @@ class RoutePlanRequest(BaseModel):
     exclude_locality_ids: list[int] = []
     target_species: list[str] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
+    recent_years: RecentYears | None = None  # as in OptimizeRequest
+    exclude_synthetic: bool = False  # as in OptimizeRequest
     include_recent: bool = True  # as in OptimizeRequest; stops only, not alternatives
 
 
@@ -847,6 +915,7 @@ def _route_stop_fields(s: RouteStop, info: DriveInfo) -> dict:
         "longitude": s.longitude,
         "county": s.county,
         "state": s.state,
+        "synthetic": s.synthetic,
         "stay_minutes": s.stay_minutes,
         "stay_fixed": s.stay_fixed,
         # What the stop takes from the budget (drive, parking and stay), and
@@ -907,8 +976,12 @@ def run_route_plan(req: RoutePlanRequest):
                 found.direct_seconds, req.extra_minutes * 60, req.max_stops,
                 pinned=pinned, drive_between=found.drive_between,
                 target_species=req.target_species, confidence=req.confidence,
-                direct_by_ferry=found.direct_by_ferry,
+                direct_by_ferry=found.direct_by_ferry, recent_years=req.recent_years,
+                exclude_synthetic=req.exclude_synthetic,
             )
+        except RecentDataUnavailable as e:
+            raise HTTPException(
+                status_code=422, detail="Recent-years data isn't available yet.") from e
         except Exception as e:
             logger.exception("Route planning failed")
             raise HTTPException(
@@ -951,11 +1024,13 @@ def search_hotspots(
     countries: Annotated[list[str] | None, Query()] = None,
     states: str | None = None,
     state_counties: str | None = None,
+    exclude_synthetic: bool = False,
 ):
     """Search hotspots by name for autocomplete.
 
     Repeat countries to search several (some country names contain commas). It
-    takes precedence over country. states is comma-separated.
+    takes precedence over country. states is comma-separated. exclude_synthetic
+    leaves out synthetic hotspots, as in /api/optimize.
     """
     if len(q) < 2:
         return []
@@ -988,6 +1063,8 @@ def search_hotspots(
 
     con = get_cursor()
     try:
+        if exclude_synthetic and "synthetic" in table_columns(con, "hotspots"):
+            geo_filter += " AND NOT COALESCE(synthetic, false)"
         rows = con.execute(
             f"SELECT locality_id, locality, latitude, longitude, county, state "
             f"FROM hotspots WHERE locality ILIKE ? AND {geo_filter} "
@@ -1017,6 +1094,7 @@ class HotspotDetailRequest(BaseModel):
     life_list: list[str] = []
     target_species: list[str] | None = None
     confidence: Confidence = DEFAULT_CONFIDENCE
+    recent_years: RecentYears | None = None  # as in OptimizeRequest
     include_recent: bool = True  # as in OptimizeRequest
 
 
@@ -1027,17 +1105,23 @@ def get_hotspot_details(req: HotspotDetailRequest):
 
     con = get_cursor()
     try:
-        hotspot_info, prob_matrix, species_list = load_probability_matrix(
-            con, days_of_year, req.life_list,
-            locality_ids=[req.locality_id],
-            target_species=req.target_species,
-            confidence=req.confidence,
-        )
+        try:
+            hotspot_info, prob_matrix, species_list = load_probability_matrix(
+                con, days_of_year, req.life_list,
+                locality_ids=[req.locality_id],
+                target_species=req.target_species,
+                confidence=req.confidence,
+                recent_years=req.recent_years,
+            )
+        except RecentDataUnavailable as e:
+            raise HTTPException(
+                status_code=422, detail="Recent-years data isn't available yet.") from e
         basic_row = None
         if prob_matrix.size == 0:
+            synthetic = "synthetic" if "synthetic" in table_columns(con, "hotspots") else "false"
             basic_row = con.execute(
-                "SELECT locality_id, locality, latitude, longitude, county, state "
-                "FROM hotspots WHERE locality_id = ?",
+                "SELECT locality_id, locality, latitude, longitude, county, state, "
+                f"COALESCE({synthetic}, false) FROM hotspots WHERE locality_id = ?",
                 [req.locality_id],
             ).fetchone()
     finally:
@@ -1054,6 +1138,7 @@ def get_hotspot_details(req: HotspotDetailRequest):
             "longitude": basic_row[3],
             "county": basic_row[4],
             "state": basic_row[5],
+            "synthetic": bool(basic_row[6]),
             "target_species": [],
         }
 
@@ -1072,6 +1157,7 @@ def get_hotspot_details(req: HotspotDetailRequest):
         "longitude": float(row["longitude"]),
         "county": row["county"],
         "state": row["state"],
+        "synthetic": bool(row["synthetic"]),
         "target_species": target_species,
     }
 

@@ -58,6 +58,7 @@ class HotspotResult:
     marginal_gain: float
     cumulative_expected: float
     target_species: list[SpeciesProb]
+    synthetic: bool = False  # built from personal locations, not an eBird hotspot
 
 
 @dataclass
@@ -108,6 +109,28 @@ def picks_are_exact(gains: list[float], wanted: int, best_excluded_gain: float |
     if best_excluded_gain is None:
         return True
     return len(gains) >= wanted and gains[-1] >= best_excluded_gain
+
+
+class RecentDataUnavailable(ValueError):
+    """The database was built before the recent-years windows existed."""
+
+
+def window_count_columns(recent_years: int | None) -> tuple[str, str]:
+    """detection_counts' (k, n) columns for a window. All years is k and n, the
+    columns every database has; the last N years is k_Ny and n_Ny. A window's
+    columns are 0 where that window has no checklist on the day, so k > 0
+    picks the rows that window has."""
+    if not recent_years:
+        return "k", "n"
+    return f"k_{int(recent_years)}y", f"n_{int(recent_years)}y"
+
+
+def table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
+    """Column names of `table`, so queries work on databases built before a
+    column was added (the app deploys before the new database is swapped in)."""
+    return {r[0] for r in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]
+    ).fetchall()}
 
 
 def date_range_to_days_of_year(start_date: date, end_date: date) -> list[int]:
@@ -183,8 +206,14 @@ def load_candidates(
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
     max_hotspots: int = MAX_HOTSPOTS,
+    recent_years: int | None = None,
+    exclude_synthetic: bool = False,
 ) -> Candidates:
     """Load and prepare the probability matrix from the database.
+
+    recent_years (5 or 10) uses only the last that many years of data; None
+    uses all years. exclude_synthetic leaves out synthetic hotspots; on a
+    database built before they existed it changes nothing.
 
     Registers life_list_names as a temporary view to avoid storing user data.
 
@@ -233,6 +262,10 @@ def load_candidates(
         geo_filter += f" AND h.locality_id NOT IN ({exclude_placeholders})"
         params.extend(exclude_locality_ids)
 
+    synthetic_col = ("h.synthetic" if "synthetic" in table_columns(con, "hotspots")
+                     else "false")
+    if exclude_synthetic:
+        geo_filter += f" AND NOT COALESCE({synthetic_col}, false)"
     for name, view in views.items():
         con.register(name, view)
     region = np.asarray(con.execute(
@@ -261,7 +294,12 @@ def load_candidates(
     else:
         species_filter = "1=1"
 
-    detection_prob = wilson_lower_bound_sql("r.k", "r.n", confidence_to_z(confidence))
+    k_col, n_col = window_count_columns(recent_years)
+    if k_col not in table_columns(con, "detection_counts"):
+        raise RecentDataUnavailable("This database has no recent-years data")
+    detection_prob = wilson_lower_bound_sql(f"r.{k_col}", f"r.{n_col}",
+                                            confidence_to_z(confidence))
+    window_filter = f"AND r.{k_col} > 0"
 
     # Species first: only (hotspot, species) pairs with a detection of a
     # wanted species in the window are kept, so the limit below never spends a
@@ -280,6 +318,7 @@ def load_candidates(
         MAX(GREATEST({detection_prob}, 0)) AS detection_prob
     FROM detection_counts r
     WHERE r.day_of_year IN ({day_list})
+      {window_filter}
       AND {species_filter}
       AND r.hotspot_idx BETWEEN ? AND ?
       AND r.hotspot_idx IN (SELECT hotspot_idx FROM region_part_view)
@@ -301,15 +340,17 @@ def load_candidates(
 
     got_hotspots, got_species, got_probs = best.rows()
     if not len(got_hotspots):
-        empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state"]
+        empty_columns = ["locality", "locality_id", "latitude", "longitude", "county", "state",
+                         "synthetic"]
         empty_info = pd.DataFrame(columns=empty_columns)
         return Candidates(empty_info, np.empty((0, 0)), [], 0, None)
 
     hotspot_idx = np.flatnonzero(np.bincount(got_hotspots))
     species_idx = np.flatnonzero(np.bincount(got_species))
     hotspot_info = con.execute(
-        "SELECT hotspot_idx, locality_id, locality, latitude, longitude, county, state "
-        "FROM hotspots WHERE hotspot_idx IN (SELECT unnest(?::BIGINT[])) ORDER BY locality_id",
+        "SELECT hotspot_idx, locality_id, locality, latitude, longitude, county, state, "
+        f"COALESCE({synthetic_col}, false) AS synthetic "
+        "FROM hotspots h WHERE hotspot_idx IN (SELECT unnest(?::BIGINT[])) ORDER BY locality_id",
         [hotspot_idx.tolist()],
     ).fetchdf()
     species = sorted(con.execute(
@@ -394,6 +435,8 @@ def optimize_hotspots(
     target_species: list[str] | None = None,
     exclude_locality_ids: list[int] | None = None,
     confidence: int = DEFAULT_CONFIDENCE,
+    recent_years: int | None = None,
+    exclude_synthetic: bool = False,
 ) -> OptimizationResult:
     """Main entry point for the hotspot optimizer.
 
@@ -427,7 +470,8 @@ def optimize_hotspots(
                 state_counties=state_counties, states=states, countries=countries,
                 locality_ids=locality_ids, target_species=target_species,
                 exclude_locality_ids=exclude_locality_ids, confidence=confidence,
-                max_hotspots=max_hotspots,
+                max_hotspots=max_hotspots, recent_years=recent_years,
+                exclude_synthetic=exclude_synthetic,
             )
             if cands.prob_matrix.size == 0:
                 break
@@ -495,6 +539,7 @@ def optimize_hotspots(
             marginal_gain=gain,
             cumulative_expected=cumulative,
             target_species=species_probs,
+            synthetic=bool(row["synthetic"]),
         ))
 
     # Combined probability for each species across all selected hotspots

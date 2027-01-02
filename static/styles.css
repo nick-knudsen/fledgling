@@ -285,6 +285,31 @@ body.scroll-locked { position: fixed; left: 0; right: 0; overflow: hidden; }
 .form-hint.error { color: #d32f2f; }
 html[data-theme="dark"] .form-hint.error { color: #ef5350; }
 
+.advanced-settings > summary {
+    display: flex; align-items: center; gap: 0.5rem; cursor: pointer; list-style: none;
+    padding: 0.3rem 0;
+    font-size: 0.85rem; font-weight: 600; color: var(--accent);
+}
+.advanced-settings > summary::-webkit-details-marker { display: none; }
+.advanced-settings > summary::before {
+    content: ""; width: 6px; height: 6px; margin: 0 2px;
+    border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+    transform: rotate(-45deg); transition: transform 0.15s;
+}
+.advanced-settings[open] > summary::before { transform: rotate(45deg); }
+.advanced-settings > :not(summary) { margin-top: 1rem; }
+.advanced-settings > summary + * { margin-top: 0.6rem; }
+.advanced-settings-badge {
+    font-size: 0.7rem; font-weight: 600; color: #fff; background: var(--accent);
+    border-radius: 999px; padding: 0.1rem 0.5rem;
+}
+.advanced-settings-badge[hidden] { display: none; }
+.checkbox-row {
+    display: flex; align-items: center; gap: 0.5rem; cursor: pointer;
+    font-size: 0.9rem; color: var(--text);
+}
+.checkbox-row input { width: 16px; height: 16px; margin: 0; flex-shrink: 0; accent-color: var(--accent); }
+
 button.primary {
     width: 100%; padding: 0.7rem; background: var(--accent); color: #fff;
     border: none; border-radius: 6px; font-size: 0.95rem; font-weight: 500;
@@ -386,6 +411,11 @@ td { padding: 0.4rem 0; border-bottom: 1px solid var(--border-light); }
     font-size: 0.65rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
     color: var(--accent); border: 1px solid currentColor; border-radius: 3px;
     padding: 0.05rem 0.3rem; margin-left: 0.4rem;
+}
+.unofficial-tag {
+    font-size: 0.65rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
+    color: var(--text-secondary); border: 1px dashed currentColor; border-radius: 3px;
+    padding: 0.05rem 0.3rem; margin-left: 0.4rem; cursor: help;
 }
 
 .location-search { position: relative; }
