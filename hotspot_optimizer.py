@@ -121,7 +121,8 @@ def window_count_columns(recent_years: int | None) -> tuple[str, str]:
 
 # Kinds of hotspot a search can leave out. Each is a column of `hotspots`, set by
 # the pipeline (see docs/pipeline-stages.md).
-HotspotType = Literal["private", "restricted_access", "stakeout", "general_area", "pelagic"]
+HotspotType = Literal["private", "restricted_access", "stakeout", "general_area", "pelagic",
+                      "historical"]
 
 
 def hotspot_type_filter(con: duckdb.DuckDBPyConnection, exclude_synthetic: bool,

@@ -3365,7 +3365,7 @@ speciesInput.addEventListener("focus", () => {
         {
             selector: "#advanced-settings",
             title: "Advanced Settings",
-            desc: "Adjust the confidence level, use only recent years, change how many hotspots you see, or leave out unofficial ones.",
+            desc: "Adjust the confidence level, use only recent years, change how many hotspots you see, or leave out types of hotspots, such as private or unofficial ones.",
             prefer: "right"
         },
         {

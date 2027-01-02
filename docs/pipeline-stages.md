@@ -197,7 +197,7 @@ public domain), and elsewhere they'd have to be matched by name.
 
 ## Hotspot flags
 
-`restricted_access`, `private`, `stakeout`, `general_area` and `pelagic` are matched against hotspot names, ignoring case
+`restricted_access`, `private`, `stakeout`, `general_area`, `pelagic` and `historical` are matched against hotspot names, ignoring case
 and accents, and `pelagic` uses coordinates too. The patterns are in `frequency_data_pipeline.py`:
 
 | flag | matches names with |
@@ -207,6 +207,7 @@ and accents, and `pelagic` uses coordinates too. The patterns are in `frequency_
 | `stakeout` | "stakeout" or "stake-out" |
 | `general_area` | "general area", "general location", "(general)", "please use more specific hotspots", "área general", "área geral", "obszar ogólny", "localidade mais precisa", "genel alan", "全區" (whole area) |
 | `pelagic` | "pelagic" in many languages; "offshore" as a place ("Tarifa--Offshore", "offshore waters") or after a distance ("2+ mi offshore"); "nmi" or "nautical miles"; "seamount"; "(at sea)"; "au large", "ao largo", "mar adentro" |
+| `historical` | "(historical)", "historical data only", "listas históricas", "do not use", "no usar", "no longer exists", "(retired)"; not "Historic Park" or "do not use for whole refuge" |
 
 A name can have several: "(Private/Restricted Access)" is both private and restricted. "Private" as part of a name, such
 as "Little Private Beach" or "Pumba Private Game Reserve", isn't flagged, nor is "roadside access only". Searches

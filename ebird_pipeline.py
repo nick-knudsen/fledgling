@@ -928,9 +928,9 @@ def main():
                              f"--swap-only (default: {DATA_DIR})")
     parser.add_argument("--hotspots-only", metavar="DB", nargs="?", const=str(COMBINED_NEW),
                         help="Only rerun the small stages in DB: hotspot flags (restricted "
-                             "access, private, stakeout, general area, pelagic), counties "
-                             "for hotspots eBird left without one, and the regions tables "
-                             f"with major regions (default: {COMBINED_NEW}); stop the "
+                             "access, private, stakeout, general area, pelagic, "
+                             "historical), counties for hotspots eBird left without one, "
+                             f"and the regions tables with major regions (default: {COMBINED_NEW}); stop the "
                              "app first if DB is the one it serves")
     parser.add_argument("--finalize-only", "--sort-only", action="store_true",
                         help="Only rebuild combined_new.duckdb from the staging DB")
@@ -1024,13 +1024,15 @@ def main():
             flagged = con.execute(
                 "SELECT COUNT(*) FILTER (WHERE restricted_access), "
                 "COUNT(*) FILTER (WHERE private), COUNT(*) FILTER (WHERE stakeout), "
-                "COUNT(*) FILTER (WHERE general_area), COUNT(*) FILTER (WHERE pelagic) "
-                "FROM hotspots").fetchone() or (0, 0, 0, 0, 0)
+                "COUNT(*) FILTER (WHERE general_area), COUNT(*) FILTER (WHERE pelagic), "
+                "COUNT(*) FILTER (WHERE historical) "
+                "FROM hotspots").fetchone() or (0,) * 6
         finally:
             con.close()
         log.info(f"Hotspot flags updated in {args.hotspots_only}: {flagged[0]:,} restricted "
                  f"access, {flagged[1]:,} private, {flagged[2]:,} stakeouts, "
-                 f"{flagged[3]:,} general areas, {flagged[4]:,} pelagic")
+                 f"{flagged[3]:,} general areas, {flagged[4]:,} pelagic, "
+                 f"{flagged[5]:,} historical")
         return
 
     if args.finalize_only:

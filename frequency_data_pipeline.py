@@ -239,7 +239,7 @@ RESTRICTED_ACCESS_PATTERNS = (
     r"\b(groups|members|guests|campers|employees|staff)[\s-]+only\b",
     r"[(\[]\s*((now|currently|temporarily|permanently)[\s-]+)?closed\s*[)\]]",
     r"\bclosed[\s-]+(to[\s-]+(the[\s-]+)?(public|birders)|indefinitely)\b",
-    r"\b(no[\s-]+longer[\s-]+accessible|no[\s-]+internal[\s-]+access)\b",
+    r"\b(no[\s-]+longer[\s-]+(accessible|open)|no[\s-]+internal[\s-]+access)\b",
     r"\b(perimeter|military)[\s-]+access[\s-]+only\b|\bby[\s-]+reservation[\s-]+only\b",
     r"\bno[\s-]+(public[\s-]+)?(access|entry|trespassing)\b",
     r"\bnot[\s-]+open[\s-]+to[\s-]+(the[\s-]+)?public\b",
@@ -309,6 +309,24 @@ PELAGIC_PATTERNS = (
     r"\bseamounts?\b",
     r"(^|[(\[]|[^t\s][\s-]+)at[\s-]+sea\s*([)\]]|$)|[(\[]en mer[)\]]",
     r"\b(au[\s-]+large|ao[\s-]+largo|mar[\s-]+adentro)\b",
+)
+
+# Hotspots kept only for old checklists, which birders shouldn't use now: "Al Rams
+# Rubbish Tip (historical)", "Brumadinho--Apenas Listas Históricas", "(do not
+# use)". A historic place ("Fort Mose Historic SP") isn't one, nor is "do not use
+# for whole refuge".
+HISTORICAL_PATTERNS = (
+    r"([(\[,*]|\bor )\s*\"*historic(al|o|a)?\"*\s*"
+    r"([^\sa-z]|$|(to|until|before|from|only|no longer)\b)",
+    r"\bhistoric(al)?\"*[\s-]+(only|data|use|protocol|location|hotspots?|lists?|checklists?|"
+    r"records?|reports?|submissions?|entries|sightings)\b",
+    r"\b(listas?|datos|dados|registros|solo|apenas)[\s-]+historic[oa]s?\b",
+    r"\bdo not use\s*([^\sa-z]|$|(now|after|this|for current)\b)",
+    r"\bne pas utiliser\b",
+    r"\bno (usar|utilizar)\s*([^\sa-z]|$|para datos actuales)",
+    r"\bno longer (exists?|extant|in use)\b|\bretired hotspot\b",
+    r"[(\[][^()\[\]]*\b(retired|discontinued|inactive|defunct|deprecated|depracted)\s*[,;)\]-]",
+    r"היסטורי|歷史[記紀资資]",
 )
 
 # A hotspot at sea by its coordinates is pelagic too, whatever its name. The
@@ -598,7 +616,7 @@ def build_region_names(con, observations: str = "SELECT * FROM observations") ->
 
 def apply_hotspot_flags(con) -> None:
     """(Re)compute the hotspots table's flags: restricted_access, private,
-    stakeout, general_area and pelagic, all from names, and pelagic from
+    stakeout, general_area, pelagic and historical, all from names, and pelagic from
     coordinates too. The hotspot stage of the
     pipeline: it reads only the small hotspots table, so new patterns apply in
     seconds with `ebird_pipeline.py --hotspots-only`, without reprocessing
@@ -606,7 +624,8 @@ def apply_hotspot_flags(con) -> None:
     columns = {r[0] for r in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'hotspots'"
     ).fetchall()}
-    for column in ("restricted_access", "private", "stakeout", "general_area", "pelagic"):
+    for column in ("restricted_access", "private", "stakeout", "general_area", "pelagic",
+                   "historical"):
         if column not in columns:
             con.execute(f"ALTER TABLE hotspots ADD COLUMN {column} BOOLEAN")
     con.execute(f"""
@@ -615,7 +634,8 @@ def apply_hotspot_flags(con) -> None:
             private = {name_matches_sql("locality", PRIVATE_PATTERNS)},
             stakeout = {name_matches_sql("locality", STAKEOUT_PATTERNS)},
             general_area = {name_matches_sql("locality", GENERAL_AREA_PATTERNS)},
-            pelagic = {name_matches_sql("locality", PELAGIC_PATTERNS)}
+            pelagic = {name_matches_sql("locality", PELAGIC_PATTERNS)},
+            historical = {name_matches_sql("locality", HISTORICAL_PATTERNS)}
     """)
     flag_offshore(con)
 

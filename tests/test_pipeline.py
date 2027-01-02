@@ -494,13 +494,15 @@ def test_hotspot_name_flags():
             f"{fdp.name_matches_sql('x', fdp.PRIVATE_PATTERNS)}, "
             f"{fdp.name_matches_sql('x', fdp.STAKEOUT_PATTERNS)}, "
             f"{fdp.name_matches_sql('x', fdp.GENERAL_AREA_PATTERNS)}, "
-            f"{fdp.name_matches_sql('x', fdp.PELAGIC_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
+            f"{fdp.name_matches_sql('x', fdp.PELAGIC_PATTERNS)}, "
+            f"{fdp.name_matches_sql('x', fdp.HISTORICAL_PATTERNS)} FROM (SELECT ?::VARCHAR AS x)",
             [name]).fetchone()
 
-    restricted, private, stakeout, general, pelagic = (
-        tuple(i == n for i in range(5)) for n in range(5))
-    both = (True, True, False, False, False)
-    neither = (False,) * 5
+    restricted, private, stakeout, general, pelagic, historical = (
+        tuple(i == n for i in range(6)) for n in range(6))
+    both = (True, True, False, False, False, False)
+    old_general = (False, False, False, True, False, True)
+    neither = (False,) * 6
     for name, expected in [
         ("Smith Farm (restricted access)", restricted),
         ("Marsh--LIMITED ACCESS", restricted),
@@ -535,12 +537,25 @@ def test_hotspot_name_flags():
         ("Denman WMA (general, use specific if applicable)", general),
         ("Arthur--Attorney General Building", neither),
         ("Plaza General Flores", neither),
-        ("Prado--listas históricas (considere usar uma localidade precisa)", general),
+        ("Prado--listas históricas (considere usar uma localidade precisa)", old_general),
         ("Terkos Gölü Genel Alan", general),
         ("PN Khnifiss--domaine général", general),
         ("Ness Ziona נס ציונה - כללי", general),
         ("台北--坪林全區(Taipei--Pinglin)", general),
         ("Carnon (en mer)", pelagic),
+        ("Al Rams Rubbish Tip (historical)", historical),
+        ("Barn Elms Reservoir (Historical to 1999 - DO NOT USE)", historical),
+        ("Brumadinho--Apenas Listas Históricas", historical),
+        ("Burgos--Ciudad y TM (Sólo históricas)", historical),
+        ("PN Cueva del Guácharo (NO USAR)", historical),
+        ("Hambacher Forst (no longer exists)", historical),
+        ("Areas L and M (retired, will be merged)", historical),
+        ("Armon Hanatziv (Historical ארמון הנציב (היסטורי", historical),
+        ("Fort Mose Historic SP", neither),
+        ("Cuenca ciudad--Casco histórico", neither),
+        ("Crosswicks Creek Park (including Historic Walnford)", neither),
+        ("Bitter Lake NWR--Visitor Center (do not use for whole refuge)", neither),
+        ("Canal Isabela (Reminder: do not use hotspots with eBird pelagic protocol)", pelagic),
         ("stakeout Snowy Owl, Burlington", stakeout),
         ("Mount Mansfield--general area", general),
         ("Hinesburg (please use more specific hotspots)", general),
@@ -599,9 +614,10 @@ def test_apply_hotspot_flags_adds_columns_to_an_existing_database():
                 "('Oak Top (private)'), ('Bergen Swamp (restricted access)')) t(locality)")
     fdp.apply_hotspot_flags(con)
     fdp.apply_hotspot_flags(con)  # safe to rerun
-    assert con.execute("SELECT restricted_access, private, stakeout, general_area, pelagic "
+    assert con.execute("SELECT restricted_access, private, stakeout, general_area, pelagic, "
+                       "historical "
                        "FROM hotspots ORDER BY locality").fetchall() == [
-        (True, False, False, False, False), (False, True, False, False, False)]
+        (True, *[False] * 5), (False, True, *[False] * 4)]
 
 
 @pytest.mark.parametrize("rule", ["keep", "discard"])

@@ -1,7 +1,7 @@
 """EDA of hotspot names, to find every way they say a hotspot has restricted
 access, is private, is a general area that asks for a more specific hotspot, is a
-stakeout for one rare bird, or is out at sea (pelagic), in any language, before
-the name filters are settled.
+stakeout for one rare bird, is out at sea (pelagic), or is kept only for old
+checklists (historical), in any language, before the name filters are settled.
 
 Run it on the world database (hotspots worldwide), or on one state's eBird
 Basic Dataset file or a Parquet copy of one:
@@ -15,8 +15,8 @@ It doesn't guess languages. It counts three things:
    or "(please use more specific hotspots)", by how many hotspots and countries
    use it. eBird hotspot names put such notes in tags, so they show up near the
    top in whatever language they're written.
-2. Phrases around access-like, general-area, stakeout and pelagic words from lists in
-   many languages and scripts, to catch notes written outside brackets ("Finca X -
+2. Phrases around access-like, general-area, stakeout, pelagic and historical words from
+   lists in many languages and scripts, to catch notes written outside brackets ("Finca X -
    propiedad privada", "Parque Y--area geral").
 3. What the current filters catch, by country.
 
@@ -136,12 +136,19 @@ PELAGIC_STEMS: tuple[str, ...] = (
     # Chinese, Japanese, Korean, Thai
     "外海", "外洋", "遠洋", "远洋", "航路", "먼바다", "원양", "ทะเลเปิด",
 )
+HISTORICAL_STEMS = [
+    "historical", "historic ", "historico", "historica", "historique", "do not use", "no usar",
+    "no utilizar", "nao usar", "nao utilizar", "ne pas utiliser", "nicht nutzen", "niet gebruiken",
+    "retired", "inactive", "defunct", "deprecated", "obsolete", "no longer", "歷史記", "历史记",
+    "היסטורי",
+]
 CATEGORIES = {
     "restricted_access": (ACCESS_STEMS, fdp.RESTRICTED_ACCESS_PATTERNS),
     "private": (PRIVATE_STEMS, fdp.PRIVATE_PATTERNS),
     "general_area": (GENERAL_AREA_STEMS, fdp.GENERAL_AREA_PATTERNS),
     "stakeout": (STAKEOUT_STEMS, fdp.STAKEOUT_PATTERNS),
     "pelagic": (PELAGIC_STEMS, fdp.PELAGIC_PATTERNS),
+    "historical": (HISTORICAL_STEMS, fdp.HISTORICAL_PATTERNS),
 }
 
 
@@ -428,8 +435,8 @@ def report(result: dict[str, pd.DataFrame], source: Path) -> str:
     s = result["summary"].iloc[0]
     tags, phrases = result["tags"], result["phrases"]
     flagged = ", ".join(f"{int(s[name]):,} {name}" for name in CATEGORIES)
-    lines = [f"# Restricted-access, private, general-area, stakeout and pelagic wording in "
-             f"hotspot names ({source.name})", "",
+    lines = [f"# Restricted-access, private, general-area, stakeout, pelagic and "
+             f"historical wording in hotspot names ({source.name})", "",
              f"{int(s['hotspots']):,} hotspots; the current filters flag {flagged}.", ""]
     for name in CATEGORIES:
         lines += [f"## Bracketed tags that look like {name}", "",
