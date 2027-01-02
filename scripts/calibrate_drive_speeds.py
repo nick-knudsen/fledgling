@@ -266,12 +266,17 @@ def route_features(graph_dir: Path, art: Path, pairs: list[dict], model: dict,
 
         row = np.zeros(len(FACTOR_GROUPS) + len(SPEED_GROUPS) + 1)
         speeds = B.piece_speeds(cls[path], ms[path], cap[path], fit_model)
+        if fit_model.get("delays"):
+            delays = B.piece_delays(speeds, length[path], load("piece_controls")[path],
+                                    load("piece_curves")[path], fit_model)
         for q, piece in enumerate(path):
             c = int(cls[piece])
             if ferry[piece]:
                 row[-1] += t[piece] * share[q]
                 continue
             sec_at_1kmh = float(length[piece]) * share[q] * 3.6
+            if fit_model.get("delays"):
+                row[-1] += float(delays[q]) * share[q]
             if c == B.CLASS_ID["service_slow"]:
                 sec_at_1kmh *= 2
             if cap[piece] > 0 and speeds[q] >= cap[piece] - 1e-6:
@@ -329,7 +334,8 @@ def fit(graph_dir: Path, pairs_path: Path, seed: int, group: str | None = None) 
     if group is not None and group not in model.get("groups", {}):
         raise SystemExit(f"group {group!r} isn't in the graph's model")
     base = B.group_model(model, group) if group else {
-        k: model[k] for k in ("speeds_kmh", "maxspeed_factor", "surface_caps_kmh")}
+        k: model[k] for k in ("speeds_kmh", "maxspeed_factor", "surface_caps_kmh", "delays")
+        if k in model}
     pairs = [p for p in json.loads(pairs_path.read_text()) if p.get("google_s")]
     google = np.array([p["google_s"] for p in pairs])
     X, ours = route_features(graph_dir, art, pairs, model, base)

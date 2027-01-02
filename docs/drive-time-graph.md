@@ -114,7 +114,29 @@ tagged North American and Oceanian ferries; reweightable like road speeds), plus
 pays it once; changing ferries at a pier with roads pays it again).
 All constants are at the top of `scripts/build_drive_graph.py` and recorded in `meta.json`.
 
-Not modelled: turn restrictions, turn/traffic-light delays, traffic, ferry schedules.
+Not modelled: turn restrictions, turn delays, traffic, ferry schedules.
+
+### Delays
+
+A model's optional `"delays"` adds seconds for what slows drivers down along a road. The default
+model has none yet: its speeds were fitted without them, so they already hold the average delay,
+and adding delays means raising the speeds to match.
+
+```json
+{"delays": {"signal": 8, "stop": 6, "yield": 2, "crossing": 1, "curves": 1.0}}
+```
+
+- **Controls** are traffic lights, stop signs, give way signs and mini roundabouts (`yield`), and
+  marked crossings. One at a junction counts half on each road that meets there, and one that faces
+  one direction of a two-way road counts half each way, so driving through costs it once on average.
+- **Bends**: the builder works out the speed each bend can be driven at (2.5 m/s2 sideways) and
+  records the share of each piece in four speed bands. `curves` is how much of the time lost counts.
+- **Built-up areas**: road junctions per km2 around each piece (`piece_density.npy`). Recorded for
+  speeds that differ between town and country; nothing uses it yet.
+
+All of it is in the build artifacts (about 10 bytes per road piece), not the graph: the live
+server's files are the same size. `reweight_drive_graph.py` can add or change delays without the
+map. A graph built before this was recorded has to be rebuilt first.
 
 The speeds are calibrated against Google Maps traffic-free times on 200 sampled North
 American origin -> hotspot routes (`scripts/calibrate_drive_speeds.py`; 50 held out). Our
