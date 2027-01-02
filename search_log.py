@@ -264,7 +264,7 @@ def _html_row(e: dict[str, Any]) -> str:
 # Gmail cuts off an email over about 100 KB, and a row takes up to about 700 bytes.
 MAX_ROWS = 120
 
-_HTML = """<!DOCTYPE html>
+EMAIL_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <style>
 body {{ margin: 0; padding: 16px; background: #f8f8f8; color: #1a1a1a;
@@ -324,7 +324,7 @@ def build_digest(day: date, entries: list[dict[str, Any]]) -> Digest:
                  + "".join(map(_html_row, shown)) + "</table>\n")
     if note:
         table += f"<p>{note}</p>\n"
-    html = _HTML.format(title=title, summary=summary_line, table=table)
+    html = EMAIL_HTML.format(title=title, summary=summary_line, table=table)
     return Digest(f"Fledgling: {title}", text, html)
 
 

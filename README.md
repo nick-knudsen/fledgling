@@ -196,6 +196,15 @@ To get a digest of the previous day by email at 7 AM Eastern:
 
 Leave out `--send` to only print it, which works without the email setup.
 
+### Heavy traffic alert
+
+With the same email setup, the server emails as soon as the last 10 minutes reach 200 page loads or 60 searches, or
+10 searches run at once. It then stays quiet for 6 hours. The email includes drafts to the owners of the outside
+services the site uses, which are never sent automatically. The limits are at the top of `traffic_alert.py`.
+
+`docker compose exec fledgling python traffic_alert.py --send` emails an example. If the server itself goes down it
+can't send anything, so that needs an outside uptime check.
+
 ## License
 
 [AGPL-3.0](LICENSE)

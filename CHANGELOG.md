@@ -7,6 +7,12 @@ go under `Internal`, which the site's "What's New" popup leaves out.
 Releases follow [Semantic Versioning](https://semver.org/), with the HTTP API (`/api/*`) as the public interface.
 Entries from before 1.0.0 are grouped by date only.
 
+## Unreleased
+
+### Internal
+- With the digest's email setup, the server also emails as soon as traffic is heavy (`traffic_alert.py`), with drafts to
+  the owners of the outside services the site uses. It counts page loads, searches and eBird lookups in memory only.
+
 ## 1.5.2 - 2027-01-02
 
 ### Internal

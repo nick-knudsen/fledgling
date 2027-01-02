@@ -36,6 +36,7 @@ from hotspot_optimizer import (
     optimize_hotspots,
     table_columns,
 )
+from traffic_alert import TrafficMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,7 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Fledgling", version=VERSION, lifespan=_lifespan)
+app.add_middleware(TrafficMonitor)
 
 # Must match hotspot_optimizer.CONFIDENCE_LEVELS (asserted in tests).
 Confidence = Literal[90, 75, 60]
